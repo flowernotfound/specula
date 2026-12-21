@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      # Only the tools installed below are needed. Without this, mise run installs every tool in mise.toml, including rust and zig.
+      MISE_TASK_RUN_AUTO_INSTALL: "false"
+    steps:
+      # The full history is needed so that the secret scan sees every commit.
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Install python, gitleaks, actionlint and shellcheck
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          install_args: python gitleaks actionlint shellcheck
+      - name: Check the comment conventions
+        run: mise run check:comments
+      - name: Check fixed waits in tests
+        run: mise run check:test-waits
+      - name: Run the tests for scripts
+        run: mise run check:scripts
+      - name: Scan the history for secrets
+        run: mise run check:secrets
+      - name: Lint the workflows
+        run: mise run check:actions
+
+  rust:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the tools
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+      - name: Cache the cargo build outputs
+        uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+      - name: Cache vendor
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: vendor
+          key: vendor-${{ runner.os }}-${{ hashFiles('scripts/vendor-libghostty-vt.py') }}
+      - name: Check the crate dependency direction
+        run: mise run check:arch
+      - name: Run Rust fmt, clippy and test
+        run: mise run check:rust
+
+  ci-ok:
+    needs: [lint, rust]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Fail unless lint and rust succeeded
+        env:
+          LINT_RESULT: ${{ needs.lint.result }}
+          RUST_RESULT: ${{ needs.rust.result }}
+        run: |
+          echo "lint: ${LINT_RESULT}"
+          echo "rust: ${RUST_RESULT}"
+          [ "${LINT_RESULT}" = success ] && [ "${RUST_RESULT}" = success ]
