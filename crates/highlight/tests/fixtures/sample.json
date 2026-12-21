@@ -1,0 +1,14 @@
+{
+  "name": "specula",
+  "version": "0.1.0",
+  "private": true,
+  "numbers": [1, -2, 3.5, 1e10, 0],
+  "flags": { "enabled": true, "legacy": false, "none": null },
+  "text": "日本語の文字列\n\t\"引用\" \u3042",
+  "nested": [
+    { "id": 1, "tags": ["a", "b"] },
+    { "id": 2, "tags": [] },
+    []
+  ],
+  "empty": {}
+}

@@ -1,0 +1,23 @@
+[package]
+name = "highlight"
+description = "Builds color ranges from text with tree-sitter (independent of GPUI)"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+log = "0.4"
+tree-sitter = "0.27.2"
+tree-sitter-rust = "0.24.2"
+tree-sitter-typescript = "0.23.2"
+tree-sitter-javascript = "0.25.0"
+tree-sitter-python = "0.25.0"
+tree-sitter-go = "0.25.0"
+tree-sitter-md = "0.5.4"
+tree-sitter-json = "0.24.8"
+tree-sitter-yaml = "0.7.2"
+tree-sitter-toml-ng = "0.7.0"
+
+[dev-dependencies]
+tree-sitter-highlight = "0.27.2"

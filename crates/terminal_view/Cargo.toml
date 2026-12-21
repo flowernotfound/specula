@@ -1,0 +1,25 @@
+[package]
+name = "terminal_view"
+description = "The terminal view: cell rendering, key input, mouse, selection and labels"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[features]
+test-support = ["gpui/test-support", "ui/test-support"]
+
+[dependencies]
+gpui = "0.3"
+log = "0.4"
+ghostty-vt = { path = "../ghostty-vt" }
+project = { path = "../project" }
+session = { path = "../session" }
+ui = { path = "../ui" }
+unicode-width = "0.2"
+
+[dev-dependencies]
+gpui = { version = "0.3", features = ["test-support"] }
+tempfile = "3"
+test_wait = { path = "../test_wait" }
+ui = { path = "../ui", features = ["test-support"] }

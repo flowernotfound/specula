@@ -1,0 +1,29 @@
+# ハイライトの確認用の見本（YAML）
+name: specula
+version: 0.1.0
+enabled: true
+count: 42
+ratio: 3.14
+nothing: null
+quoted: "double \"quoted\"\n"
+single: 'it''s'
+anchors:
+  base: &base
+    retries: 3
+    timeout: 1.5
+  derived:
+    <<: *base
+    timeout: 2
+list:
+  - one
+  - two: 2
+    three: [1, 2, 3]
+  - { inline: map, flag: false }
+folded: >
+  折りたたまれた
+  文章
+literal: |
+  そのままの
+    文章
+---
+second: document

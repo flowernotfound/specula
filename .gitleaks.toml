@@ -1,0 +1,6 @@
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Self-signed key used by the specula-http tests for an HTTPS server (not a real secret)"
+paths = ['''^crates/http/testdata/test-only-key\.pem$''']

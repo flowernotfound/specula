@@ -1,0 +1,28 @@
+# ハイライトの確認用の見本（TOML）
+title = "specula"
+version = "0.1.0"
+enabled = true
+count = 0x1F
+ratio = 3.14
+date = 1979-05-27T07:32:00Z
+quoted = "二重引用符 \"escape\" \n"
+literal = 'C:\path'
+multi = """
+複数行の
+文字列"""
+
+[package]
+name = "demo"
+tags = ["a", "b", 1, 2.5]
+inline = { a = 1, b = "two" }
+
+[dependencies.serde]
+version = "1"
+features = ["derive"]
+
+[[bin]]
+name = "first"
+path = "src/main.rs"
+
+[[bin]]
+name = "second"

@@ -1,0 +1,11 @@
+/target
+/.toolchain
+mise.local.toml
+.DS_Store
+__pycache__/
+
+/docs/
+/.claude/
+CLAUDE.local.md
+
+/vendor

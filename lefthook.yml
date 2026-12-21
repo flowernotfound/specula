@@ -1,0 +1,39 @@
+pre-commit:
+  parallel: true
+  commands:
+    rust-fmt:
+      glob: "*.rs"
+      run: mise run fmt
+      stage_fixed: true
+      skip:
+        - merge
+        - rebase
+    comments:
+      run: mise run check:comments
+      skip:
+        - merge
+        - rebase
+    arch:
+      glob:
+        - "Cargo.toml"
+        - "**/Cargo.toml"
+        - "scripts/check-arch.py"
+      run: mise run check:arch
+      skip:
+        - merge
+        - rebase
+    test-waits:
+      glob:
+        - "*.rs"
+        - "scripts/check-test-waits.py"
+      run: mise run check:test-waits
+      skip:
+        - merge
+        - rebase
+    secrets:
+      run: mise run check:secrets -- --pre-commit --staged
+
+commit-msg:
+  commands:
+    format:
+      run: python3 scripts/check-commit-msg.py {1}

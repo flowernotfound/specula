@@ -1,0 +1,46 @@
+[package]
+name = "workspace"
+description = "The work of one window: folder, panes, tabs, sidebar and the confirmation when closing the window"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[features]
+test-support = [
+    "dep:tempfile",
+    "dep:test_wait",
+    "gpui/test-support",
+    "ui/test-support",
+    "file_view/test-support",
+    "markdown_view/test-support",
+    "sidebar/test-support",
+    "terminal_view/test-support",
+]
+
+[dependencies]
+gpui = "0.3"
+async-channel = "2.5"
+log = "0.4"
+tempfile = { version = "3", optional = true }
+test_wait = { path = "../test_wait", optional = true }
+file_view = { path = "../file_view" }
+highlight = { path = "../highlight" }
+markdown_view = { path = "../markdown_view" }
+project = { path = "../project" }
+session = { path = "../session" }
+settings = { path = "../settings" }
+sidebar = { path = "../sidebar" }
+terminal_view = { path = "../terminal_view" }
+ui = { path = "../ui" }
+watch = { path = "../watch" }
+
+[dev-dependencies]
+gpui = { version = "0.3", features = ["test-support"] }
+tempfile = "3"
+test_wait = { path = "../test_wait" }
+file_view = { path = "../file_view", features = ["test-support"] }
+markdown_view = { path = "../markdown_view", features = ["test-support"] }
+sidebar = { path = "../sidebar", features = ["test-support"] }
+terminal_view = { path = "../terminal_view", features = ["test-support"] }
+ui = { path = "../ui", features = ["test-support"] }

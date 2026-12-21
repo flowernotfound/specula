@@ -1,0 +1,11 @@
+[package]
+name = "ghostty-vt"
+description = "A safe wrapper around libghostty-vt"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+ghostty-vt-sys = { path = "../ghostty-vt-sys" }
+log = "0.4"

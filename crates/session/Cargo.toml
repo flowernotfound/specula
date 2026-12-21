@@ -1,0 +1,16 @@
+[package]
+name = "session"
+description = "Connects the PTY, the Terminal and the reader thread"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+ghostty-vt = { path = "../ghostty-vt" }
+log = "0.4"
+pty = { path = "../pty" }
+
+[dev-dependencies]
+tempfile = "3"
+test_wait = { path = "../test_wait" }

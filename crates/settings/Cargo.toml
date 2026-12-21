@@ -1,0 +1,13 @@
+[package]
+name = "settings"
+description = "The values, parsing and rewriting of the config.toml settings file (independent of GPUI)"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+toml_edit = "0.25"
+
+[dev-dependencies]
+tempfile = "3"

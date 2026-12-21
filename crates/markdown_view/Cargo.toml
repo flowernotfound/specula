@@ -1,0 +1,31 @@
+[package]
+name = "markdown_view"
+description = "The Markdown preview view: block rendering, selection, search, images and diagrams"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[features]
+test-support = ["gpui/test-support", "ui/test-support", "file_view/test-support"]
+
+[dependencies]
+gpui = "0.3"
+file_view = { path = "../file_view" }
+highlight = { path = "../highlight" }
+log = "0.4"
+markdown = { path = "../markdown" }
+ui = { path = "../ui" }
+unicode-segmentation = "1"
+unicode-width = "0.2"
+image = { version = "0.25", default-features = false }
+usvg = { version = "0.49", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
+resvg = { version = "0.49", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
+
+[dev-dependencies]
+gpui = { version = "0.3", features = ["test-support"] }
+file_view = { path = "../file_view", features = ["test-support"] }
+async-channel = "2.5"
+gpui_http_client = { version = "=0.3.0", features = ["test-support"] }
+tempfile = "3"
+ui = { path = "../ui", features = ["test-support"] }

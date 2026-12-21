@@ -1,0 +1,85 @@
+# Development environment and tasks, managed with mise. Only active inside this directory.
+# Setup: mise trust && mise install && mise run setup
+min_version = "2026.7.11"
+
+[tools]
+rust = { version = "1.100.1", profile = "minimal", components = ["rustfmt", "clippy"] }
+# libghostty-vt needs the Zig major.minor version to match.
+zig = "0.17"
+python = "3.14"
+lefthook = "2.3.2"
+gitleaks = "8.30.1"
+
+# The rustup and cargo locations (RUSTUP_HOME / CARGO_HOME) differ per machine, so they are not set here.
+# To avoid creating ~/.rustup and ~/.cargo, set absolute paths in mise.local.toml (ignored by git):
+#   [settings.rust]
+#   rustup_home = "/abs/path/to/specula/.toolchain/rustup"
+#   cargo_home = "/abs/path/to/specula/.toolchain/cargo"
+# This setting does not expand ~ or {{config_root}}, and relative paths are resolved against the directory the command runs in.
+
+[tasks.setup]
+description = "Initial setup (run once after mise install)"
+depends = ["vendor"]
+run = "lefthook install"
+
+[tasks.vendor]
+description = "Download the libghostty-vt tarballs and extract them into vendor/ (does nothing if already done)"
+run = "python3 scripts/vendor-libghostty-vt.py"
+
+[tasks.check]
+description = "Checks to run before pushing (comments, crate dependency direction, fixed waits in tests, script tests, secrets, Rust fmt / clippy / test)"
+depends = ["check:comments", "check:arch", "check:test-waits", "check:scripts", "check:secrets", "check:rust"]
+
+[tasks."check:comments"]
+description = "Check the comment conventions (docs/development/code-comments.md)"
+run = "python3 scripts/check-comments.py"
+
+[tasks."check:arch"]
+description = "Check the crate dependency direction against the layer table in ADR-0007 (scripts/check-arch.py)"
+run = "python3 scripts/check-arch.py"
+
+[tasks."check:test-waits"]
+description = "Flag fixed-duration sleeps in Rust code that are not on the allowed list (scripts/check-test-waits.py)"
+run = "python3 scripts/check-test-waits.py"
+
+[tasks."check:scripts"]
+description = "Run the tests for scripts/"
+run = "python3 -m unittest discover -s scripts/tests"
+
+[tasks."check:hooks"]
+description = "Run the tests for the Claude Code hooks (.claude/hooks/). .claude/ is not in the repository, so this runs locally only and is not part of check"
+run = "python3 -m unittest discover -s .claude/hooks/tests"
+
+[tasks."check:changed"]
+description = "Run only the checks needed for the changes since the merge-base with main (scripts/check-changed.py)"
+depends = ["vendor"]
+run = "python3 scripts/check-changed.py"
+
+[tasks."check:secrets"]
+description = "Scan the whole history (all branches, including merge commit diffs) for secrets (API keys, tokens, private keys). Values are redacted in the output. Add `-- --pre-commit --staged` to scan only the staged diff"
+run = "gitleaks git --redact --verbose --no-banner --ignore-gitleaks-allow --log-opts='--full-history --all -m'"
+
+[tasks."check:rust"]
+description = "Run Rust fmt, clippy and test"
+depends = ["vendor"]
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --lib --bins -- -D warnings
+cargo test --workspace
+'''
+
+[tasks.bundle]
+description = "Build Specula.app (release build, with icon and ad-hoc signature)"
+depends = ["vendor"]
+run = "python3 scripts/bundle-app.py"
+
+[tasks.fmt]
+description = "Format the Rust code"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+cargo fmt --all
+'''

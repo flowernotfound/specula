@@ -1,0 +1,15 @@
+[package]
+name = "watch"
+description = "Watches folders for changes and reports them debounced (confines per-OS watching)"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+notify = "9"
+log = "0.4"
+
+[dev-dependencies]
+tempfile = "3"
+test_wait = { path = "../test_wait" }

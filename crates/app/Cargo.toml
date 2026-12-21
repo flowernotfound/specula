@@ -1,0 +1,35 @@
+[package]
+name = "app"
+description = "The specula executable: launch, multiple windows and the open flow, quit, the menus and app-wide key bindings"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "specula"
+path = "src/main.rs"
+
+[dependencies]
+gpui = "0.3"
+gpui_platform = { version = "0.3", features = ["runtime_shaders", "font-kit"] }
+env_logger = "0.11.13"
+log = "0.4"
+async-channel = "2.5"
+file_view = { path = "../file_view" }
+launch = { path = "../launch" }
+locale = { path = "../locale" }
+markdown_view = { path = "../markdown_view" }
+project = { path = "../project" }
+settings = { path = "../settings" }
+sidebar = { path = "../sidebar" }
+specula-http = { path = "../http" }
+ui = { path = "../ui" }
+workspace = { path = "../workspace" }
+
+[dev-dependencies]
+gpui = { version = "0.3", features = ["test-support"] }
+tempfile = "3"
+session = { path = "../session" }
+ui = { path = "../ui", features = ["test-support"] }
+workspace = { path = "../workspace", features = ["test-support"] }
