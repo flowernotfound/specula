@@ -18,7 +18,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
-      # Only the tools installed below are needed. Without this, mise run installs every tool in mise.toml, including rust and zig.
+      # Only the tools installed below are needed.
+      # Without this, mise run installs every tool in mise.toml, including rust and zig.
       MISE_TASK_RUN_AUTO_INSTALL: "false"
     steps:
       # The full history is needed so that the secret scan sees every commit.
@@ -50,12 +51,12 @@ jobs:
       - name: Install the tools
         uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
       - name: Cache the cargo build outputs
-        uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
-      - name: Cache vendor
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Cache the vendored libghostty-vt
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: vendor
-          key: vendor-${{ runner.os }}-${{ hashFiles('scripts/vendor-libghostty-vt.py') }}
+          key: vendor-${{ runner.os }}-${{ hashFiles('scripts/vendor-libghostty-vt.py', 'crates/ghostty-vt-sys/libghostty-vt.lock') }}
       - name: Check the crate dependency direction
         run: mise run check:arch
       - name: Run Rust fmt, clippy and test
