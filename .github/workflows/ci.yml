@@ -31,15 +31,21 @@ jobs:
         uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           install_args: python gitleaks actionlint shellcheck
+      # Every check step runs even after an earlier one failed, so that one run shows all violations.
       - name: Check the comment conventions
+        if: ${{ !cancelled() }}
         run: mise run check:comments
       - name: Check fixed waits in tests
+        if: ${{ !cancelled() }}
         run: mise run check:test-waits
       - name: Run the tests for scripts
+        if: ${{ !cancelled() }}
         run: mise run check:scripts
       - name: Scan the history for secrets
+        if: ${{ !cancelled() }}
         run: mise run check:secrets
       - name: Lint the workflows
+        if: ${{ !cancelled() }}
         run: mise run check:actions
 
   rust:
@@ -57,9 +63,12 @@ jobs:
         with:
           path: vendor
           key: vendor-${{ runner.os }}-${{ hashFiles('scripts/vendor-libghostty-vt.py', 'crates/ghostty-vt-sys/libghostty-vt.lock') }}
+      # Every check step runs even after an earlier one failed, so that one run shows all violations.
       - name: Check the crate dependency direction
+        if: ${{ !cancelled() }}
         run: mise run check:arch
       - name: Run Rust fmt, clippy and test
+        if: ${{ !cancelled() }}
         run: mise run check:rust
 
   ci-ok:

@@ -91,14 +91,22 @@ def build_icns(source, destination):
         run(["iconutil", "-c", "icns", iconset, "-o", destination])
 
 
+def remove_previous_apps(app):
+    bundle_dir, name = os.path.split(app)
+    if not os.path.isdir(bundle_dir):
+        return
+    for entry in os.listdir(bundle_dir):
+        if entry.lower() == name.lower():
+            shutil.rmtree(os.path.join(bundle_dir, entry))
+
+
 def assemble(target, cargo_toml_path=os.path.join(ROOT, "Cargo.toml")):
     executable = os.path.join(target, "release", EXECUTABLE_NAME)
     if not os.path.isfile(executable):
         raise BundleError(f"Executable {executable} not found. Check that the release build succeeded.")
     version = read_version(cargo_toml_path)
     app = bundle_path(target)
-    if os.path.exists(app):
-        shutil.rmtree(app)
+    remove_previous_apps(app)
     macos_dir = os.path.join(app, "Contents", "MacOS")
     resources_dir = os.path.join(app, "Contents", "Resources")
     os.makedirs(macos_dir)
