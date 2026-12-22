@@ -4,7 +4,7 @@
 
 ## Commands
 
-- `mise run check` — the checks to run before a push (comments, crate dependency direction, fixed waits in tests, script tests, secrets, Rust fmt, clippy and test)
+- `mise run check` — the checks to run before a push (comments, crate dependency direction, fixed waits in tests, script tests, secrets, workflows, Rust fmt, clippy and test). CI (`.github/workflows/ci.yml`) runs the same checks on every PR and push to main
 - `mise run check:changed` — the checks narrowed to the changed crates and the crates that depend on them (what the end-of-work hook runs; see [checks.md](./docs/development/checks.md))
 - `mise run fmt` — format the Rust code
 - `mise tasks ls` — list the tasks
@@ -27,7 +27,7 @@ The rules and the mechanisms that enforce them. When the same mistake happens tw
 | Build new features and structural refactors with the `feature-workflow` skill. Put design.md in `docs/epics/EXX-{topic}/{ID}/`, and file tasks in the open-task list (「未着手の一覧」) of the epic's `tasks.md` | None | Judgment |
 | Follow [docs/development/code-comments.md](./docs/development/code-comments.md) for code comments (both when writing and when deleting them). Write comments and strings under `crates/` in English. Only the Japanese UI text goes in the Japanese side (`JA` and the like) of each crate's `texts.rs` | Partly: `scripts/check-comments.py` stops task IDs, PR numbers, ADR numbers, emphasis, references to other places, claims about constraints and positions without a start; the shape of Rust test headings (`Summary` in one sentence, `Act` and `Assert`, asserts after `Assert`, a blank line before a heading); Japanese in comments under `crates/`; Japanese in log, `panic!`-family, `.expect()` and `#[ignore]` messages; and Japanese strings outside `texts.rs` in production code (Claude Code hook, pre-commit, `mise run check`). Matching heading content against the code, and the language of `assert` messages in test code, cannot be automated | Judgment |
 | Follow [docs/development/testing.md](./docs/development/testing.md) for tests (do not wait a fixed time before checking; check that something does not happen by waiting for a later event; do not touch the user's HOME or settings) | Partly: `scripts/check-test-waits.py` stops Rust `sleep` and `park_timeout` under `crates/` unless the place is in the list of places that take time as input (pre-commit, `mise run check`, end-of-work hook). It does not look at aliases, empty loops, `recv_timeout`, how non-occurrence is checked, or writes to HOME | Judgment |
-| Write commit messages and PRs (title and body) in English. The first line of a commit message has the form `<type>(<scope>): summary` ([git.md](./docs/development/git.md)) | Partly: the commit-msg hook (`scripts/check-commit-msg.py`) stops a malformed first line and Japanese characters in the first line and body. PRs and commits squashed on GitHub are not checked | E00-ci decides whether to check PR titles and bodies |
+| Write commit messages and PRs (title and body) in English. The first line of a commit message has the form `<type>(<scope>): summary` ([git.md](./docs/development/git.md)) | Partly: the commit-msg hook (`scripts/check-commit-msg.py`) stops a malformed first line and Japanese characters in the first line and body. PRs and commits squashed on GitHub are not checked | Judgment |
 | In Bash, never skip checks (`--no-verify`, `LEFTHOOK=0`, `HUSKY=0`, `git -c core.hooksPath`), rewrite history (force push), discard work in progress at once (`reset --hard`, `checkout .`, `restore .`, `clean -f`), use `git stash` (shared by all worktrees), or `rm -rf` outside the allowed places | A Claude Code hook (`.claude/hooks/pre-bash-guard.py`) stops these before they run and returns the reason and an alternative. The hook's tests run with `mise run check:hooks` (local only; not part of `mise run check`) | — |
 | Never commit secrets (API keys, tokens, private keys). For a false positive, add an exclusion naming the file to `.gitleaks.toml` and write the reason. Do not silence it with a `gitleaks:allow` comment or `.gitleaksignore` | Partly: gitleaks stops them (`secrets` in `lefthook.yml` at pre-commit; `check:secrets` in `mise run check` for the whole history). `gitleaks:allow` is disabled with `--ignore-gitleaks-allow`. `.gitleaksignore` cannot be disabled by a flag, so it is a protected file. Forms the default rules do not catch get through | Judgment |
 | Write an ADR (`docs/decisions/`) when changing a design decision. Do not rewrite a merged ADR | None | Judgment |
@@ -45,6 +45,7 @@ The rules and the mechanisms that enforce them. When the same mistake happens tw
 
 - `CLAUDE.md` / `.claude/settings.json` / `.claude/hooks/*`
 - `mise.toml` / `lefthook.yml` / `.gitleaks.toml` / `.gitleaksignore`
+- `.github/workflows/*`
 - `scripts/check-comments.py`
 
 ## Coding Principles

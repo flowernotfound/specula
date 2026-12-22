@@ -105,7 +105,7 @@ def plan(files, crates):
         commands.append(["cargo", "fmt", "--check", *selected])
         commands.append(["cargo", "clippy", *selected, *CLIPPY_ARGS])
         commands.append(["cargo", "clippy", *selected, *CLIPPY_PRODUCTION_ARGS])
-        commands.append(["cargo", "test", *selected])
+        commands.append(["cargo", "nextest", "run", *selected])
     return commands
 
 

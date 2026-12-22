@@ -9,6 +9,9 @@ zig = "0.17"
 python = "3.14"
 lefthook = "2.3.2"
 gitleaks = "8.30.1"
+actionlint = "1.7.12"
+shellcheck = "0.12.0"
+"aqua:nextest-rs/nextest/cargo-nextest" = "0.9.154"
 
 # The rustup and cargo locations (RUSTUP_HOME / CARGO_HOME) differ per machine, so they are not set here.
 # To avoid creating ~/.rustup and ~/.cargo, set absolute paths in mise.local.toml (ignored by git):
@@ -16,6 +19,11 @@ gitleaks = "8.30.1"
 #   rustup_home = "/abs/path/to/specula/.toolchain/rustup"
 #   cargo_home = "/abs/path/to/specula/.toolchain/cargo"
 # This setting does not expand ~ or {{config_root}}, and relative paths are resolved against the directory the command runs in.
+
+[env]
+# One Zig cache shared by every cargo profile (the ghostty-vt-sys build script reads this), so libghostty-vt is built once.
+# It lives under target/, so cargo clean removes it. A value already in the environment (such as CI's) wins.
+SPECULA_ZIG_CACHE_DIR = "{{ env.SPECULA_ZIG_CACHE_DIR | default(value=config_root ~ '/target/zig-cache') }}"
 
 [tasks.setup]
 description = "Initial setup (run once after mise install)"
@@ -27,8 +35,8 @@ description = "Download the libghostty-vt tarballs and extract them into vendor/
 run = "python3 scripts/vendor-libghostty-vt.py"
 
 [tasks.check]
-description = "Checks to run before pushing (comments, crate dependency direction, fixed waits in tests, script tests, secrets, Rust fmt / clippy / test)"
-depends = ["check:comments", "check:arch", "check:test-waits", "check:scripts", "check:secrets", "check:rust"]
+description = "Checks to run before pushing (comments, crate dependency direction, fixed waits in tests, script tests, secrets, GitHub Actions workflows, Rust fmt / clippy / test)"
+depends = ["check:comments", "check:arch", "check:test-waits", "check:scripts", "check:secrets", "check:actions", "check:rust"]
 
 [tasks."check:comments"]
 description = "Check the comment conventions (docs/development/code-comments.md)"
@@ -59,8 +67,12 @@ run = "python3 scripts/check-changed.py"
 description = "Scan the whole history (all branches, including merge commit diffs) for secrets (API keys, tokens, private keys). Values are redacted in the output. Add `-- --pre-commit --staged` to scan only the staged diff"
 run = "gitleaks git --redact --verbose --no-banner --ignore-gitleaks-allow --log-opts='--full-history --all -m'"
 
+[tasks."check:actions"]
+description = "Lint the GitHub Actions workflows in .github/workflows/ (actionlint)"
+run = "actionlint"
+
 [tasks."check:rust"]
-description = "Run Rust fmt, clippy and test"
+description = "Run Rust fmt, clippy and test (cargo nextest; the workspace has no doctests)"
 depends = ["vendor"]
 run = '''
 #!/usr/bin/env bash
@@ -68,7 +80,7 @@ set -euo pipefail
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy --workspace --lib --bins -- -D warnings
-cargo test --workspace
+cargo nextest run --workspace
 '''
 
 [tasks.bundle]

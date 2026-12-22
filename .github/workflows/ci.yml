@@ -1,0 +1,161 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.classify.outputs.rust }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      # The slow rust job is skipped when every changed file is one the job cannot depend on.
+      - name: Decide whether the rust job is needed
+        id: classify
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+
+          # Paths that cannot affect the rust job. Anything else counts as a Rust change.
+          # The rust job runs scripts/check-arch.py and scripts/vendor-libghostty-vt.py, so those are not listed.
+          # Markdown under crates/ may be pulled into the build (include_str!), so it is not listed either.
+          is_rust_irrelevant() {
+            case "$1" in
+              crates/*) return 1 ;;
+              scripts/check-arch.py | scripts/vendor-libghostty-vt.py) return 1 ;;
+              *.md | LICENSE-* | .gitignore | .gitleaks.toml | .gitleaksignore | lefthook.yml) return 0 ;;
+              scripts/*) return 0 ;;
+              *) return 1 ;;
+            esac
+          }
+
+          rust=true
+          if [ "${EVENT_NAME}" = pull_request ]; then
+            files="$(git diff --name-only "${BASE_SHA}...${HEAD_SHA}")"
+            if [ -n "${files}" ]; then
+              rust=false
+              while IFS= read -r file; do
+                if ! is_rust_irrelevant "${file}"; then
+                  echo "needs rust: ${file}"
+                  rust=true
+                  break
+                fi
+              done <<< "${files}"
+            fi
+          fi
+          echo "rust=${rust}"
+          echo "rust=${rust}" >> "${GITHUB_OUTPUT}"
+
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      # Only the tools installed below are needed.
+      # Without this, mise run installs every tool in mise.toml, including rust and zig.
+      MISE_TASK_RUN_AUTO_INSTALL: "false"
+    steps:
+      # The full history is needed so that the secret scan sees every commit.
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Install python, gitleaks, actionlint and shellcheck
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          install_args: python gitleaks actionlint shellcheck
+      # Every check step runs even after an earlier one failed, so that one run shows all violations.
+      - name: Check the comment conventions
+        if: ${{ !cancelled() }}
+        run: mise run check:comments
+      - name: Check fixed waits in tests
+        if: ${{ !cancelled() }}
+        run: mise run check:test-waits
+      - name: Run the tests for scripts
+        if: ${{ !cancelled() }}
+        run: mise run check:scripts
+      - name: Scan the history for secrets
+        if: ${{ !cancelled() }}
+        run: mise run check:secrets
+      - name: Lint the workflows
+        if: ${{ !cancelled() }}
+        run: mise run check:actions
+
+  rust:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      # Smaller debug info makes the builds and links faster; panics still show line numbers.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the tools
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+      - name: Cache the cargo build outputs
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Only main saves, so that pull requests do not fill the 10 GB cache quota; they only restore.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Cache the vendored libghostty-vt
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: vendor
+          key: vendor-${{ runner.os }}-${{ hashFiles('scripts/vendor-libghostty-vt.py', 'crates/ghostty-vt-sys/libghostty-vt.lock') }}
+      # The finished libghostty-vt is cached, not Zig's own cache: Zig's manifests compare inode and mtime of the C
+      # and C++ sources, which change on every restore, so a restored Zig cache still recompiles everything.
+      # SPECULA_ZIG_CACHE_DIR set here wins over the default in mise.toml; the build script keeps the prefix in it.
+      - name: Point the libghostty-vt build at the runner temp directory
+        run: echo "SPECULA_ZIG_CACHE_DIR=${RUNNER_TEMP}/zig-cache" >> "${GITHUB_ENV}"
+      # The stamp in the prefix includes the zig version, which floats in mise.toml, so the key has to as well.
+      - name: Read the zig version
+        id: zig
+        run: echo "version=$(zig version)" >> "${GITHUB_OUTPUT}"
+      - name: Cache the built libghostty-vt
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/zig-cache/prefix
+          key: ghostty-vt-${{ runner.os }}-zig${{ steps.zig.outputs.version }}-${{ hashFiles('crates/ghostty-vt-sys/libghostty-vt.lock', 'crates/ghostty-vt-sys/build.rs') }}
+      # Every check step runs even after an earlier one failed, so that one run shows all violations.
+      - name: Check the crate dependency direction
+        if: ${{ !cancelled() }}
+        run: mise run check:arch
+      - name: Run Rust fmt, clippy and test
+        if: ${{ !cancelled() }}
+        run: mise run check:rust
+
+  ci-ok:
+    needs: [changes, lint, rust]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Fail unless changes and lint succeeded and rust succeeded or was skipped
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          LINT_RESULT: ${{ needs.lint.result }}
+          RUST_RESULT: ${{ needs.rust.result }}
+        run: |
+          echo "changes: ${CHANGES_RESULT}"
+          echo "lint: ${LINT_RESULT}"
+          echo "rust: ${RUST_RESULT}"
+          [ "${CHANGES_RESULT}" = success ] && [ "${LINT_RESULT}" = success ] && { [ "${RUST_RESULT}" = success ] || [ "${RUST_RESULT}" = skipped ]; }
