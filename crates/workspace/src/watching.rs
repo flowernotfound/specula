@@ -418,12 +418,16 @@ mod tests {
             file_watch_reported(&elsewhere.join("sibling.txt"))
         });
 
-        // Assert: The change inside the subfolder has not reached the watcher.
+        // Assert: The change inside the subfolder has not reached the watcher. The subfolder
+        // itself is a direct child, and FSEvents may replay its creation from before the watch
+        // started, so only paths strictly below it count. `Rescan` carries no path, so it says
+        // nothing about where a change happened.
+        let sub = elsewhere.join("sub");
         let reported_below_sub = file_watch_changes().iter().any(|changes| match changes {
             Changes::Paths(paths) => paths
                 .iter()
-                .any(|path| path.starts_with(elsewhere.join("sub"))),
-            Changes::Rescan => true,
+                .any(|path| path.starts_with(&sub) && *path != sub),
+            Changes::Rescan => false,
         });
         assert!(!reported_below_sub);
     }
