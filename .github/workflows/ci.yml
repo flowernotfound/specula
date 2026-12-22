@@ -97,6 +97,9 @@ jobs:
       - name: Lint the workflows
         if: ${{ !cancelled() }}
         run: mise run check:actions
+      - name: Lint the shell scripts
+        if: ${{ !cancelled() }}
+        run: mise run check:shell
 
   rust:
     needs: changes
