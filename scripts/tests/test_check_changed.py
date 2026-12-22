@@ -52,7 +52,7 @@ def rust_commands(*crates):
         f"cargo fmt --check {selected}",
         f"cargo clippy {selected} --all-targets -- -D warnings",
         f"cargo clippy {selected} --lib --bins -- -D warnings",
-        f"cargo test {selected}",
+        f"cargo nextest run {selected}",
     ]
 
 
@@ -299,7 +299,7 @@ class CheckChangedTest(unittest.TestCase):
 
     # Summary: If a cargo check fails, it exits 1.
     def test_fails_when_any_check_fails(self):
-        # Arrange: Make cargo test fail and change d.
+        # Arrange: Make cargo nextest fail and change d.
         self.init_repo()
         write(self.fail_file, "test")
         self.touch("crates/d/src/lib.rs")
@@ -309,7 +309,7 @@ class CheckChangedTest(unittest.TestCase):
 
         # Assert: Exits 1, prints the failed command to standard error, and calls only the four commands for d.
         self.assertEqual(result.returncode, 1)
-        self.assertIn("failed: cargo test -p d", result.stderr)
+        self.assertIn("failed: cargo nextest run -p d", result.stderr)
         self.assertEqual(self.calls(), [*ALL_TASKS, *rust_commands("d")])
 
     # Summary: If a mise task fails, it also exits 1.

@@ -41,15 +41,19 @@ fn main() {
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| out_dir.join("zig-cache"));
+    // Zig runs inside the source directory, so a relative path would point somewhere else there.
+    let cache_dir = std::path::absolute(&cache_dir)
+        .unwrap_or_else(|error| fail(&format!("cannot resolve {} ({error})", cache_dir.display())));
     let cached_prefix = ensure_prefix(&source_dir, &deps_dir, &cache_dir, &lock);
     // Rebuild when the cached prefix is replaced or missing, as it is outside cargo's target directory.
     println!(
         "cargo:rerun-if-changed={}",
         cached_prefix.join("stamp").display()
     );
-    // The test binaries find libghostty-vt.dylib through DYLD_FALLBACK_LIBRARY_PATH, which cargo
-    // fills only with link search paths inside the target directory. The cache directory can be
-    // elsewhere, so link through a symlink in OUT_DIR.
+    // The prefix also holds libghostty-vt.dylib, and the linker prefers it over the static
+    // library, so the unit test binary of this crate loads it at run time. Cargo sets
+    // DYLD_FALLBACK_LIBRARY_PATH only from link search paths inside the target directory, and the
+    // cache directory can be elsewhere, so link through a symlink in OUT_DIR.
     let prefix = out_dir.join("libghostty-vt");
     link_prefix(&cached_prefix, &prefix);
 
@@ -146,13 +150,17 @@ fn ensure_prefix(source_dir: &Path, deps_dir: &Path, cache_dir: &Path, lock: &Lo
         run_zig_build(source_dir, &building_args);
         fs::write(building.join("stamp"), &stamp)
             .unwrap_or_else(|error| fail(&format!("cannot write the stamp ({error})")));
-        let _ = fs::remove_dir_all(&prefix);
+        // Move the old prefix aside first so that the gap without a prefix is one rename long.
+        let old = cache_dir.join(format!("prefix.old-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&old);
+        let _ = fs::rename(&prefix, &old);
         fs::rename(&building, &prefix).unwrap_or_else(|error| {
             fail(&format!(
                 "cannot move the built libghostty-vt to {} ({error})",
                 prefix.display()
             ))
         });
+        let _ = fs::remove_dir_all(&old);
     }
     // The lock is released when lock_file is dropped, after the prefix is complete.
     drop(lock_file);

@@ -126,11 +126,15 @@ jobs:
       # SPECULA_ZIG_CACHE_DIR set here wins over the default in mise.toml; the build script keeps the prefix in it.
       - name: Point the libghostty-vt build at the runner temp directory
         run: echo "SPECULA_ZIG_CACHE_DIR=${RUNNER_TEMP}/zig-cache" >> "${GITHUB_ENV}"
+      # The stamp in the prefix includes the zig version, which floats in mise.toml, so the key has to as well.
+      - name: Read the zig version
+        id: zig
+        run: echo "version=$(zig version)" >> "${GITHUB_OUTPUT}"
       - name: Cache the built libghostty-vt
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/zig-cache/prefix
-          key: ghostty-vt-${{ runner.os }}-${{ hashFiles('crates/ghostty-vt-sys/libghostty-vt.lock', 'crates/ghostty-vt-sys/build.rs', 'mise.toml') }}
+          key: ghostty-vt-${{ runner.os }}-zig${{ steps.zig.outputs.version }}-${{ hashFiles('crates/ghostty-vt-sys/libghostty-vt.lock', 'crates/ghostty-vt-sys/build.rs') }}
       # Every check step runs even after an earlier one failed, so that one run shows all violations.
       - name: Check the crate dependency direction
         if: ${{ !cancelled() }}
