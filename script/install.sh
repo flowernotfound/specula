@@ -8,6 +8,8 @@ manifest_url="${SPECULA_MANIFEST_URL:-https://github.com/flowernotfound/specula/
 work_dir=""
 mount_point=""
 staging=""
+old=""
+target=""
 
 fail() {
   echo "install.sh: $*" >&2
@@ -15,6 +17,9 @@ fail() {
 }
 
 cleanup() {
+  if [ -n "${old}" ] && [ -e "${old}" ] && [ ! -e "${target}" ]; then
+    mv "${old}" "${target}" || true
+  fi
   if [ -n "${mount_point}" ]; then
     hdiutil detach -quiet "${mount_point}" >/dev/null 2>&1 ||
       hdiutil detach -quiet -force "${mount_point}" >/dev/null 2>&1 || true
@@ -33,6 +38,9 @@ trap 'exit 1' HUP INT TERM
 [ "$(uname -s)" = Darwin ] || fail "Specula runs on macOS only."
 [ "$(uname -m)" = arm64 ] || fail "Specula supports Apple Silicon (arm64) only."
 
+if [ -n "${SPECULA_INSTALL_DIR:-}" ]; then
+  mkdir -p "${install_dir}" || fail "Could not create ${install_dir}."
+fi
 [ -d "${install_dir}" ] || fail "${install_dir} does not exist."
 [ -w "${install_dir}" ] || fail "${install_dir} is not writable. Set SPECULA_INSTALL_DIR to another directory."
 
@@ -49,7 +57,7 @@ dmg="${work_dir}/Specula.dmg"
 curl -fsSL -o "${dmg}" "${dmg_url}" || fail "Could not download ${dmg_url}."
 
 mkdir "${work_dir}/mount"
-hdiutil attach -nobrowse -readonly -quiet -mountpoint "${work_dir}/mount" "${dmg}" >/dev/null ||
+hdiutil attach -nobrowse -readonly -quiet -mountpoint "${work_dir}/mount" "${dmg}" </dev/null >/dev/null ||
   fail "Could not open the downloaded disk image."
 mount_point="${work_dir}/mount"
 [ -d "${mount_point}/Specula.app" ] || fail "The disk image does not contain Specula.app."
@@ -66,14 +74,10 @@ if [ -e "${target}" ]; then
   mv "${target}" "${old}" || fail "Could not move the existing ${target} aside."
   replaced=yes
 fi
-if ! mv "${staging}" "${target}"; then
-  if [ "${replaced}" = yes ]; then
-    mv "${old}" "${target}" || true
-  fi
-  fail "Could not put Specula.app in place."
-fi
+mv "${staging}" "${target}" || fail "Could not put Specula.app in place."
 staging=""
 rm -rf "${old}"
+old=""
 
 echo "Installed Specula ${version} to ${target}."
 if [ "${replaced}" = yes ] && pgrep -x specula >/dev/null 2>&1; then

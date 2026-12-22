@@ -25,7 +25,6 @@ def read_file(path):
 
 
 def make_dmg(root, name, files):
-    """Builds a small dmg whose volume holds the given {relative path: content} files."""
     source = os.path.join(root, name + "-src")
     for relative, content in files.items():
         write_file(os.path.join(source, relative), content)
@@ -149,6 +148,79 @@ class InstallShTest(unittest.TestCase):
         self.assertEqual(os.listdir(self.install_dir), ["Specula.app"])
         attached = subprocess.run(["hdiutil", "info"], capture_output=True, text=True).stdout
         self.assertNotIn(self.tmp_dir, attached)
+        self.assertIn("does not contain Specula.app", result.stderr)
+
+    def fake_mv(self, on_installing):
+        fake_bin = os.path.join(self.root, "bin")
+        fake_mv = os.path.join(fake_bin, "mv")
+        write_file(
+            fake_mv,
+            "#!/bin/sh\n"
+            'case "$1" in\n'
+            "  *.Specula.app.installing)\n"
+            f"    {on_installing} ;;\n"
+            "esac\n"
+            'exec /bin/mv "$@"\n',
+        )
+        os.chmod(fake_mv, 0o755)
+        return fake_bin
+
+    # Summary: A failed final swap rolls the old build back into place.
+    def test_failed_swap_restores_the_existing_install(self):
+        # Arrange: Put an old build in place and make moving the staged copy fail.
+        self.put_old_app()
+        fake_bin = self.fake_mv("exit 1")
+
+        # Act: Run the installer.
+        result = self.run_install(self.manifest("file://" + self.good_dmg), path_prefix=fake_bin)
+
+        # Assert: It fails cleanly, the old build is back and no hidden entries remain.
+        self.assert_failed_cleanly(result)
+        self.assertEqual(self.installed_marker(), OLD_MARKER)
+        self.assertEqual(os.listdir(self.install_dir), ["Specula.app"])
+
+    # Summary: A signal between moving the old build aside and moving the new one in restores the old build.
+    def test_signal_during_the_swap_restores_the_existing_install(self):
+        # Arrange: Put an old build in place and make the staged move send TERM to the installer without moving.
+        self.put_old_app()
+        fake_bin = self.fake_mv("kill -TERM $PPID; exit 0")
+
+        # Act: Run the installer.
+        result = self.run_install(self.manifest("file://" + self.good_dmg), path_prefix=fake_bin)
+
+        # Assert: It exits 1, the old build is back and no hidden entries or temporary files remain.
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(self.installed_marker(), OLD_MARKER)
+        self.assertEqual(os.listdir(self.install_dir), ["Specula.app"])
+        self.assertEqual(os.listdir(self.tmp_dir), [])
+
+    # Summary: An explicitly set install directory is created when missing.
+    def test_explicit_install_dir_is_created(self):
+        # Arrange: Point the install directory at a nested path that does not exist.
+        self.install_dir = os.path.join(self.root, "nested", "apps")
+
+        # Act: Run the installer.
+        result = self.run_install(self.manifest("file://" + self.good_dmg))
+
+        # Assert: It installs into the new directory.
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.installed_marker(), NEW_MARKER)
+
+    # Summary: A missing default install directory is an error and is not created.
+    def test_missing_default_install_dir_fails(self):
+        # Arrange: Run without SPECULA_INSTALL_DIR on a machine where /Applications is replaced by a missing path.
+        env = dict(os.environ, TMPDIR=self.tmp_dir)
+        env.pop("SPECULA_INSTALL_DIR", None)
+        script = os.path.join(self.root, "install-default.sh")
+        write_file(script, read_file(INSTALL_SH).replace(":-/Applications}", ":-" + self.root + "/missing}"))
+
+        # Act: Run the modified installer.
+        result = subprocess.run(["sh", script], env=env, capture_output=True, text=True)
+
+        # Assert: It fails with exit 1 and does not create the directory.
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("does not exist", result.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.root, "missing")))
 
     # Summary: A machine that is not arm64 stops with exit code 1 before anything is installed.
     def test_non_arm64_machine_is_rejected(self):
