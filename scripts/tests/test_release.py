@@ -3,8 +3,10 @@ import importlib.util
 import io
 import json
 import os
+import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 import sys
 
@@ -86,6 +88,141 @@ class CheckVersionTest(unittest.TestCase):
         self.assertEqual(run_main(["check-version", f"v{version}"], release_script.CARGO_TOML)[0], 0)
 
 
+class VersionFromTagTest(unittest.TestCase):
+    # Summary: Only v followed by MAJOR.MINOR.PATCH in decimal digits is a release tag.
+    def test_accepts_only_v_and_three_decimal_parts(self):
+        # Act & Assert: v1.2.3 gives 1.2.3, and each malformed tag raises ReleaseError.
+        self.assertEqual(release_script.version_from_tag("v1.2.3"), "1.2.3")
+        for tag in ("vv1.2.3", "v1.2.3-rc1", "v1.2", "1.2.3", "v"):
+            with self.subTest(tag=tag):
+                with self.assertRaises(release_script.ReleaseError):
+                    release_script.version_from_tag(tag)
+
+    # Summary: The check-version command rejects a prerelease tag even when it names the workspace version.
+    def test_command_rejects_a_prerelease_tag(self):
+        with tempfile.TemporaryDirectory() as directory:
+            # Arrange: A Cargo.toml with version 1.2.3.
+            cargo_toml = write_file(directory, "Cargo.toml", CARGO_TOML_1_2_3)
+
+            # Act: Run the command with v1.2.3-rc1 and vv1.2.3.
+            prerelease, _ = run_main(["check-version", "v1.2.3-rc1"], cargo_toml)
+            doubled, _ = run_main(["check-version", "vv1.2.3"], cargo_toml)
+
+            # Assert: Both exit 1.
+            self.assertEqual((prerelease, doubled), (1, 1))
+
+
+class TagCommandTest(unittest.TestCase):
+    # Summary: The tag command prints v plus the workspace version.
+    def test_prints_v_and_the_workspace_version(self):
+        with tempfile.TemporaryDirectory() as directory:
+            # Arrange: A Cargo.toml with version 1.2.3.
+            cargo_toml = write_file(directory, "Cargo.toml", CARGO_TOML_1_2_3)
+
+            # Act: Run the command, capturing stdout.
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                code = release_script.main(["tag"], cargo_toml)
+
+            # Assert: It exits 0 and prints v1.2.3.
+            self.assertEqual(code, 0)
+            self.assertEqual(stdout.getvalue(), "v1.2.3\n")
+
+
+def git(directory, *args):
+    subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+        cwd=directory,
+        check=True,
+        capture_output=True,
+        env={**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull},
+    )
+
+
+def git_output(directory, *args):
+    return subprocess.run(
+        ["git", *args], cwd=directory, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
+class CheckOnMainTest(unittest.TestCase):
+    # Summary: A commit on main passes and a commit only on a side branch exits 1 with a message naming the ref.
+    def test_commit_must_be_an_ancestor_of_the_main_ref(self):
+        with tempfile.TemporaryDirectory() as directory:
+            # Arrange: A repository with a commit on main and another commit only on a side branch.
+            git(directory, "init", "-q", "-b", "main")
+            git(directory, "commit", "-q", "--allow-empty", "-m", "on main")
+            on_main = git_output(directory, "rev-parse", "HEAD")
+            git(directory, "checkout", "-q", "-b", "side")
+            git(directory, "commit", "-q", "--allow-empty", "-m", "on side")
+            on_side = git_output(directory, "rev-parse", "HEAD")
+
+            # Act: Check both commits against main from inside the repository.
+            previous = os.getcwd()
+            os.chdir(directory)
+            try:
+                passing, _ = run_main(["check-on-main", on_main, "main"], release_script.CARGO_TOML)
+                failing, message = run_main(["check-on-main", on_side, "main"], release_script.CARGO_TOML)
+            finally:
+                os.chdir(previous)
+
+            # Assert: Only the commit on main exits 0, and the failure message names the commit and the ref.
+            self.assertEqual((passing, failing), (0, 1))
+            self.assertIn(on_side, message)
+            self.assertIn("main", message)
+
+
+class CommandWiringTest(unittest.TestCase):
+    # Summary: sign passes minisign the key, the dmg, the .minisig path and the trusted comment.
+    def test_sign_runs_minisign_with_the_exact_arguments(self):
+        # Act: Sign a dmg with bundle.run replaced.
+        with mock.patch.object(release_script.bundle, "run") as run:
+            signature = release_script.sign("/out/Specula-1.2.3-aarch64.dmg", "/keys/release.key", "1.2.3")
+
+        # Assert: minisign gets the literal argv, and the .minisig path is returned.
+        self.assertEqual(signature, "/out/Specula-1.2.3-aarch64.dmg.minisig")
+        self.assertEqual(run.call_args.args[0], [
+            "minisign", "-S", "-s", "/keys/release.key",
+            "-m", "/out/Specula-1.2.3-aarch64.dmg",
+            "-x", "/out/Specula-1.2.3-aarch64.dmg.minisig",
+            "-t", "specula 1.2.3 darwin-aarch64",
+        ])
+
+    # Summary: verify passes minisign the public key, the dmg and the .minisig path.
+    def test_verify_runs_minisign_with_the_exact_arguments(self):
+        # Act: Verify a dmg with bundle.run replaced.
+        with mock.patch.object(release_script.bundle, "run") as run:
+            release_script.verify("/out/Specula-1.2.3-aarch64.dmg", "/keys/release.pub")
+
+        # Assert: minisign gets the literal argv.
+        self.assertEqual(run.call_args.args[0], [
+            "minisign", "-V", "-p", "/keys/release.pub",
+            "-m", "/out/Specula-1.2.3-aarch64.dmg",
+            "-x", "/out/Specula-1.2.3-aarch64.dmg.minisig",
+        ])
+
+    # Summary: package runs hdiutil create with the volume name, the staging folder, UDZO and the dmg path.
+    def test_package_runs_hdiutil_with_the_exact_arguments(self):
+        with tempfile.TemporaryDirectory() as directory:
+            # Arrange: A fake app and a Cargo.toml with version 1.2.3.
+            app = os.path.join(directory, "Specula.app")
+            os.makedirs(app)
+            cargo_toml = write_file(directory, "Cargo.toml", CARGO_TOML_1_2_3)
+
+            # Act: Package with bundle.run replaced.
+            with mock.patch.object(release_script.bundle, "run") as run:
+                dmg = release_script.package(app, directory, cargo_toml)
+
+            # Assert: hdiutil gets the literal argv around a staging folder, and the dmg is in release-artifacts.
+            expected_dmg = os.path.join(directory, "release-artifacts", "Specula-1.2.3-aarch64.dmg")
+            self.assertEqual(dmg, expected_dmg)
+            argv = run.call_args.args[0]
+            self.assertEqual(argv[:4], ["hdiutil", "create", "-volname", "Specula"])
+            self.assertEqual(argv[4], "-srcfolder")
+            self.assertEqual(argv[6:], ["-format", "UDZO", expected_dmg])
+            self.assertTrue(os.path.isabs(argv[5]))
+
+
 class NamesTest(unittest.TestCase):
     # Summary: The dmg is named Specula-{version}-aarch64.dmg and its signature adds .minisig.
     def test_dmg_and_signature_names(self):
@@ -109,7 +246,7 @@ class NamesTest(unittest.TestCase):
 
 
 class ManifestTest(unittest.TestCase):
-    # Summary: latest.json for tag v0.2.0 has the literal shape the updater reads, with the whole .minisig as the signature.
+    # Summary: latest.json for tag v0.2.0 has the literal shape the updater reads, with the given signature text kept as is.
     def test_builds_the_expected_manifest(self):
         # Act: Build the manifest for v0.2.0 with a signature text.
         manifest = release_script.build_manifest("v0.2.0", "line1\nline2\n")
@@ -204,10 +341,10 @@ class StageDmgSourceTest(unittest.TestCase):
 
 
 class UsageTest(unittest.TestCase):
-    # Summary: An unknown command and a wrong argument count exit 1.
+    # Summary: An unknown command, too few arguments and too many arguments exit 1.
     def test_bad_arguments_exit_with_one(self):
-        # Act & Assert: No command, an unknown command and a missing argument all exit 1.
-        for argv in ([], ["publish"], ["sign", "only-one"]):
+        # Act & Assert: No command, an unknown command, a missing argument and an extra argument all exit 1.
+        for argv in ([], ["publish"], ["sign", "only-one"], ["check-version", "v1.2.3", "extra"]):
             with self.subTest(argv=argv):
                 self.assertEqual(run_main(argv, release_script.CARGO_TOML)[0], 1)
 

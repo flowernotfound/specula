@@ -4,7 +4,9 @@
 import importlib.util
 import json
 import os
+import re
 import shutil
+import subprocess
 import sys
 import tempfile
 
@@ -34,18 +36,31 @@ def expected_tag(version):
     return f"v{version}"
 
 
+TAG_PATTERN = re.compile(r"v([0-9]+\.[0-9]+\.[0-9]+)")
+
+
 def version_from_tag(tag):
-    if not tag.startswith("v") or len(tag) == 1:
-        raise ReleaseError(f"Tag {tag} does not start with v followed by a version. Use a tag like v1.2.3.")
-    return tag[1:]
+    matched = TAG_PATTERN.fullmatch(tag)
+    if matched is None:
+        raise ReleaseError(f"Tag {tag} is not v followed by MAJOR.MINOR.PATCH. Use a tag like v1.2.3.")
+    return matched.group(1)
 
 
 def check_version(tag, version):
+    version_from_tag(tag)
     if tag != expected_tag(version):
         raise ReleaseError(
             f"Tag {tag} does not match the workspace version {version} (expected {expected_tag(version)}). "
             "Fix the version in Cargo.toml or the tag."
         )
+
+
+def check_on_main(commit, main_ref):
+    result = subprocess.run(["git", "merge-base", "--is-ancestor", commit, main_ref], capture_output=True, text=True)
+    if result.returncode == 1:
+        raise ReleaseError(f"Commit {commit} is not on {main_ref}. Tag a commit that has been merged to main.")
+    if result.returncode != 0:
+        raise ReleaseError(f"Could not compare {commit} with {main_ref}: {result.stderr.strip()}")
 
 
 def dmg_name(version):
@@ -139,6 +154,8 @@ def write_manifest(dmg, signature_file, tag):
 def usage():
     return (
         "Usage: release.py check-version <tag>\n"
+        "       release.py check-on-main <commit> <main-ref>\n"
+        "       release.py tag\n"
         "       release.py package <app>\n"
         "       release.py sign <dmg> <secret-key-file>\n"
         "       release.py verify <dmg> <public-key-file>\n"
@@ -147,12 +164,16 @@ def usage():
 
 
 def run_command(argv, cargo_toml_path):
-    arity = {"check-version": 1, "package": 1, "sign": 2, "verify": 2, "manifest": 3}
+    arity = {"check-version": 1, "check-on-main": 2, "tag": 0, "package": 1, "sign": 2, "verify": 2, "manifest": 3}
     if not argv or argv[0] not in arity or len(argv) - 1 != arity[argv[0]]:
         raise ReleaseError(usage())
     command, args = argv[0], argv[1:]
     if command == "check-version":
         check_version(args[0], bundle.read_version(cargo_toml_path))
+    elif command == "check-on-main":
+        check_on_main(args[0], args[1])
+    elif command == "tag":
+        print(expected_tag(bundle.read_version(cargo_toml_path)))
     elif command == "package":
         print(package(os.path.abspath(args[0]), bundle.target_dir(os.environ), cargo_toml_path))
     elif command == "sign":

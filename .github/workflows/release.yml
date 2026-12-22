@@ -20,7 +20,6 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # A tag push builds, signs with the real key and creates a draft Release.
   release:
     if: github.event_name == 'push'
     runs-on: macos-15
@@ -30,12 +29,16 @@ jobs:
     steps:
       - name: Check out the repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
       - name: Install the tools
         uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
       - name: Check that the tag matches the workspace version
         env:
           TAG: ${{ github.ref_name }}
         run: python3 scripts/release.py check-version "${TAG}"
+      - name: Check that the tagged commit is on main
+        run: python3 scripts/release.py check-on-main "${GITHUB_SHA}" origin/main
       - name: Cache the cargo build outputs
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -72,7 +75,6 @@ jobs:
           umask 077
           printf '%s\n' "${MINISIGN_SECRET_KEY}" > "${key_file}"
           python3 scripts/release.py sign "${DMG}" "${key_file}"
-      # A signature that the committed public key rejects stops the job here, before any Release exists.
       - name: Verify the signature with the committed public key
         env:
           DMG: ${{ steps.package.outputs.dmg }}
@@ -91,7 +93,6 @@ jobs:
           gh release create "${TAG}" --draft --verify-tag --generate-notes \
             "${DMG}" "${DMG}.minisig" "$(dirname "${DMG}")/latest.json"
 
-  # A pull request or a manual run goes through the same steps with a throwaway key and creates no Release.
   dry-run:
     if: github.event_name != 'push'
     runs-on: macos-15
@@ -105,7 +106,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: release
-          # Only runs outside pull requests save, so that pull requests do not fill the 10 GB cache quota; they only restore.
+          # GitHub caps the Actions cache at 10 GB per repository.
           save-if: ${{ github.event_name != 'pull_request' }}
       - name: Cache the vendored libghostty-vt
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -140,10 +141,7 @@ jobs:
           DMG: ${{ steps.package.outputs.dmg }}
         run: |
           set -euo pipefail
-          name="$(basename "${DMG}")"
-          version="${name#Specula-}"
-          version="${version%-aarch64.dmg}"
-          python3 scripts/release.py manifest "${DMG}" "${DMG}.minisig" "v${version}"
+          python3 scripts/release.py manifest "${DMG}" "${DMG}.minisig" "$(python3 scripts/release.py tag)"
       - name: Check the dmg contents
         env:
           DMG: ${{ steps.package.outputs.dmg }}

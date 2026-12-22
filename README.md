@@ -31,7 +31,17 @@ mise run bundle  # build Specula.app
 2. Push an annotated tag: `git tag -a vX.Y.Z -m vX.Y.Z && git push origin vX.Y.Z`.
 3. The Release workflow creates a draft Release with the dmg, its minisign signature and `latest.json`. Check them, then publish.
 
-The workflow signs with the secret `MINISIGN_SECRET_KEY` and verifies with `release/minisign.pub`.
+The workflow signs with the secret `MINISIGN_SECRET_KEY` and verifies with `release/minisign.pub`. Make the release key with `minisign -G -W` (no password), because the workflow cannot type one.
+
+If the workflow fails or the draft is wrong, delete the draft and the tag, merge the fix, and tag again:
+
+```sh
+gh release delete vX.Y.Z --yes
+git push --delete origin vX.Y.Z
+git tag -d vX.Y.Z
+```
+
+Once a release is published, never reuse its version. Ship X.Y.Z+1 instead.
 
 ## License
 
