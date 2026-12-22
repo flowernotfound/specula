@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const LOCK_FILE: &str = "libghostty-vt.lock";
+const ZIG_CACHE_ENV: &str = "SPECULA_ZIG_CACHE_DIR";
 
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
@@ -15,6 +16,7 @@ fn main() {
         .unwrap_or_else(|| fail("cannot find the directory two levels above crates/ghostty-vt-sys; check the repository layout"));
 
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed={ZIG_CACHE_ENV}");
     println!("cargo:rerun-if-changed={}", lock_path.display());
 
     let lock = read_lock(&lock_path);
@@ -35,7 +37,11 @@ fn main() {
     }
 
     let prefix = out_dir.join("libghostty-vt");
-    run_zig_build(&source_dir, &deps_dir, &prefix, &out_dir.join("zig-cache"));
+    let zig_cache_dir = env::var_os(ZIG_CACHE_ENV)
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| out_dir.join("zig-cache"));
+    run_zig_build(&source_dir, &deps_dir, &prefix, &zig_cache_dir);
 
     println!(
         "cargo:rustc-link-search=native={}",
@@ -86,7 +92,9 @@ fn read_lock(lock_path: &Path) -> Lock {
 
 fn run_zig_build(source_dir: &Path, deps_dir: &Path, prefix: &Path, cache_dir: &Path) {
     // By default, zig keeps adding to the cache in the source's .zig-cache and never cleans it up
-    // itself; placing it under OUT_DIR lets cargo clean remove it.
+    // itself. The cache is content-addressed, so builds that share a directory (the dev and test
+    // profiles, or CI runs that restore it) reuse each other's work. Without
+    // SPECULA_ZIG_CACHE_DIR it sits under OUT_DIR, where cargo clean removes it.
     let status = Command::new("zig")
         .current_dir(source_dir)
         .arg("build")

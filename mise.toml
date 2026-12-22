@@ -19,6 +19,11 @@ shellcheck = "0.12.0"
 #   cargo_home = "/abs/path/to/specula/.toolchain/cargo"
 # This setting does not expand ~ or {{config_root}}, and relative paths are resolved against the directory the command runs in.
 
+[env]
+# One Zig cache shared by every cargo profile (the ghostty-vt-sys build script reads this), so libghostty-vt is built once.
+# It lives under target/, so cargo clean removes it. A value already in the environment (such as CI's) wins.
+SPECULA_ZIG_CACHE_DIR = "{{ env.SPECULA_ZIG_CACHE_DIR | default(value=config_root ~ '/target/zig-cache') }}"
+
 [tasks.setup]
 description = "Initial setup (run once after mise install)"
 depends = ["vendor"]
