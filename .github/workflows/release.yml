@@ -1,0 +1,164 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/release.yml
+      - scripts/release.py
+      - scripts/bundle-app.py
+      - mise.toml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  release:
+    if: github.event_name == 'push'
+    runs-on: macos-15
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Install the tools
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+      - name: Check that the tag matches the workspace version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: python3 scripts/release.py check-version "${TAG}"
+      - name: Check that the tagged commit is on main
+        run: python3 scripts/release.py check-on-main "${GITHUB_SHA}" origin/main
+      - name: Cache the cargo build outputs
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release
+          save-if: false
+      - name: Cache the vendored libghostty-vt
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: vendor
+          key: vendor-${{ runner.os }}-${{ hashFiles('scripts/vendor-libghostty-vt.py', 'crates/ghostty-vt-sys/libghostty-vt.lock') }}
+      - name: Point the libghostty-vt build at the runner temp directory
+        run: echo "SPECULA_ZIG_CACHE_DIR=${RUNNER_TEMP}/zig-cache" >> "${GITHUB_ENV}"
+      - name: Read the zig version
+        id: zig
+        run: echo "version=$(zig version)" >> "${GITHUB_OUTPUT}"
+      - name: Cache the built libghostty-vt
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/zig-cache/prefix
+          key: ghostty-vt-${{ runner.os }}-zig${{ steps.zig.outputs.version }}-${{ hashFiles('crates/ghostty-vt-sys/libghostty-vt.lock', 'crates/ghostty-vt-sys/build.rs') }}
+      - name: Build Specula.app
+        run: mise run bundle
+      - name: Package the dmg
+        id: package
+        run: echo "dmg=$(python3 scripts/release.py package target/bundle/Specula.app)" >> "${GITHUB_OUTPUT}"
+      - name: Sign the dmg with the release key
+        env:
+          DMG: ${{ steps.package.outputs.dmg }}
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          set -euo pipefail
+          key_file="${RUNNER_TEMP}/minisign.key"
+          trap 'rm -f "${key_file}"' EXIT
+          umask 077
+          printf '%s\n' "${MINISIGN_SECRET_KEY}" > "${key_file}"
+          python3 scripts/release.py sign "${DMG}" "${key_file}"
+      - name: Verify the signature with the committed public key
+        env:
+          DMG: ${{ steps.package.outputs.dmg }}
+        run: python3 scripts/release.py verify "${DMG}" release/minisign.pub
+      - name: Write latest.json
+        env:
+          DMG: ${{ steps.package.outputs.dmg }}
+          TAG: ${{ github.ref_name }}
+        run: python3 scripts/release.py manifest "${DMG}" "${DMG}.minisig" "${TAG}"
+      - name: Create the draft Release
+        env:
+          DMG: ${{ steps.package.outputs.dmg }}
+          TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${TAG}" --draft --verify-tag --generate-notes \
+            "${DMG}" "${DMG}.minisig" "$(dirname "${DMG}")/latest.json"
+
+  dry-run:
+    if: github.event_name != 'push'
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the tools
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+      - name: Cache the cargo build outputs
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release
+          # GitHub caps the Actions cache at 10 GB per repository.
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - name: Cache the vendored libghostty-vt
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: vendor
+          key: vendor-${{ runner.os }}-${{ hashFiles('scripts/vendor-libghostty-vt.py', 'crates/ghostty-vt-sys/libghostty-vt.lock') }}
+      - name: Point the libghostty-vt build at the runner temp directory
+        run: echo "SPECULA_ZIG_CACHE_DIR=${RUNNER_TEMP}/zig-cache" >> "${GITHUB_ENV}"
+      - name: Read the zig version
+        id: zig
+        run: echo "version=$(zig version)" >> "${GITHUB_OUTPUT}"
+      - name: Cache the built libghostty-vt
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/zig-cache/prefix
+          key: ghostty-vt-${{ runner.os }}-zig${{ steps.zig.outputs.version }}-${{ hashFiles('crates/ghostty-vt-sys/libghostty-vt.lock', 'crates/ghostty-vt-sys/build.rs') }}
+      - name: Build Specula.app
+        run: mise run bundle
+      - name: Package the dmg
+        id: package
+        run: echo "dmg=$(python3 scripts/release.py package target/bundle/Specula.app)" >> "${GITHUB_OUTPUT}"
+      - name: Sign with a throwaway key and verify
+        env:
+          DMG: ${{ steps.package.outputs.dmg }}
+        run: |
+          set -euo pipefail
+          minisign -G -W -p "${RUNNER_TEMP}/dry-run.pub" -s "${RUNNER_TEMP}/dry-run.key"
+          python3 scripts/release.py sign "${DMG}" "${RUNNER_TEMP}/dry-run.key"
+          python3 scripts/release.py verify "${DMG}" "${RUNNER_TEMP}/dry-run.pub"
+      - name: Write latest.json for a placeholder tag
+        env:
+          DMG: ${{ steps.package.outputs.dmg }}
+        run: |
+          set -euo pipefail
+          python3 scripts/release.py manifest "${DMG}" "${DMG}.minisig" "$(python3 scripts/release.py tag)"
+      - name: Check the dmg contents
+        env:
+          DMG: ${{ steps.package.outputs.dmg }}
+        run: |
+          set -euo pipefail
+          mount_point="$(mktemp -d)"
+          hdiutil attach -readonly -nobrowse -mountpoint "${mount_point}" "${DMG}"
+          trap 'hdiutil detach "${mount_point}"' EXIT
+          test -d "${mount_point}/Specula.app"
+          test -L "${mount_point}/Applications"
+          test "$(readlink "${mount_point}/Applications")" = /Applications
+      - name: Upload the artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-dry-run
+          path: |
+            target/release-artifacts/*.dmg
+            target/release-artifacts/*.dmg.minisig
+            target/release-artifacts/latest.json
+          if-no-files-found: error
