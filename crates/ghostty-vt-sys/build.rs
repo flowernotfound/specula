@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const LOCK_FILE: &str = "libghostty-vt.lock";
+const OPTIMIZE_FLAG: &str = "-Doptimize=ReleaseFast";
 const ZIG_CACHE_ENV: &str = "SPECULA_ZIG_CACHE_DIR";
 
 fn main() {
@@ -36,12 +37,21 @@ fn main() {
         ));
     }
 
-    let prefix = out_dir.join("libghostty-vt");
-    let zig_cache_dir = env::var_os(ZIG_CACHE_ENV)
+    let cache_dir = env::var_os(ZIG_CACHE_ENV)
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| out_dir.join("zig-cache"));
-    run_zig_build(&source_dir, &deps_dir, &prefix, &zig_cache_dir);
+    let cached_prefix = ensure_prefix(&source_dir, &deps_dir, &cache_dir, &lock);
+    // Rebuild when the cached prefix is replaced or missing, as it is outside cargo's target directory.
+    println!(
+        "cargo:rerun-if-changed={}",
+        cached_prefix.join("stamp").display()
+    );
+    // The test binaries find libghostty-vt.dylib through DYLD_FALLBACK_LIBRARY_PATH, which cargo
+    // fills only with link search paths inside the target directory. The cache directory can be
+    // elsewhere, so link through a symlink in OUT_DIR.
+    let prefix = out_dir.join("libghostty-vt");
+    link_prefix(&cached_prefix, &prefix);
 
     println!(
         "cargo:rustc-link-search=native={}",
@@ -58,6 +68,7 @@ fn fail(message: &str) -> ! {
 }
 
 struct Lock {
+    content: String,
     version: String,
     source_sha256: String,
     deps_sha256: String,
@@ -84,36 +95,118 @@ fn read_lock(lock_path: &Path) -> Lock {
         ))
     };
     Lock {
+        content: content.clone(),
         version: value_of("version"),
         source_sha256: value_of("source_sha256"),
         deps_sha256: value_of("deps_sha256"),
     }
 }
 
-fn run_zig_build(source_dir: &Path, deps_dir: &Path, prefix: &Path, cache_dir: &Path) {
-    // By default, zig keeps adding to the cache in the source's .zig-cache and never cleans it up
-    // itself. The cache is content-addressed, so builds that share a directory (the dev and test
-    // profiles, or CI runs that restore it) reuse each other's work. Without
-    // SPECULA_ZIG_CACHE_DIR it sits under OUT_DIR, where cargo clean removes it.
+/// Returns the directory holding the built libghostty-vt, building it only when the stamp there
+/// does not match. The prefix lives in the cache directory, not in OUT_DIR, so every cargo profile
+/// shares it, and a CI cache can restore it. Zig's own cache is no help across checkouts: its
+/// manifests compare inode and mtime of the C and C++ sources, which differ after a restore.
+fn ensure_prefix(source_dir: &Path, deps_dir: &Path, cache_dir: &Path, lock: &Lock) -> PathBuf {
+    let prefix = cache_dir.join("prefix");
+    let stamp = format!(
+        "{}\nzig {}\ntarget {}\nflags {OPTIMIZE_FLAG}\n",
+        lock.content,
+        zig_version(),
+        env::var("TARGET").unwrap_or_default(),
+    );
+    let stamp_path = prefix.join("stamp");
+
+    fs::create_dir_all(cache_dir)
+        .unwrap_or_else(|error| fail(&format!("cannot create {} ({error})", cache_dir.display())));
+    // Cargo may run this script for several profiles at once, so one process builds while the
+    // others wait for the lock and then find the finished prefix.
+    let lock_file = fs::File::create(cache_dir.join("prefix.lock")).unwrap_or_else(|error| {
+        fail(&format!(
+            "cannot create the lock file in {} ({error})",
+            cache_dir.display()
+        ))
+    });
+    lock_file
+        .lock()
+        .unwrap_or_else(|error| fail(&format!("cannot lock the build of libghostty-vt ({error})")));
+
+    let is_current = fs::read_to_string(&stamp_path).is_ok_and(|content| content == stamp)
+        && prefix.join("lib").join("libghostty-vt.a").is_file()
+        && prefix
+            .join("include")
+            .join("ghostty")
+            .join("vt.h")
+            .is_file();
+    if !is_current {
+        // Build in a sibling directory and rename it, with the stamp written last, so that an
+        // interrupted build never leaves a prefix that looks finished.
+        let building = cache_dir.join(format!("prefix.building-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&building);
+        let building_args = zig_build_args(deps_dir, &cache_dir.join("zig"), &building);
+        run_zig_build(source_dir, &building_args);
+        fs::write(building.join("stamp"), &stamp)
+            .unwrap_or_else(|error| fail(&format!("cannot write the stamp ({error})")));
+        let _ = fs::remove_dir_all(&prefix);
+        fs::rename(&building, &prefix).unwrap_or_else(|error| {
+            fail(&format!(
+                "cannot move the built libghostty-vt to {} ({error})",
+                prefix.display()
+            ))
+        });
+    }
+    // The lock is released when lock_file is dropped, after the prefix is complete.
+    drop(lock_file);
+    prefix
+}
+
+fn link_prefix(cached_prefix: &Path, link: &Path) {
+    let _ = fs::remove_file(link);
+    let _ = fs::remove_dir_all(link);
+    std::os::unix::fs::symlink(cached_prefix, link).unwrap_or_else(|error| {
+        fail(&format!(
+            "cannot link {} to {} ({error})",
+            link.display(),
+            cached_prefix.display()
+        ))
+    });
+}
+
+fn zig_build_args(deps_dir: &Path, zig_cache_dir: &Path, prefix: &Path) -> Vec<String> {
+    vec![
+        "build".to_string(),
+        "--system".to_string(),
+        deps_dir.display().to_string(),
+        "--cache-dir".to_string(),
+        zig_cache_dir.display().to_string(),
+        OPTIMIZE_FLAG.to_string(),
+        "--prefix".to_string(),
+        prefix.display().to_string(),
+    ]
+}
+
+fn zig_version() -> String {
+    match Command::new("zig").arg("version").output() {
+        Ok(output) if output.status.success() => {
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        }
+        Ok(output) => fail(&format!("`zig version` failed ({})", output.status)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => fail(
+            "`zig` is not on PATH; run inside the mise environment (`mise exec -- cargo build` or `mise run ...`)",
+        ),
+        Err(error) => fail(&format!("cannot start `zig` ({error})")),
+    }
+}
+
+fn run_zig_build(source_dir: &Path, args: &[String]) {
     let status = Command::new("zig")
         .current_dir(source_dir)
-        .arg("build")
-        .arg("--system")
-        .arg(deps_dir)
-        .arg("--cache-dir")
-        .arg(cache_dir)
-        .arg("-Doptimize=ReleaseFast")
-        .arg("--prefix")
-        .arg(prefix)
+        .args(args)
         .status();
     match status {
         Ok(status) if status.success() => {}
         Ok(status) => fail(&format!(
             "the zig build of libghostty-vt failed ({status}); check the zig output above and run `mise run vendor` again"
         )),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => fail(
-            "`zig` is not on PATH; run inside the mise environment (`mise exec -- cargo build` or `mise run ...`)",
-        ),
         Err(error) => fail(&format!("cannot start `zig` ({error})")),
     }
 }
