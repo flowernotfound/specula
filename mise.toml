@@ -11,6 +11,8 @@ lefthook = "2.3.2"
 gitleaks = "8.30.1"
 actionlint = "1.7.12"
 shellcheck = "0.12.0"
+# 0.12 is the last release that makes Ed25519 keys by default; 2.x defaults to SLH-DSA keys, which minisign-verify cannot read.
+minisign = "0.12"
 "aqua:nextest-rs/nextest/cargo-nextest" = "0.9.154"
 
 # The rustup and cargo locations (RUSTUP_HOME / CARGO_HOME) differ per machine, so they are not set here.
