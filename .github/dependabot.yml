@@ -1,19 +1,19 @@
-# Dependabot updates Cargo crates and GitHub Actions. It does not read
-# mise.toml, so the mise tools are updated by hand. zig and libghostty-vt
-# versions must change together, so libghostty-vt is not tracked here either.
+# Dependabot does not read mise.toml, so the mise tools are updated by hand.
 version: 2
 updates:
   - package-ecosystem: cargo
     directory: /
     schedule:
       interval: weekly
-    # Minor and patch updates share one PR; major updates stay individual PRs.
     groups:
+      # The GPUI crates must stay on the same version.
+      gpui:
+        patterns:
+          - "gpui*"
       cargo-minor-patch:
         update-types:
           - minor
           - patch
-    # `prefix` with `include: scope` yields `chore(deps): bump ...`.
     commit-message:
       prefix: chore
       include: scope
@@ -24,8 +24,9 @@ updates:
       interval: weekly
     groups:
       github-actions:
-        patterns:
-          - "*"
+        update-types:
+          - minor
+          - patch
     commit-message:
       prefix: chore
       include: scope
