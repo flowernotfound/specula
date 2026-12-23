@@ -37,8 +37,8 @@ description = "Download the libghostty-vt tarballs and extract them into vendor/
 run = "python3 scripts/vendor-libghostty-vt.py"
 
 [tasks.check]
-description = "Checks to run before pushing (comments, crate dependency direction, fixed waits in tests, script tests, secrets, GitHub Actions workflows, Rust fmt / clippy / test)"
-depends = ["check:comments", "check:arch", "check:test-waits", "check:scripts", "check:secrets", "check:actions", "check:rust"]
+description = "Checks to run before pushing (comments, crate dependency direction, fixed waits in tests, script tests, secrets, GitHub Actions workflows, shell scripts, Rust fmt / clippy / test)"
+depends = ["check:comments", "check:arch", "check:test-waits", "check:scripts", "check:secrets", "check:actions", "check:shell", "check:rust"]
 
 [tasks."check:comments"]
 description = "Check the comment conventions (docs/development/code-comments.md)"
@@ -72,6 +72,10 @@ run = "gitleaks git --redact --verbose --no-banner --ignore-gitleaks-allow --log
 [tasks."check:actions"]
 description = "Lint the GitHub Actions workflows in .github/workflows/ (actionlint)"
 run = "actionlint"
+
+[tasks."check:shell"]
+description = "Lint the shell scripts (shellcheck script/install.sh)"
+run = "shellcheck script/install.sh"
 
 [tasks."check:rust"]
 description = "Run Rust fmt, clippy and test (cargo nextest; the workspace has no doctests)"

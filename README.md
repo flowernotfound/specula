@@ -6,13 +6,15 @@ A lightweight editor and workspace for developing with AI agents.
 
 ## Install
 
-Download `Specula-<version>-aarch64.dmg` from [Releases](https://github.com/flowernotfound/specula/releases), open it and drag Specula to Applications. Apple Silicon only.
+```sh
+curl -fsSL https://github.com/flowernotfound/specula/releases/latest/download/install.sh | sh
+```
 
-Specula is not signed with an Apple Developer ID, so macOS blocks the first launch. To open it anyway:
+This installs the latest Specula into `/Applications`. Apple Silicon only. To install somewhere else, set `SPECULA_INSTALL_DIR` on the `sh` side of the pipe (the directory is created if missing):
 
-1. Open Specula once and dismiss the warning.
-2. Open System Settings, then Privacy & Security.
-3. Under Security, click "Open Anyway" next to Specula and confirm.
+```sh
+curl -fsSL https://github.com/flowernotfound/specula/releases/latest/download/install.sh | SPECULA_INSTALL_DIR=~/Applications sh
+```
 
 ## Development
 
@@ -29,7 +31,7 @@ mise run bundle  # build Specula.app
 
 1. Raise `version` in `[workspace.package]` of `Cargo.toml` in a pull request and merge it.
 2. Push an annotated tag: `git tag -a vX.Y.Z -m vX.Y.Z && git push origin vX.Y.Z`.
-3. The Release workflow creates a draft Release with the dmg, its minisign signature and `latest.json`. Check them, then publish.
+3. The Release workflow creates a draft Release with the dmg, its minisign signature, `latest.json` and `install.sh`. Check them, then publish.
 
 The workflow signs with the secret `MINISIGN_SECRET_KEY` and verifies with `release/minisign.pub`. Make the release key with `minisign -G -W` (no password), because the workflow cannot type one.
 
