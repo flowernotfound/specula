@@ -5,6 +5,7 @@ use settings::Language;
 
 pub struct MenuTexts {
     pub about: &'static str,
+    pub check_for_updates: &'static str,
     pub open_settings: &'static str,
     /// Takes the name of the command.
     pub install_shell_command: fn(&str) -> String,
@@ -79,6 +80,13 @@ pub struct DialogTexts {
     pub install_failed: &'static str,
     /// Takes the error.
     pub executable_unknown_detail: fn(&str) -> String,
+
+    /// Takes the version of this app.
+    pub up_to_date: fn(&str) -> String,
+    /// Takes the new version and the version of this app.
+    pub update_available: fn(&str, &str) -> String,
+    /// Takes the reason.
+    pub update_check_failed: fn(&str) -> String,
 }
 
 pub fn dialogs_for(language: Language) -> &'static DialogTexts {
@@ -115,6 +123,10 @@ pub(crate) const DIALOGS_EN: DialogTexts = DialogTexts {
     executable_unknown_detail: |error| {
         format!("The location of the executable can't be determined: {error}")
     },
+
+    up_to_date: |version| format!("Specula {version} is the latest version."),
+    update_available: |new, current| format!("Specula {new} is available (you have {current})."),
+    update_check_failed: |reason| format!("Could not check for updates: {reason}"),
 };
 
 pub(crate) const DIALOGS_JA: DialogTexts = DialogTexts {
@@ -138,6 +150,10 @@ pub(crate) const DIALOGS_JA: DialogTexts = DialogTexts {
     not_in_bundle_detail: "「.app」から起動したときだけ使えます。",
     install_failed: "インストールに失敗しました",
     executable_unknown_detail: |error| format!("実行ファイルの場所を取得できませんでした: {error}"),
+
+    up_to_date: |version| format!("Specula {version} は最新です。"),
+    update_available: |new, current| format!("Specula {new} が出ています（今は {current}）。"),
+    update_check_failed: |reason| format!("アップデートを確認できませんでした: {reason}"),
 };
 
 pub fn menu_for(language: Language) -> &'static MenuTexts {
@@ -149,6 +165,7 @@ pub fn menu_for(language: Language) -> &'static MenuTexts {
 
 const EN: MenuTexts = MenuTexts {
     about: "About Specula",
+    check_for_updates: "Check for Updates…",
     open_settings: "Settings…",
     install_shell_command: |command| format!("Install Shell Command \"{command}\""),
     hide: "Hide Specula",
@@ -198,6 +215,7 @@ const EN: MenuTexts = MenuTexts {
 
 const JA: MenuTexts = MenuTexts {
     about: "Specula について",
+    check_for_updates: "アップデートを確認…",
     open_settings: "設定を開く…",
     install_shell_command: |command| format!("シェルコマンド「{command}」をインストール"),
     hide: "Specula を隠す",

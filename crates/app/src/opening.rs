@@ -892,7 +892,7 @@ mod window_tests {
         });
         assert_eq!(
             fs::read_to_string(&config).unwrap(),
-            "# Settings for Specula. Changes take effect as soon as you save.\n# Settings and their default values:\n\n# Theme: \"dusk\" or \"dawn\".\n# theme = \"dusk\"\n\n# Language: \"en\" (English) or \"ja\" (Japanese).\n# language = \"en\"\n"
+            "# Settings for Specula. Changes take effect as soon as you save.\n# Settings and their default values:\n\n# Theme: \"dusk\" or \"dawn\".\n# theme = \"dusk\"\n\n# Language: \"en\" (English) or \"ja\" (Japanese).\n# language = \"en\"\n\n# Automatic update check: true or false. When false, Specula does not check for a newer release\n# by itself. The menu item \"Check for Updates…\" still works.\n# auto_update = true\n"
         );
 
         // Arrange: Rewrite the content, and open another window.

@@ -8,6 +8,7 @@ mod single_instance;
 #[cfg(test)]
 mod test_support;
 mod texts;
+mod update_check;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -170,6 +171,7 @@ fn main() -> ExitCode {
         });
         actions::register(cx);
         opening::install_notice_window_opener(cx);
+        update_check::start_auto_check(cx);
         match target {
             Some(target) => open_target(target, cx),
             None => open_folder(None, cx),

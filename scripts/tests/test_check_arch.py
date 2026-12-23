@@ -23,6 +23,7 @@ DEPENDENCIES = {
     "specula-http": [("gpui_http_client", None)],
     "settings": [],
     "launch": [("project", None), ("session", None)],
+    "update": [],
     "ui": [
         ("gpui", None),
         ("project", None),

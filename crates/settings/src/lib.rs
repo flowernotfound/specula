@@ -16,6 +16,7 @@ const APP_DIR: &str = "specula";
 pub const CONFIG_FILE: &str = "config.toml";
 const THEME_KEY: &str = "theme";
 const LANGUAGE_KEY: &str = "language";
+const AUTO_UPDATE_KEY: &str = "auto_update";
 const COMMENTED_THEME_LINE: &str = "# theme = \"dusk\"\n";
 const COMMENTED_LANGUAGE_LINE: &str = "# language = \"en\"\n";
 
@@ -26,10 +27,22 @@ fn template(language: Language) -> &'static str {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub theme: ThemeName,
     pub language: Language,
+    /// Whether the app checks for a newer release by itself.
+    pub auto_update: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            theme: ThemeName::default(),
+            language: Language::default(),
+            auto_update: true,
+        }
+    }
 }
 
 /// A setting that takes one of a fixed set of names.
@@ -134,6 +147,8 @@ impl_choice!(ThemeName, Setting::Theme);
 pub enum SettingsErrorKind {
     /// The value of `setting` is not a string.
     NotAString { setting: Setting },
+    /// The value of the setting with the key `key` is not `true` or `false`.
+    NotABoolean { key: &'static str },
     /// The value of `setting` is a string that is not one of `allowed`.
     UnknownValue {
         setting: Setting,
@@ -214,6 +229,25 @@ fn read_choice<T: Choice>(
     }
 }
 
+fn read_bool(
+    text: &str,
+    name: &'static str,
+    key: &Key,
+    item: &Item,
+    target: &mut bool,
+    errors: &mut Vec<SettingsError>,
+) {
+    match item.as_bool() {
+        Some(value) => *target = value,
+        None => errors.push(error_at(
+            text,
+            key,
+            item,
+            SettingsErrorKind::NotABoolean { key: name },
+        )),
+    }
+}
+
 pub fn parse(text: &str) -> Loaded {
     let document = match Document::parse(text) {
         Ok(document) => document,
@@ -239,6 +273,14 @@ pub fn parse(text: &str) -> Loaded {
         match name {
             THEME_KEY => read_choice(text, key, item, &mut settings.theme, &mut errors),
             LANGUAGE_KEY => read_choice(text, key, item, &mut settings.language, &mut errors),
+            AUTO_UPDATE_KEY => read_bool(
+                text,
+                AUTO_UPDATE_KEY,
+                key,
+                item,
+                &mut settings.auto_update,
+                &mut errors,
+            ),
             _ => errors.push(error_at(
                 text,
                 key,
@@ -356,6 +398,20 @@ pub fn ensure_file(path: &Path, language: Language) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    // Summary: `auto_update` is true by default, and the template parses to the defaults.
+    #[test]
+    fn auto_update_is_on_by_default() {
+        // Act & Assert: The default settings and an empty file turn it on.
+        assert!(Settings::default().auto_update);
+        assert!(parse("").settings.unwrap().auto_update);
+
+        // Act & Assert: Both templates mention the key, and leave it commented out.
+        for template in [TEMPLATE_EN, TEMPLATE_JA] {
+            assert!(template.contains("\n# auto_update = true\n"));
+            assert_eq!(parse(template).settings, Some(Settings::default()));
+        }
+    }
+
     // Summary: `parse` returns the settings and the error messages with lines (1-based) for each
     // input, and returns all errors when there are several.
     #[test]
@@ -376,11 +432,37 @@ mod tests {
                 vec![],
             ),
             ("language = \"en\"\n", dusk, vec![]),
+            ("auto_update = true\n", dusk, vec![]),
+            (
+                "auto_update = false\n",
+                Some(Settings {
+                    auto_update: false,
+                    ..Settings::default()
+                }),
+                vec![],
+            ),
+            (
+                "\nauto_update = \"false\"\n",
+                dusk,
+                vec![SettingsError::new(
+                    Some(2),
+                    SettingsErrorKind::NotABoolean { key: "auto_update" },
+                )],
+            ),
+            (
+                "auto_update = 0\n",
+                dusk,
+                vec![SettingsError::new(
+                    Some(1),
+                    SettingsErrorKind::NotABoolean { key: "auto_update" },
+                )],
+            ),
             (
                 "language = \"ja\"\ntheme = \"dawn\"\n",
                 Some(Settings {
                     theme: ThemeName::Dawn,
                     language: Language::Ja,
+                    ..Settings::default()
                 }),
                 vec![],
             ),
@@ -616,7 +698,7 @@ mod tests {
         // errors.
         assert_eq!(
             english,
-            "# Settings for Specula. Changes take effect as soon as you save.\n# Settings and their default values:\n\n# Theme: \"dusk\" or \"dawn\".\n# theme = \"dusk\"\n\n# Language: \"en\" (English) or \"ja\" (Japanese).\nlanguage = \"en\"\n"
+            "# Settings for Specula. Changes take effect as soon as you save.\n# Settings and their default values:\n\n# Theme: \"dusk\" or \"dawn\".\n# theme = \"dusk\"\n\n# Language: \"en\" (English) or \"ja\" (Japanese).\nlanguage = \"en\"\n\n# Automatic update check: true or false. When false, Specula does not check for a newer release\n# by itself. The menu item \"Check for Updates…\" still works.\n# auto_update = true\n"
         );
         assert_eq!(
             parse(&english),
@@ -630,7 +712,7 @@ mod tests {
         );
         assert_eq!(
             japanese,
-            "# Specula の設定。保存するとすぐに反映される。\n# 項目と既定の値：\n\n# テーマ。使えるのは \"dusk\"（夕暮れ）と \"dawn\"（夜明け）。\n# theme = \"dusk\"\n\n# 言語。使えるのは \"en\"（English）と \"ja\"（日本語）。\nlanguage = \"ja\"\n"
+            "# Specula の設定。保存するとすぐに反映される。\n# 項目と既定の値：\n\n# テーマ。使えるのは \"dusk\"（夕暮れ）と \"dawn\"（夜明け）。\n# theme = \"dusk\"\n\n# 言語。使えるのは \"en\"（English）と \"ja\"（日本語）。\nlanguage = \"ja\"\n\n# 自動のアップデート確認。true か false。false にすると、Specula は新しい版を自分では確認しない。\n# メニューの「アップデートを確認…」は使える。\n# auto_update = true\n"
         );
         assert_eq!(
             parse(&japanese),
@@ -697,11 +779,11 @@ mod tests {
         // with the values that can be used, and reads without errors.
         assert_eq!(
             english,
-            "# Settings for Specula. Changes take effect as soon as you save.\n# Settings and their default values:\n\n# Theme: \"dusk\" or \"dawn\".\ntheme = \"dawn\"\n\n# Language: \"en\" (English) or \"ja\" (Japanese).\n# language = \"en\"\n"
+            "# Settings for Specula. Changes take effect as soon as you save.\n# Settings and their default values:\n\n# Theme: \"dusk\" or \"dawn\".\ntheme = \"dawn\"\n\n# Language: \"en\" (English) or \"ja\" (Japanese).\n# language = \"en\"\n\n# Automatic update check: true or false. When false, Specula does not check for a newer release\n# by itself. The menu item \"Check for Updates…\" still works.\n# auto_update = true\n"
         );
         assert_eq!(
             japanese,
-            "# Specula の設定。保存するとすぐに反映される。\n# 項目と既定の値：\n\n# テーマ。使えるのは \"dusk\"（夕暮れ）と \"dawn\"（夜明け）。\ntheme = \"dawn\"\n\n# 言語。使えるのは \"en\"（English）と \"ja\"（日本語）。\n# language = \"en\"\n"
+            "# Specula の設定。保存するとすぐに反映される。\n# 項目と既定の値：\n\n# テーマ。使えるのは \"dusk\"（夕暮れ）と \"dawn\"（夜明け）。\ntheme = \"dawn\"\n\n# 言語。使えるのは \"en\"（English）と \"ja\"（日本語）。\n# language = \"en\"\n\n# 自動のアップデート確認。true か false。false にすると、Specula は新しい版を自分では確認しない。\n# メニューの「アップデートを確認…」は使える。\n# auto_update = true\n"
         );
         for text in [english, japanese] {
             assert_eq!(

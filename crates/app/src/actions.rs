@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use gpui::{Action, App, KeyBinding, Menu, MenuItem, OsAction, PromptLevel, WindowHandle, actions};
 
 use crate::texts::{dialogs, menu_for};
-use crate::{opening, shell_command};
+use crate::{opening, shell_command, update_check};
 use file_view::{Redo, Undo};
 use settings::{Language, ThemeName};
 use sidebar::{file_finder, file_tree, search_panel};
@@ -22,6 +22,7 @@ actions!(
     specula,
     [
         About,
+        CheckForUpdates,
         InstallShellCommand,
         Hide,
         HideOthers,
@@ -60,6 +61,7 @@ pub fn register(cx: &mut App) {
     ]);
     cx.on_action(|_: &Quit, cx| cx.defer(request_quit));
     cx.on_action(|_: &About, cx| cx.defer(show_about));
+    cx.on_action(|_: &CheckForUpdates, cx| cx.defer(update_check::check_from_menu));
     cx.on_action(|_: &OpenSettings, cx| cx.defer(opening::open_settings_file));
     cx.on_action(|_: &InstallShellCommand, cx| cx.defer(shell_command::install_from_menu));
     cx.on_action(|_: &Hide, cx| cx.hide());
@@ -144,6 +146,7 @@ fn menus(current_theme: ThemeName, language: Language) -> Vec<Menu> {
     vec![
         Menu::new("Specula").items([
             MenuItem::action(texts.about, About),
+            MenuItem::action(texts.check_for_updates, CheckForUpdates),
             MenuItem::action(texts.open_settings, OpenSettings),
             MenuItem::action(
                 (texts.install_shell_command)(launch::shell_command::COMMAND_NAME),
@@ -265,15 +268,23 @@ mod tests {
         assert!(names.contains(&"Install Shell Command \"specula\"".to_owned()));
     }
 
-    // Summary: In the app menu, the settings item comes right after the About item.
+    // Summary: In the app menu, the update check item comes right after the About item, and the
+    // settings item follows it.
     #[test]
-    fn app_menu_has_open_settings_after_about() {
-        // Act: Build the menu.
-        let menus = menus(ThemeName::Dusk, Language::En);
+    fn app_menu_has_check_for_updates_after_about() {
+        // Act: Build the menu in each language.
+        let english = menus(ThemeName::Dusk, Language::En);
+        let japanese = menus(ThemeName::Dusk, Language::Ja);
 
-        // Assert: The second item of the first menu is the settings item.
-        let names = menu_item_names(&menus[0]);
-        assert_eq!(names[..2], ["About Specula", "Settings…"]);
+        // Assert: The second item of the first menu is the update check, then the settings.
+        assert_eq!(
+            menu_item_names(&english[0])[..3],
+            ["About Specula", "Check for Updates…", "Settings…"]
+        );
+        assert_eq!(
+            menu_item_names(&japanese[0])[..3],
+            ["Specula について", "アップデートを確認…", "設定を開く…"]
+        );
     }
 
     fn named_items(menus: &[Menu]) -> Vec<(String, Vec<String>)> {
@@ -303,6 +314,7 @@ mod tests {
                     "Specula".to_owned(),
                     strings(&[
                         "About Specula",
+                        "Check for Updates…",
                         "Settings…",
                         "Install Shell Command \"specula\"",
                         "Hide Specula",
@@ -369,6 +381,7 @@ mod tests {
                     "Specula".to_owned(),
                     strings(&[
                         "Specula について",
+                        "アップデートを確認…",
                         "設定を開く…",
                         "シェルコマンド「specula」をインストール",
                         "Specula を隠す",
@@ -850,7 +863,7 @@ mod tests {
         // settings become Dawn.
         assert_eq!(
             fs::read_to_string(&config).unwrap(),
-            "# Settings for Specula. Changes take effect as soon as you save.\n# Settings and their default values:\n\n# Theme: \"dusk\" or \"dawn\".\ntheme = \"dawn\"\n\n# Language: \"en\" (English) or \"ja\" (Japanese).\n# language = \"en\"\n"
+            "# Settings for Specula. Changes take effect as soon as you save.\n# Settings and their default values:\n\n# Theme: \"dusk\" or \"dawn\".\ntheme = \"dawn\"\n\n# Language: \"en\" (English) or \"ja\" (Japanese).\n# language = \"en\"\n\n# Automatic update check: true or false. When false, Specula does not check for a newer release\n# by itself. The menu item \"Check for Updates…\" still works.\n# auto_update = true\n"
         );
         assert_eq!(current_settings_theme(cx), ThemeName::Dawn);
     }
@@ -880,6 +893,7 @@ mod tests {
             Settings {
                 theme: ThemeName::Dawn,
                 language: Language::Ja,
+                ..Settings::default()
             }
         );
         assert_eq!(menu_names_now(cx)[1], "ファイル");

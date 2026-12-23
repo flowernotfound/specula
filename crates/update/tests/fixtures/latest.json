@@ -1,0 +1,10 @@
+{
+  "version": "0.1.0",
+  "notes_url": "https://github.com/flowernotfound/specula/releases/tag/v0.1.0",
+  "platforms": {
+    "darwin-aarch64": {
+      "url": "https://github.com/flowernotfound/specula/releases/download/v0.1.0/Specula-0.1.0-aarch64.dmg",
+      "signature": "untrusted comment: signature from minisign secret key\nRUTUkeXJJz/8fxs9UHaB0Jigqq7fsZWJNixXB7Qbf0joRXqZ/3Kw72IP+TwB6NCbS/rDRkZu0/J94uXaETr7Uw9Lpfl0F7NrQAw=\ntrusted comment: specula 0.1.0 darwin-aarch64\nz+mSceaww33j85o/uWDGmf9at8Slekm/0NqUZyiqYQwCjIXDXNXLz3+sZefPzjsPOrgOaSNQS+Ig4auafZAjDQ==\n"
+    }
+  }
+}

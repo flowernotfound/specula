@@ -41,6 +41,7 @@ LAYERS = {
     "specula-http": LEAF,
     "settings": LEAF,
     "launch": LEAF,
+    "update": LEAF,
     "test_wait": LEAF,
     "ui": FOUNDATION,
     "terminal_view": VIEW,

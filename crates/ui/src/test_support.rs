@@ -127,6 +127,18 @@ pub fn use_language(cx: &mut App, language: Language) {
     cx.refresh_windows();
 }
 
+/// Switches `auto_update` of the settings, as the settings do when the file changes. Needs the
+/// settings to be installed (`install_defaults`).
+pub fn use_auto_update(cx: &mut App, auto_update: bool) {
+    settings::set_current(
+        Settings {
+            auto_update,
+            ..*settings::current(cx)
+        },
+        cx,
+    );
+}
+
 pub fn install_in_home(cx: &mut App, home: &Path) {
     settings::install_with(cx, |name| {
         (name == "HOME").then(|| home.as_os_str().to_owned())

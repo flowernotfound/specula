@@ -1,16 +1,21 @@
 use std::path::Path;
 
 use gpui::{
-    App, Context, Global, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent, ParentElement, Styled, TitlebarOptions, Window, WindowOptions, div, point, px,
+    App, ClickEvent, Context, Global, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    MouseMoveEvent, ParentElement, StatefulInteractiveElement, Styled, TitlebarOptions, Window,
+    WindowOptions, div, point, px,
 };
 
 use ui::theme::Theme;
+use ui::update::{UpdateState, state as update_state};
 
+use super::texts::texts;
 use super::{DEFAULT_TITLE, TAB_FONT_SIZE_PX, TITLE_BAR_HEIGHT_PX, Workspace};
 
 const TITLE_BAR_TITLE_MARGIN_PX: f32 = 80.0;
 const TRAFFIC_LIGHT_POSITION_PX: (f32, f32) = (12.0, 9.0);
+const UPDATE_BUTTON_MARGIN_PX: f32 = 8.0;
+const UPDATE_BUTTON_HEIGHT_PX: f32 = 22.0;
 
 pub(super) fn title_for(folder: Option<&Path>) -> String {
     match folder {
@@ -58,8 +63,36 @@ pub(crate) fn window_options(folder: Option<&Path>) -> WindowOptions {
 }
 
 impl Workspace {
+    fn render_update_button(cx: &App) -> Option<impl IntoElement + use<>> {
+        let UpdateState::Available { version, notes_url } = update_state(cx).clone() else {
+            return None;
+        };
+        let theme = *Theme::of(cx);
+        let label = (texts(cx).update_available)(&version);
+        Some(
+            div()
+                .id("title-bar-update")
+                .debug_selector(|| "title-bar-update".into())
+                .absolute()
+                .right(px(UPDATE_BUTTON_MARGIN_PX))
+                .flex()
+                .items_center()
+                .px(px(8.0))
+                .h(px(UPDATE_BUTTON_HEIGHT_PX))
+                .rounded(px(theme.radius.small))
+                .bg(theme.surface.raised)
+                .text_color(theme.text.primary)
+                .hover(|style| style.bg(theme.surface.hover))
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_: &ClickEvent, _, cx| cx.open_url(&notes_url))
+                .child(label),
+        )
+    }
+
     pub(super) fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *Theme::of(cx);
+        let update_button = Self::render_update_button(cx);
         div()
             .id("title-bar")
             .debug_selector(|| "title-bar".into())
@@ -98,6 +131,7 @@ impl Workspace {
                     .truncate()
                     .child(self.title.clone()),
             )
+            .children(update_button)
     }
 }
 
@@ -252,6 +286,95 @@ mod tests {
 
         // Assert: Nothing is called.
         assert_eq!(take_title_bar_operations(), []);
+    }
+
+    fn available(version: &str) -> UpdateState {
+        UpdateState::Available {
+            version: version.to_owned(),
+            notes_url: format!("https://example.test/notes/{version}"),
+        }
+    }
+
+    fn update_button_drawn(cx: &mut TestAppContext, window: usize) -> bool {
+        let handle = cx.windows()[window];
+        let visual = VisualTestContext::from_window(handle, cx).into_mut();
+        ui::test_support::draw(visual);
+        ui::test_support::is_drawn(visual, "title-bar-update".to_owned())
+    }
+
+    // Summary: The update button is drawn in the title bar of every window while a newer release
+    // is available, and is not drawn when the state is idle.
+    #[gpui::test]
+    fn update_button_follows_the_state_in_every_window(cx: &mut TestAppContext) {
+        // Arrange: Open two windows.
+        let _fixture = setup(cx);
+        open(cx, None);
+        open(cx, None);
+
+        // Act & Assert: Idle draws no button in either window.
+        assert!(!update_button_drawn(cx, 0));
+        assert!(!update_button_drawn(cx, 1));
+
+        // Act: Report an available release.
+        cx.update(|cx| ui::update::set_state(available("0.1.0"), cx));
+
+        // Assert: Both windows draw the button.
+        assert!(update_button_drawn(cx, 0));
+        assert!(update_button_drawn(cx, 1));
+
+        // Act: Report that the app is up to date.
+        cx.update(|cx| ui::update::set_state(UpdateState::Idle, cx));
+
+        // Assert: The button is gone from both windows.
+        assert!(!update_button_drawn(cx, 0));
+        assert!(!update_button_drawn(cx, 1));
+    }
+
+    // Summary: Clicking the update button opens the notes URL of the available release.
+    #[gpui::test]
+    fn clicking_the_update_button_opens_the_notes_url(cx: &mut TestAppContext) {
+        // Arrange: Open a window and report an available release.
+        let _fixture = setup(cx);
+        open_active_window(cx, None);
+        cx.update(|cx| ui::update::set_state(available("0.1.0"), cx));
+        assert!(update_button_drawn(cx, 0));
+        assert_eq!(cx.opened_url(), None);
+        let button = debug_bounds_of(cx, "title-bar-update").center();
+
+        // Act: Click the button.
+        click(cx, f32::from(button.x), f32::from(button.y), 1);
+
+        // Assert: The notes URL is opened.
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("https://example.test/notes/0.1.0")
+        );
+    }
+
+    // Summary: The update button states the version in the language of the settings, and stays
+    // inside the title bar on the right of the title.
+    #[gpui::test]
+    fn update_button_is_labelled_in_the_language_and_sits_on_the_right(cx: &mut TestAppContext) {
+        // Arrange: Open a window and report an available release.
+        let _fixture = setup(cx);
+        open_active_window(cx, None);
+        cx.update(|cx| ui::update::set_state(available("0.1.0"), cx));
+
+        // Act: Read the labels and the positions.
+        let english = cx.update(|cx| (texts(cx).update_available)("0.1.0"));
+        cx.update(|cx| ui::test_support::use_language(cx, settings::Language::Ja));
+        let japanese = cx.update(|cx| (texts(cx).update_available)("0.1.0"));
+        assert!(update_button_drawn(cx, 0));
+        let bar = debug_bounds_of(cx, "title-bar");
+        let title = debug_bounds_of(cx, "title-bar-title");
+        let button = debug_bounds_of(cx, "title-bar-update");
+
+        // Assert: The labels are the wording of the table, and the button is inside the bar and
+        // right of the title.
+        assert_eq!(english, "Update available: 0.1.0");
+        assert_eq!(japanese, "アップデートあり: 0.1.0");
+        assert!(button.right() <= bar.right());
+        assert!(button.left() > title.right());
     }
 
     // Summary: The title bar is drawn at the top edge of the window, full width and 34px high.

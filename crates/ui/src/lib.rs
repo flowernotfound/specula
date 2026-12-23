@@ -17,3 +17,4 @@ pub mod text_input;
 pub mod texts;
 pub mod theme;
 pub mod tooltip;
+pub mod update;

@@ -857,7 +857,7 @@ mod tests {
     // Summary: Each kind of settings error reads as a sentence in each language.
     #[test]
     fn banner_message_speaks_each_language() {
-        // Arrange: One error of each of the five kinds, the first with a line.
+        // Arrange: One error of each of the six kinds, the first with a line.
         let theme = settings::Setting::Theme;
         let kinds = [
             SettingsErrorKind::UnknownValue {
@@ -877,6 +877,7 @@ mod tests {
             SettingsErrorKind::Unreadable {
                 reason: "permission denied".to_owned(),
             },
+            SettingsErrorKind::NotABoolean { key: "auto_update" },
         ];
         let errors: Vec<SettingsError> = kinds
             .iter()
@@ -891,11 +892,11 @@ mod tests {
         // as they are.
         assert_eq!(
             banner_message(&errors, Language::En),
-            "The settings file has errors: theme: unknown theme \"nope\". Use \"dusk\" or \"dawn\" (line 3) and 4 more"
+            "The settings file has errors: theme: unknown theme \"nope\". Use \"dusk\" or \"dawn\" (line 3) and 5 more"
         );
         assert_eq!(
             banner_message(&errors, Language::Ja),
-            "設定ファイルに誤りがあります：theme：知らないテーマ「nope」。使えるのは \"dusk\"・\"dawn\"（3 行目） ほか 4 件"
+            "設定ファイルに誤りがあります：theme：知らないテーマ「nope」。使えるのは \"dusk\"・\"dawn\"（3 行目） ほか 5 件"
         );
 
         // Act & Assert: Every kind reads in each language.
@@ -905,6 +906,7 @@ mod tests {
             "syntax error: expected `=`",
             "unknown setting \"colour\"",
             "can't read the settings file: permission denied",
+            "auto_update: write it as true or false",
         ];
         let japanese = [
             "theme：知らないテーマ「nope」。使えるのは \"dusk\"・\"dawn\"",
@@ -912,6 +914,7 @@ mod tests {
             "書式の誤り：expected `=`",
             "知らない項目「colour」",
             "設定ファイルを読めない：permission denied",
+            "auto_update：true か false で書く",
         ];
         for (index, kind) in kinds.iter().enumerate() {
             assert_eq!(settings_error(Language::En, kind), english[index]);

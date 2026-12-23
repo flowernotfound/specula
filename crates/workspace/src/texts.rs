@@ -19,6 +19,8 @@ pub struct Texts {
     pub settings_syntax: fn(&str) -> String,
     /// Takes the key of the setting.
     pub settings_not_a_string: fn(&str) -> String,
+    /// Takes the key of the setting.
+    pub settings_not_a_boolean: fn(&str) -> String,
     /// Takes the key of the setting, what it is called, the value that was written, and the
     /// values that can be used.
     pub settings_unknown_value: fn(&str, &str, &str, &[&str]) -> String,
@@ -26,6 +28,9 @@ pub struct Texts {
     pub settings_unknown_key: fn(&str) -> String,
     /// Takes the reason.
     pub settings_unreadable: fn(&str) -> String,
+
+    /// Takes the version.
+    pub update_available: fn(&str) -> String,
 
     pub files_label: &'static str,
     pub search_label: &'static str,
@@ -73,6 +78,7 @@ pub fn settings_error(language: Language, kind: &SettingsErrorKind) -> String {
     let texts = texts_for(language);
     match kind {
         SettingsErrorKind::NotAString { setting } => (texts.settings_not_a_string)(setting.key()),
+        SettingsErrorKind::NotABoolean { key } => (texts.settings_not_a_boolean)(key),
         SettingsErrorKind::UnknownValue {
             setting,
             value,
@@ -107,6 +113,7 @@ pub(crate) const EN: Texts = Texts {
     banner_rest: |others| format!(" and {others} more"),
     settings_syntax: |message| format!("syntax error: {message}"),
     settings_not_a_string: |setting| format!("{setting}: write it as a string"),
+    settings_not_a_boolean: |setting| format!("{setting}: write it as true or false"),
     settings_unknown_value: |setting, noun, value, allowed| {
         format!(
             "{setting}: unknown {noun} \"{value}\". Use {}",
@@ -115,6 +122,8 @@ pub(crate) const EN: Texts = Texts {
     },
     settings_unknown_key: |name| format!("unknown setting \"{name}\""),
     settings_unreadable: |reason| format!("can't read the settings file: {reason}"),
+
+    update_available: |version| format!("Update available: {version}"),
 
     files_label: "Files",
     search_label: "Search",
@@ -149,6 +158,7 @@ pub(crate) const JA: Texts = Texts {
     banner_rest: |others| format!(" ほか {others} 件"),
     settings_syntax: |message| format!("書式の誤り：{message}"),
     settings_not_a_string: |setting| format!("{setting}：文字列で書く"),
+    settings_not_a_boolean: |setting| format!("{setting}：true か false で書く"),
     settings_unknown_value: |setting, noun, value, allowed| {
         format!(
             "{setting}：知らない{noun}「{value}」。使えるのは {}",
@@ -157,6 +167,8 @@ pub(crate) const JA: Texts = Texts {
     },
     settings_unknown_key: |name| format!("知らない項目「{name}」"),
     settings_unreadable: |reason| format!("設定ファイルを読めない：{reason}"),
+
+    update_available: |version| format!("アップデートあり: {version}"),
 
     files_label: "ファイル",
     search_label: "検索",
