@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 sys.dont_write_bytecode = True
@@ -11,6 +12,8 @@ sys.dont_write_bytecode = True
 INSTALL_SH = os.path.join(os.path.dirname(__file__), "..", "..", "script", "install.sh")
 NEW_MARKER = "new build\n"
 OLD_MARKER = "old build\n"
+RESTART_HINT = "Specula is running. Restart it to use the new version."
+START_DEADLINE_SECONDS = 30
 
 
 def write_file(path, content):
@@ -149,6 +152,112 @@ class InstallShTest(unittest.TestCase):
         attached = subprocess.run(["hdiutil", "info"], capture_output=True, text=True).stdout
         self.assertNotIn(self.tmp_dir, attached)
         self.assertIn("does not contain Specula.app", result.stderr)
+
+    def put_executable(self, app_parent):
+        exe = os.path.join(app_parent, "Specula.app", "Contents", "MacOS", "specula")
+        os.makedirs(os.path.dirname(exe), exist_ok=True)
+        shutil.copy(sys.executable, exe)
+        # An unsigned copy inside an .app makes macOS reject it as damaged, so the copy is ad-hoc signed.
+        signed = subprocess.run(["codesign", "--force", "-s", "-", exe], capture_output=True, text=True)
+        self.assertEqual(signed.returncode, 0, "codesign failed: " + signed.stderr)
+        write_file(os.path.join(app_parent, "Specula.app", "marker"), OLD_MARKER)
+        return exe
+
+    def start_process(self, exe):
+        # Copied arm64e system binaries such as /bin/sleep are killed, so the process is a copy of the interpreter.
+        env = dict(os.environ, PYTHONHOME=sys.base_prefix)
+        process = subprocess.Popen([exe, "-c", "import time; time.sleep(300)"], env=env)
+
+        def stop():
+            process.kill()
+            process.wait()
+
+        self.addCleanup(stop)
+        expected = "n" + os.path.realpath(exe)
+        deadline = time.monotonic() + START_DEADLINE_SECONDS
+        while expected not in self.mapped_files(process.pid):
+            if process.poll() is not None or time.monotonic() > deadline:
+                self.fail("the test process did not start from " + exe)
+            time.sleep(0.01)
+
+    def mapped_files(self, pid):
+        result = subprocess.run(["lsof", "-a", "-p", str(pid), "-d", "txt", "-Fn"], capture_output=True, text=True)
+        return result.stdout.splitlines()
+
+    # Summary: The restart hint is printed when the replaced app's executable is running.
+    def test_hint_is_printed_when_the_replaced_app_is_running(self):
+        # Arrange: Run a process from the old app in the install directory.
+        self.start_process(self.put_executable(self.install_dir))
+
+        # Act: Run the installer.
+        result = self.run_install(self.manifest("file://" + self.good_dmg))
+
+        # Assert: It installs the new build and prints the hint.
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.installed_marker(), NEW_MARKER)
+        self.assertIn(RESTART_HINT, result.stdout)
+
+    # Summary: The restart hint is not printed when only a specula process from another directory is running.
+    def test_hint_is_not_printed_for_a_process_from_another_directory(self):
+        # Arrange: Run a process from an app outside the install directory and leave the installed app stopped.
+        self.put_executable(self.install_dir)
+        other = os.path.join(self.root, "other")
+        self.start_process(self.put_executable(other))
+
+        # Act: Run the installer.
+        result = self.run_install(self.manifest("file://" + self.good_dmg))
+
+        # Assert: It installs the new build without the hint.
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.installed_marker(), NEW_MARKER)
+        self.assertNotIn(RESTART_HINT, result.stdout)
+
+    # Summary: The restart hint is printed when the install directory is passed as a symlink.
+    def test_hint_is_printed_when_the_install_directory_is_a_symlink(self):
+        # Arrange: Run a process from the old app in the real directory and pass a symlink to it.
+        real = os.path.join(self.root, "real")
+        self.start_process(self.put_executable(real))
+        link = os.path.join(self.root, "link")
+        os.symlink(real, link)
+        self.install_dir = link
+
+        # Act: Run the installer.
+        result = self.run_install(self.manifest("file://" + self.good_dmg))
+
+        # Assert: It installs the new build and prints the hint.
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.installed_marker(), NEW_MARKER)
+        self.assertIn(RESTART_HINT, result.stdout)
+
+    # Summary: A fresh install does not print the restart hint even when a specula process from another directory is running.
+    def test_hint_is_not_printed_on_a_fresh_install(self):
+        # Arrange: Run a process from an app outside the empty install directory.
+        self.start_process(self.put_executable(os.path.join(self.root, "other")))
+
+        # Act: Run the installer.
+        result = self.run_install(self.manifest("file://" + self.good_dmg))
+
+        # Assert: It installs the new build without the hint.
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.installed_marker(), NEW_MARKER)
+        self.assertNotIn(RESTART_HINT, result.stdout)
+
+    # Summary: A failing lsof does not stop the install and prints no restart hint.
+    def test_failing_lsof_does_not_stop_the_install(self):
+        # Arrange: Run a process from the old app and put a fake lsof that exits 1 first on PATH.
+        self.start_process(self.put_executable(self.install_dir))
+        fake_bin = os.path.join(self.root, "bin")
+        fake_lsof = os.path.join(fake_bin, "lsof")
+        write_file(fake_lsof, "#!/bin/sh\nexit 1\n")
+        os.chmod(fake_lsof, 0o755)
+
+        # Act: Run the installer.
+        result = self.run_install(self.manifest("file://" + self.good_dmg), path_prefix=fake_bin)
+
+        # Assert: It exits 0, installs the new build and prints no hint.
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.installed_marker(), NEW_MARKER)
+        self.assertNotIn(RESTART_HINT, result.stdout)
 
     def fake_mv(self, on_installing):
         fake_bin = os.path.join(self.root, "bin")

@@ -32,6 +32,16 @@ cleanup() {
   fi
 }
 
+app_is_running() {
+  exe_dir="$(cd -P "$1/Contents/MacOS" 2>/dev/null && pwd)" || return 1
+  for pid in $(pgrep -x specula 2>/dev/null); do
+    if lsof -a -p "${pid}" -d txt -Fn 2>/dev/null | grep -qxF "n${exe_dir}/specula"; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
@@ -70,7 +80,10 @@ rm -rf "${staging}" "${old}"
 ditto "${mount_point}/Specula.app" "${staging}" || fail "Could not copy Specula.app into ${install_dir}."
 
 replaced=no
+running=no
 if [ -e "${target}" ]; then
+  # After the app is renamed, lsof reports the renamed path of a running executable.
+  if app_is_running "${target}"; then running=yes; fi
   mv "${target}" "${old}" || fail "Could not move the existing ${target} aside."
   replaced=yes
 fi
@@ -80,6 +93,6 @@ rm -rf "${old}"
 old=""
 
 echo "Installed Specula ${version} to ${target}."
-if [ "${replaced}" = yes ] && pgrep -x specula >/dev/null 2>&1; then
+if [ "${replaced}" = yes ] && [ "${running}" = yes ]; then
   echo "Specula is running. Restart it to use the new version."
 fi
