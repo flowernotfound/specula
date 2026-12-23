@@ -722,7 +722,10 @@ mod tests {
         assert!(cx.has_pending_prompt());
         assert_eq!(
             cx.pending_prompt(),
-            Some(("Specula".to_owned(), "Version 0.1.0".to_owned()))
+            Some((
+                "Specula".to_owned(),
+                format!("Version {}", env!("CARGO_PKG_VERSION"))
+            ))
         );
         cx.simulate_prompt_answer("Close");
     }
@@ -744,7 +747,10 @@ mod tests {
         // Assert: The version is written in Japanese and the button is the Japanese one.
         assert_eq!(
             cx.pending_prompt(),
-            Some(("Specula".to_owned(), "バージョン 0.1.0".to_owned()))
+            Some((
+                "Specula".to_owned(),
+                format!("バージョン {}", env!("CARGO_PKG_VERSION"))
+            ))
         );
         cx.simulate_prompt_answer("閉じる");
     }
