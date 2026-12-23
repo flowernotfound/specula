@@ -104,7 +104,7 @@ pub(crate) fn busy_workspace(cx: &App) -> Option<WindowHandle<Workspace>> {
 }
 
 pub(crate) fn request_quit(cx: &mut App) {
-    request_quit_then(|cx| cx.quit(), cx);
+    request_quit_then(crate::update_install::quit, cx);
 }
 
 /// Runs the quit checks like `request_quit`, and calls `finish` instead of quitting once they all

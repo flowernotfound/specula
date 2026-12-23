@@ -6,7 +6,7 @@ use gpui::{App, Global};
 pub enum UpdateState {
     #[default]
     Idle,
-    /// A newer release exists but was not installed. The title bar opens its notes.
+    /// A newer release exists that was not installed.
     Available {
         version: String,
         notes_url: String,
@@ -14,14 +14,14 @@ pub enum UpdateState {
     Downloading {
         version: String,
     },
-    /// The new version replaced the running app. The title bar offers a restart.
+    /// The new version has replaced the running app.
     Ready {
         version: String,
     },
 }
 
 impl UpdateState {
-    /// Whether an install is in progress or done, so a new check must not start another one.
+    /// Whether the new version is being downloaded and installed, or already installed.
     pub fn is_installing_or_ready(&self) -> bool {
         matches!(
             self,

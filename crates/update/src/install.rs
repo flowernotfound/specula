@@ -13,13 +13,15 @@ const BACKUP_NAME: &str = ".Specula.app.old";
 
 #[derive(Debug)]
 pub enum InstallError {
-    /// `hdiutil attach` failed. The payload is its message.
+    /// Making the mount point or `hdiutil attach` failed. The payload is the message.
     Mount(String),
     /// The disk image has no `Specula.app` at its top.
     NoApp,
     /// Copying the app next to the target failed. The payload is the message.
     Copy(String),
-    /// Moving the new app into place failed; the old app was put back. The payload is the message.
+    /// Moving the old app aside or the new app into place failed. The old app is back in place,
+    /// unless putting it back failed too: then it stays at the backup path next to the target. The
+    /// payload is the message of the first failure.
     Replace(String),
     /// The target has no parent directory, or a file operation failed. The payload is the message.
     Io(String),
@@ -53,8 +55,18 @@ pub fn can_install_into(target_app: &Path) -> bool {
 }
 
 /// Mounts `dmg` under `work_dir`, copies its `Specula.app` next to `target_app`, and swaps it in.
-/// When anything fails, `target_app` stays as it was, and the mount and the copy are cleaned up.
+/// When anything fails, the mount and the copy are cleaned up and `target_app` stays as it was,
+/// except when putting the old app back after a failed swap fails too (see `Replace`).
 pub fn install(dmg: &Path, target_app: &Path, work_dir: &Path) -> Result<(), InstallError> {
+    install_with(dmg, target_app, work_dir, copy_app)
+}
+
+fn install_with(
+    dmg: &Path,
+    target_app: &Path,
+    work_dir: &Path,
+    copy: impl Fn(&Path, &Path) -> Result<(), InstallError>,
+) -> Result<(), InstallError> {
     let parent = target_app
         .parent()
         .ok_or_else(|| InstallError::Io(format!("{} has no parent", target_app.display())))?;
@@ -68,7 +80,7 @@ pub fn install(dmg: &Path, target_app: &Path, work_dir: &Path) -> Result<(), Ins
     let backup = parent.join(BACKUP_NAME);
     remove_path(&staging.0).map_err(|error| InstallError::Io(error.to_string()))?;
     remove_path(&backup).map_err(|error| InstallError::Io(error.to_string()))?;
-    copy_app(&source, &staging.0)?;
+    copy(&source, &staging.0)?;
     swap(&staging.0, target_app, &backup, |from, to| {
         fs::rename(from, to)
     })
@@ -271,7 +283,8 @@ mod tests {
         write(&s.target.join("marker"), OLD_MARKER);
     }
 
-    // Summary: `install` swaps in the app of the disk image and leaves no staging copy, backup or mount, and every failure leaves the installed app as it was.
+    // Summary: `install` swaps in the app of the disk image, leaves no staging copy, backup, mount
+    // or mount point in the work directory, and every failure leaves the installed app as it was.
     #[test]
     #[cfg_attr(not(target_os = "macos"), ignore = "needs hdiutil and ditto")]
     fn install_swaps_the_app_and_leaves_the_old_one_on_failure() {
@@ -298,8 +311,9 @@ mod tests {
         // Act: Install.
         install(&s.good, &s.target, &s.work_dir).unwrap();
 
-        // Assert: Only the new app is there.
+        // Assert: Only the new app is there, without anything from the stale staging directory.
         assert_eq!(marker(&s.target), NEW_MARKER);
+        assert!(!s.target.join("stale").exists());
         assert_eq!(entries(&s.install_dir), [APP_NAME]);
 
         // Act: Install an image without `Specula.app`.
@@ -361,10 +375,11 @@ mod tests {
         assert!(!backup.exists());
     }
 
-    // Summary: When moving the old app aside fails, nothing changes.
+    // Summary: When moving the old app aside fails, nothing else is moved and nothing changes.
     #[test]
     fn swap_changes_nothing_when_the_old_app_cannot_be_moved() {
-        // Arrange: An old app, a staged new one, and a rename that always fails.
+        // Arrange: An old app, a staged new one, and a rename that fails on its first call and
+        // does nothing on later ones.
         let root = TempDir::new().unwrap();
         let target = root.path().join(APP_NAME);
         let staging = root.path().join(STAGING_NAME);
@@ -372,21 +387,54 @@ mod tests {
         write(&target.join("marker"), OLD_MARKER);
         write(&staging.join("marker"), NEW_MARKER);
 
-        // Act: Swap.
-        let result = swap(&staging, &target, &backup, |_, _| {
-            Err(io::Error::other("injected failure"))
-        });
+        let calls = Cell::new(0);
+        let failing_first = |_: &Path, _: &Path| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 {
+                Err(io::Error::other("injected failure"))
+            } else {
+                Ok(())
+            }
+        };
 
-        // Assert: It fails and both directories are as before.
+        // Act: Swap.
+        let result = swap(&staging, &target, &backup, failing_first);
+
+        // Assert: It fails after that one call, and both directories are as before.
         assert!(
             matches!(result, Err(InstallError::Replace(_))),
             "{result:?}"
         );
+        assert_eq!(calls.get(), 1);
         assert_eq!(marker(&target), OLD_MARKER);
         assert_eq!(marker(&staging), NEW_MARKER);
     }
 
-    // Summary: `can_install_into` is true only for a target whose parent directory is writable.
+    // Summary: When copying the app fails, the half-made copy is removed, the old app stays, and
+    // the image is detached.
+    #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "needs hdiutil")]
+    fn a_failed_copy_leaves_no_staging_copy_and_the_old_app() {
+        // Arrange: An installed old app, and a copy that writes part of the new app and fails.
+        let s = setup();
+        let half_copy = |_: &Path, destination: &Path| {
+            write(&destination.join("partial"), "x");
+            Err(InstallError::Copy("injected failure".to_owned()))
+        };
+
+        // Act: Install.
+        let result = install_with(&s.good, &s.target, &s.work_dir, half_copy);
+
+        // Assert: It fails with `Copy`, only the old app is in the install directory, and the
+        // image is detached.
+        assert!(matches!(result, Err(InstallError::Copy(_))), "{result:?}");
+        assert_eq!(marker(&s.target), OLD_MARKER);
+        assert_eq!(entries(&s.install_dir), [APP_NAME]);
+        assert!(!attached_under(&s.work_dir));
+    }
+
+    // Summary: `can_install_into` is true only for a target whose parent directory is writable,
+    // false for a read-only or missing parent and for `/`, and its probe leaves nothing behind.
     #[test]
     fn can_install_into_needs_a_writable_parent() {
         // Arrange: A writable directory, a read-only one, and a missing one.

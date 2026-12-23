@@ -176,7 +176,7 @@ pub(crate) const DIALOGS_JA: DialogTexts = DialogTexts {
     },
     update_available_installing: |new, current| {
         format!(
-            "Specula {new} が出ています（お使いの版は {current}）。ダウンロードして、終わったらタイトルバーで再起動できます。"
+            "Specula {new} が出ています（お使いの版は {current}）。自動でダウンロードし、完了したらタイトルバーから再起動できます。"
         )
     },
     update_downloading: |version| format!("Specula {version} をダウンロードしています。"),
@@ -184,7 +184,7 @@ pub(crate) const DIALOGS_JA: DialogTexts = DialogTexts {
         format!("Specula {version} の準備ができています。タイトルバーから再起動してください。")
     },
     update_check_failed: |reason| format!("アップデートを確認できませんでした: {reason}"),
-    restart_failed: |reason| format!("再起動できませんでした: {reason}"),
+    restart_failed: |reason| format!("再起動できませんでした：{reason}"),
 };
 
 pub fn menu_for(language: Language) -> &'static MenuTexts {

@@ -59,8 +59,7 @@ async fn fetch(client: Arc<dyn HttpClient>) -> Result<Release, FetchError> {
     parse_manifest(&body).map_err(FetchError::Manifest)
 }
 
-/// Puts the result of a check in the shared state, and starts installing a newer release. Once an
-/// install is running or done, the state is left alone.
+/// Puts the result of a check in the shared state, and starts installing a newer release.
 fn apply(check: &Check, cx: &mut App) {
     if ui::update::state(cx).is_installing_or_ready() {
         return;
@@ -585,10 +584,10 @@ mod tests {
         );
     }
 
-    // Summary: The notices of an install that will run, and of one that is downloading or ready,
-    // are worded in each language.
+    // Summary: In Japanese, an available release that will be installed, the downloading and ready
+    // notices and the restart failure notice are worded.
     #[test]
-    fn install_notices_are_worded_in_each_language() {
+    fn install_notices_are_worded_in_japanese() {
         // Arrange: A newer release.
         let release = Release {
             version: Version::parse("0.1.0").unwrap(),
@@ -598,11 +597,11 @@ mod tests {
         };
         let available = Ok(Check::Available(release));
 
-        // Act & Assert: The Japanese notice says that it downloads, and the other two states have
-        // their own wording.
+        // Act & Assert: The available notice says that it downloads, and the other texts have their
+        // own wording.
         assert_eq!(
             describe(&available, "0.0.9", true, &DIALOGS_JA).detail,
-            "Specula 0.1.0 が出ています（お使いの版は 0.0.9）。ダウンロードして、終わったらタイトルバーで再起動できます。"
+            "Specula 0.1.0 が出ています（お使いの版は 0.0.9）。自動でダウンロードし、完了したらタイトルバーから再起動できます。"
         );
         assert_eq!(
             (DIALOGS_JA.update_downloading)("0.1.0"),
@@ -614,7 +613,7 @@ mod tests {
         );
         assert_eq!(
             (DIALOGS_JA.restart_failed)("x"),
-            "再起動できませんでした: x"
+            "再起動できませんでした：x"
         );
     }
 

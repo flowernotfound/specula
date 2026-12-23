@@ -15,7 +15,7 @@ use gpui::http_client::{
 use gpui::{App, BackgroundExecutor, Global, PromptLevel};
 use launch::app_bundle::current_executable;
 use specula_http::MaxBodyBytes;
-use update::Release;
+use update::{Release, Version};
 
 use crate::actions::request_quit_then;
 use crate::texts::dialogs;
@@ -23,20 +23,19 @@ use ui::notice::show_notice;
 use ui::update::{UpdateState, set_state, state};
 use workspace::DEFAULT_TITLE;
 
-/// The disk image is about 21 MB; the client's default limit of 20 MiB is too small for it.
 const MAX_DMG_BYTES: u64 = 200 * 1024 * 1024;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const DMG_NAME: &str = "Specula.dmg";
 const RESTARTER_SCRIPT: &str =
     r#"while kill -0 "$1" 2>/dev/null; do sleep 0.1; done; exec open "$2""#;
 
-type Verify = dyn Fn(&Path, &str) -> Result<(), String> + Send + Sync;
+type Verify = dyn Fn(&Path, &str, Version) -> Result<(), String> + Send + Sync;
 type Install = dyn Fn(&Path, &Path, &Path) -> Result<(), String> + Send + Sync;
 type CanInstall = dyn Fn(&Path) -> bool + Send + Sync;
 type Restart = dyn Fn(u32, &Path) -> io::Result<()> + Send + Sync;
 type Quit = dyn Fn(&App) + Send + Sync;
 
-/// What the install flow touches outside the process, so that tests can replace each part.
+/// What the install flow touches outside the process.
 #[derive(Clone)]
 pub(crate) struct Hooks {
     /// The running .app, or `None` when launched outside one.
@@ -53,8 +52,8 @@ impl Default for Hooks {
         Hooks {
             target_app: current_executable().ok().and_then(|current| current.bundle),
             can_install_into: Arc::new(update::can_install_into),
-            verify: Arc::new(|file, signature| {
-                update::verify(file, signature).map_err(|error| error.to_string())
+            verify: Arc::new(|file, signature, version| {
+                update::verify(file, signature, version).map_err(|error| error.to_string())
             }),
             install: Arc::new(|dmg, target, work_dir| {
                 update::install(dmg, target, work_dir).map_err(|error| error.to_string())
@@ -70,6 +69,17 @@ impl Global for Hooks {}
 fn hooks(cx: &mut App) -> Hooks {
     cx.default_global::<Hooks>().clone()
 }
+
+/// Quits the app through the quit hook.
+pub(crate) fn quit(cx: &mut App) {
+    (hooks(cx).quit)(cx);
+}
+
+/// The version whose install failed in this run, so that later checks do not download it again.
+#[derive(Default)]
+struct FailedInstall(Option<Version>);
+
+impl Global for FailedInstall {}
 
 /// The .app that a release would replace, when this process runs from one whose directory can be
 /// written.
@@ -98,11 +108,14 @@ fn spawn_restarter(pid: u32, bundle: &Path) -> io::Result<()> {
     restarter_command(pid, bundle).spawn().map(drop)
 }
 
-/// Starts the install of `release` in the background when this app runs from a writable .app, and
-/// otherwise leaves the state at `Available`.
+/// Starts the install of `release` in the background when this app runs from a writable .app and
+/// that release did not fail to install in this run, and otherwise leaves the state at
+/// `Available`.
 pub(crate) fn offer(release: Release, cx: &mut App) {
     let version = release.version.to_string();
-    let Some(target) = installable_target(cx) else {
+    let already_failed = cx.default_global::<FailedInstall>().0 == Some(release.version);
+    let target = installable_target(cx).filter(|_| !already_failed);
+    let Some(target) = target else {
         set_state(
             UpdateState::Available {
                 version,
@@ -122,12 +135,14 @@ pub(crate) fn offer(release: Release, cx: &mut App) {
     let hooks = hooks(cx);
     let executor = cx.background_executor().clone();
     let notes_url = release.notes_url.clone();
+    let failed_version = release.version;
     cx.spawn(async move |cx| {
         let result = fetch_and_install(client, hooks, release, target, executor).await;
         cx.update(|cx| match result {
             Ok(()) => set_state(UpdateState::Ready { version }, cx),
             Err(error) => {
                 log::warn!("could not install the update {version}: {error}");
+                cx.default_global::<FailedInstall>().0 = Some(failed_version);
                 set_state(UpdateState::Available { version, notes_url }, cx);
             }
         });
@@ -152,7 +167,8 @@ async fn fetch_and_install(
             let dmg = work_dir.path().join(DMG_NAME);
             std::fs::write(&dmg, &bytes)
                 .map_err(|error| format!("could not write the download: {error}"))?;
-            (hooks.verify)(&dmg, &release.signature)
+            drop(bytes);
+            (hooks.verify)(&dmg, &release.signature, release.version)
                 .map_err(|error| format!("the signature check failed: {error}"))?;
             (hooks.install)(&dmg, &target, work_dir.path())
                 .map_err(|error| format!("could not install: {error}"))
@@ -215,7 +231,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use gpui::TestAppContext;
-    use gpui::http_client::{FakeHttpClient, Response};
+    use gpui::http_client::{FakeHttpClient, RequestTimeout, Response};
 
     use super::*;
     use crate::actions::request_quit;
@@ -235,6 +251,7 @@ mod tests {
         url: String,
         redirect: Option<RedirectPolicy>,
         max_body: Option<MaxBodyBytes>,
+        timeout: Option<RequestTimeout>,
     }
 
     #[derive(Debug, PartialEq)]
@@ -247,7 +264,7 @@ mod tests {
     /// Everything the flow did outside the process, and the answers the hooks give.
     struct Fake {
         requests: Mutex<Vec<Seen>>,
-        verifies: Mutex<Vec<(Vec<u8>, String)>>,
+        verifies: Mutex<Vec<(Vec<u8>, String, Version)>>,
         installs: Mutex<Vec<InstallCall>>,
         restarts: Mutex<Vec<(u32, PathBuf)>>,
         quits: AtomicUsize,
@@ -257,6 +274,7 @@ mod tests {
         restart_ok: AtomicBool,
         dmg_status: Mutex<u16>,
         gate: Mutex<Option<async_channel::Receiver<()>>>,
+        manifest_gate: Mutex<Option<async_channel::Receiver<()>>>,
     }
 
     impl Fake {
@@ -273,12 +291,19 @@ mod tests {
                 restart_ok: AtomicBool::new(true),
                 dmg_status: Mutex::new(200),
                 gate: Mutex::new(None),
+                manifest_gate: Mutex::new(None),
             })
         }
 
         fn hold_the_download(&self) -> async_channel::Sender<()> {
             let (sender, receiver) = async_channel::bounded(1);
             *self.gate.lock().unwrap() = Some(receiver);
+            sender
+        }
+
+        fn hold_the_manifest(&self) -> async_channel::Sender<()> {
+            let (sender, receiver) = async_channel::bounded(2);
+            *self.manifest_gate.lock().unwrap() = Some(receiver);
             sender
         }
 
@@ -294,12 +319,12 @@ mod tests {
             };
             let verify = {
                 let fake = self.clone();
-                Arc::new(move |file: &Path, signature: &str| {
+                Arc::new(move |file: &Path, signature: &str, version: Version| {
                     let content = std::fs::read(file).map_err(|error| error.to_string())?;
                     fake.verifies
                         .lock()
                         .unwrap()
-                        .push((content, signature.to_owned()));
+                        .push((content, signature.to_owned(), version));
                     if fake.verify_ok.load(Ordering::SeqCst) {
                         Ok(())
                     } else {
@@ -363,6 +388,7 @@ mod tests {
                     url: url.clone(),
                     redirect: request.extensions().get::<RedirectPolicy>().cloned(),
                     max_body: request.extensions().get::<MaxBodyBytes>().copied(),
+                    timeout: request.extensions().get::<RequestTimeout>().copied(),
                 });
                 let fake = fake.clone();
                 async move {
@@ -373,6 +399,10 @@ mod tests {
                         }
                         (*fake.dmg_status.lock().unwrap(), DMG_BODY.to_vec())
                     } else {
+                        let gate = fake.manifest_gate.lock().unwrap().clone();
+                        if let Some(gate) = gate {
+                            gate.recv().await.ok();
+                        }
                         (200, manifest("0.1.0"))
                     };
                     Ok(Response::builder()
@@ -446,8 +476,8 @@ mod tests {
         release_download.try_send(()).unwrap();
         cx.run_until_parked();
 
-        // Assert: The state is ready, and the disk image request had the redirect policy and the
-        // long limit.
+        // Assert: The state is ready, and the disk image request had the redirect policy, the long
+        // limit and the long deadline.
         assert_eq!(update_state(cx), ready("0.1.0"));
         let requests = fake.requests.lock().unwrap().clone();
         assert_eq!(requests.len(), 2);
@@ -457,14 +487,19 @@ mod tests {
                 url: DMG_URL.to_owned(),
                 redirect: Some(RedirectPolicy::FollowAll),
                 max_body: Some(MaxBodyBytes(200 * 1024 * 1024)),
+                timeout: Some(RequestTimeout(DOWNLOAD_TIMEOUT)),
             }
         );
 
-        // Assert: The file was verified with the signature of the manifest, then installed over
-        // the running app, and the working directory is gone.
+        // Assert: The file was verified with the signature and the version of the manifest, then
+        // installed over the running app, and the working directory is gone.
         assert_eq!(
             *fake.verifies.lock().unwrap(),
-            [(DMG_BODY.to_vec(), "sig".to_owned())]
+            [(
+                DMG_BODY.to_vec(),
+                "sig".to_owned(),
+                Version::parse("0.1.0").unwrap()
+            )]
         );
         let installs = fake.installs.lock().unwrap();
         assert_eq!(installs.len(), 1);
@@ -549,6 +584,62 @@ mod tests {
 
         // Assert: The install was tried once, and the state is `Available`.
         assert_stays_available(cx, &fake, 1);
+    }
+
+    // Summary: A release whose install failed is not downloaded again by later checks in the same
+    // run, and stays available.
+    #[gpui::test]
+    fn a_release_that_failed_to_install_is_not_downloaded_again(cx: &mut TestAppContext) {
+        // Arrange: An install that fails, and a first check that tried it.
+        let _fixture = setup(cx);
+        open_active_window(cx, None);
+        let fake = Fake::new();
+        install_fake(cx, &fake, Some(TARGET));
+        fake.install_ok.store(false, Ordering::SeqCst);
+        start_auto(cx);
+        assert_eq!(fake.requests(), 2);
+        assert_stays_available(cx, &fake, 1);
+
+        // Act: Let two intervals pass, and choose the menu item.
+        advance(cx, AUTO_INTERVAL);
+        advance(cx, AUTO_INTERVAL);
+        cx.update(|cx| check_from_menu_with(THIS_VERSION, cx));
+        cx.run_until_parked();
+
+        // Assert: Only the manifest was requested by those three checks, nothing was installed
+        // again, and the release is still available.
+        assert_eq!(fake.requests(), 5);
+        assert_eq!(fake.installs.lock().unwrap().len(), 1);
+        assert_eq!(update_state(cx), available("0.1.0"));
+        cx.simulate_prompt_answer("Close");
+        cx.run_until_parked();
+    }
+
+    // Summary: When two checks are in flight and both find the release, only one download starts.
+    #[gpui::test]
+    fn two_checks_in_flight_start_one_download(cx: &mut TestAppContext) {
+        // Arrange: Hold the manifest back, and start an automatic check and a menu check.
+        let _fixture = setup(cx);
+        open_active_window(cx, None);
+        let fake = Fake::new();
+        install_fake(cx, &fake, Some(TARGET));
+        let release_manifest = fake.hold_the_manifest();
+        start_auto(cx);
+        cx.update(|cx| check_from_menu_with(THIS_VERSION, cx));
+        cx.run_until_parked();
+        assert_eq!(fake.requests(), 2);
+
+        // Act: Answer both manifests.
+        release_manifest.try_send(()).unwrap();
+        release_manifest.try_send(()).unwrap();
+        cx.run_until_parked();
+
+        // Assert: One disk image was requested and installed, and the state is ready.
+        assert_eq!(fake.requests(), 3);
+        assert_eq!(fake.installs.lock().unwrap().len(), 1);
+        assert_eq!(update_state(cx), ready("0.1.0"));
+        cx.simulate_prompt_answer("Close");
+        cx.run_until_parked();
     }
 
     // Summary: A download that the server refuses verifies and installs nothing.
@@ -684,13 +775,13 @@ mod tests {
     // Summary: Restarting does nothing unless an update is ready.
     #[gpui::test]
     fn restart_does_nothing_before_the_update_is_ready(cx: &mut TestAppContext) {
-        // Arrange: A release that is available and one that is downloading.
+        // Arrange: A window that runs from a writable .app.
         let _fixture = setup(cx);
         open_active_window(cx, None);
         let fake = Fake::new();
         install_fake(cx, &fake, Some(TARGET));
 
-        // Act: Dispatch the action with each of the states.
+        // Act: Dispatch the action in each of the states idle, available and downloading.
         for state in [UpdateState::Idle, available("0.1.0"), downloading("0.1.0")] {
             cx.update(|cx| set_state(state, cx));
             dispatch(cx, RestartToUpdate);
@@ -727,8 +818,8 @@ mod tests {
         cx.run_until_parked();
     }
 
-    // Summary: Restarting asks about unsaved files first, and starts the helper only after they
-    // are dealt with, not when the user cancels.
+    // Summary: Restarting asks about unsaved files first, and starts the helper only after the
+    // user discards them, not when the user cancels.
     #[gpui::test]
     fn restart_follows_the_unsaved_files_prompt(cx: &mut TestAppContext) {
         // Arrange: A window with an unsaved file and an update that is ready.
@@ -738,11 +829,15 @@ mod tests {
         cx.update(|cx| set_state(ready("0.1.0"), cx));
         edit_file_tab(cx, "a.txt");
 
-        // Act: Dispatch the action and cancel.
+        // Act: Dispatch the action.
         dispatch(cx, RestartToUpdate);
         cx.run_until_parked();
+
+        // Assert: A prompt is shown and nothing was started.
         assert!(cx.has_pending_prompt());
         assert!(fake.restarts.lock().unwrap().is_empty());
+
+        // Act: Cancel.
         cx.simulate_prompt_answer("Cancel");
         cx.run_until_parked();
 
@@ -761,7 +856,7 @@ mod tests {
         assert_eq!(fake.quits.load(Ordering::SeqCst), 1);
     }
 
-    // Summary: A plain quit still quits when nothing is left to confirm.
+    // Summary: A plain quit quits without starting the helper when nothing is left to confirm.
     #[gpui::test]
     fn a_plain_quit_does_not_start_the_helper(cx: &mut TestAppContext) {
         // Arrange: An update that is ready.
@@ -775,12 +870,13 @@ mod tests {
         cx.update(request_quit);
         cx.run_until_parked();
 
-        // Assert: No helper was started.
+        // Assert: The app quit once, and no helper was started.
+        assert_eq!(fake.quits.load(Ordering::SeqCst), 1);
         assert!(fake.restarts.lock().unwrap().is_empty());
     }
 
-    // Summary: The helper waits for the pid, then opens the .app given as an argument, and not
-    // through string splicing.
+    // Summary: The helper command runs a fixed script through `/bin/sh` and passes the pid and the
+    // bundle path to it as positional arguments.
     #[test]
     fn the_helper_command_passes_the_pid_and_the_bundle_as_arguments() {
         // Act: Build the command for a bundle whose path has a quote and a space.
@@ -847,7 +943,7 @@ mod tests {
         watched.wait().unwrap();
         helper.wait().unwrap();
 
-        // Assert: `open` ran once after the process was gone, with the bundle path.
+        // Assert: `open` ran after the process was gone, with the bundle path.
         assert_eq!(
             std::fs::read_to_string(&open_log).unwrap(),
             "gone /Apps/Specula.app\n"

@@ -14,8 +14,7 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_BODY_BYTES: u64 = 20 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 10;
 
-/// A request extension that replaces the client's body limit for that request. The deadline of a
-/// request is set with gpui's `RequestTimeout` extension.
+/// A request extension that replaces the client's body limit for that request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MaxBodyBytes(pub u64);
 
@@ -402,9 +401,17 @@ mod tests {
     // the client's, and a request without it keeps the client's limit.
     #[test]
     fn the_body_limit_extension_replaces_the_limit_of_one_request() {
-        // Arrange: A server that returns a 21MB body and a client with the 20MB default limit.
-        let (base, _) = serve(|stream, _| {
-            let body = vec![b'x'; 21 * 1024 * 1024];
+        // Arrange: A server with a body over the client's limit at `/over` and a small body under
+        // it at `/under`, and a client with the default limit.
+        const LOWERED: u64 = 1024;
+        const UNDER_BYTES: usize = 2 * LOWERED as usize;
+        let (base, _) = serve(|stream, path| {
+            let size = if path == "/over" {
+                MAX_BODY_BYTES as usize + 1
+            } else {
+                UNDER_BYTES
+            };
+            let body = vec![b'x'; size];
             let head = format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
@@ -413,10 +420,9 @@ mod tests {
             let _ = stream.write_all(&body);
         });
         let client = test_client(Duration::from_secs(60), MAX_BODY_BYTES);
-        let url = format!("{base}/big");
-        let get_with = |limit: Option<u64>| {
+        let get_with = |path: &str, limit: Option<u64>| {
             let request = http::Request::builder()
-                .uri(&url)
+                .uri(format!("{base}{path}"))
                 .when_some(limit, |builder, limit| {
                     builder.extension(MaxBodyBytes(limit))
                 })
@@ -430,16 +436,22 @@ mod tests {
             })
         };
 
-        // Act: Fetch without the extension, with a higher limit, and with a lower one.
-        let default = get_with(None);
-        let raised = get_with(Some(200 * 1024 * 1024));
-        let lowered = get_with(Some(1024));
+        // Act: Fetch the large body without the extension, with a higher limit, and with a lower
+        // one, and the small body without the extension and with the lower limit.
+        let default = get_with("/over", None);
+        let raised = get_with("/over", Some(MAX_BODY_BYTES * 10));
+        let lowered = get_with("/over", Some(LOWERED));
+        let small_default = get_with("/under", None);
+        let small_lowered = get_with("/under", Some(LOWERED));
 
-        // Assert: The default limit cuts the body, the raised limit lets it through, and the
-        // lowered limit cuts it.
+        // Assert: The default limit cuts the large body, the raised limit lets it through, the
+        // lowered limit cuts it, and the lowered limit cuts the small body that the default lets
+        // through.
         assert!(default.unwrap_err().to_string().contains("exceeds"));
-        assert_eq!(raised.unwrap(), 21 * 1024 * 1024);
+        assert_eq!(raised.unwrap(), MAX_BODY_BYTES as usize + 1);
         assert!(lowered.unwrap_err().to_string().contains("exceeds"));
+        assert_eq!(small_default.unwrap(), UNDER_BYTES);
+        assert!(small_lowered.unwrap_err().to_string().contains("exceeds"));
     }
 
     // Summary: A request with `RequestTimeout` fails at its own deadline, not at the client's.
