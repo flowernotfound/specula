@@ -32,7 +32,6 @@ cleanup() {
   fi
 }
 
-# Succeeds when a process runs the executable of the given app. A failing pgrep or lsof counts as not running.
 app_is_running() {
   exe_dir="$(cd -P "$1/Contents/MacOS" 2>/dev/null && pwd)" || return 1
   for pid in $(pgrep -x specula 2>/dev/null); do
@@ -83,7 +82,7 @@ ditto "${mount_point}/Specula.app" "${staging}" || fail "Could not copy Specula.
 replaced=no
 running=no
 if [ -e "${target}" ]; then
-  # Decide before the swap: afterwards lsof reports the moved-aside path.
+  # After the app is renamed, lsof reports the renamed path of a running executable.
   if app_is_running "${target}"; then running=yes; fi
   mv "${target}" "${old}" || fail "Could not move the existing ${target} aside."
   replaced=yes

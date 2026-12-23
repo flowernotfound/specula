@@ -157,11 +157,14 @@ class InstallShTest(unittest.TestCase):
         exe = os.path.join(app_parent, "Specula.app", "Contents", "MacOS", "specula")
         os.makedirs(os.path.dirname(exe), exist_ok=True)
         shutil.copy(sys.executable, exe)
+        # An unsigned copy inside an .app makes macOS reject it as damaged, so the copy is ad-hoc signed.
+        signed = subprocess.run(["codesign", "--force", "-s", "-", exe], capture_output=True, text=True)
+        self.assertEqual(signed.returncode, 0, "codesign failed: " + signed.stderr)
         write_file(os.path.join(app_parent, "Specula.app", "marker"), OLD_MARKER)
         return exe
 
     def start_process(self, exe):
-        # A copy of a system binary such as /bin/sleep is killed by the OS, so the process is a copy of the interpreter.
+        # Copied arm64e system binaries such as /bin/sleep are killed, so the process is a copy of the interpreter.
         env = dict(os.environ, PYTHONHOME=sys.base_prefix)
         process = subprocess.Popen([exe, "-c", "import time; time.sleep(300)"], env=env)
 
@@ -235,6 +238,23 @@ class InstallShTest(unittest.TestCase):
         result = self.run_install(self.manifest("file://" + self.good_dmg))
 
         # Assert: It installs the new build without the hint.
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.installed_marker(), NEW_MARKER)
+        self.assertNotIn(RESTART_HINT, result.stdout)
+
+    # Summary: A failing lsof does not stop the install and prints no restart hint.
+    def test_failing_lsof_does_not_stop_the_install(self):
+        # Arrange: Run a process from the old app and put a fake lsof that exits 1 first on PATH.
+        self.start_process(self.put_executable(self.install_dir))
+        fake_bin = os.path.join(self.root, "bin")
+        fake_lsof = os.path.join(fake_bin, "lsof")
+        write_file(fake_lsof, "#!/bin/sh\nexit 1\n")
+        os.chmod(fake_lsof, 0o755)
+
+        # Act: Run the installer.
+        result = self.run_install(self.manifest("file://" + self.good_dmg), path_prefix=fake_bin)
+
+        # Assert: It exits 0, installs the new build and prints no hint.
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.installed_marker(), NEW_MARKER)
         self.assertNotIn(RESTART_HINT, result.stdout)
