@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use gpui::{Action, App, KeyBinding, Menu, MenuItem, OsAction, PromptLevel, WindowHandle, actions};
 
 use crate::texts::{dialogs, menu_for};
-use crate::{opening, shell_command, update_check};
+use crate::{opening, shell_command, update_check, update_install};
 use file_view::{Redo, Undo};
 use settings::{Language, ThemeName};
 use sidebar::{file_finder, file_tree, search_panel};
@@ -14,8 +14,8 @@ use ui::shared_actions::{Copy, Cut, FindInFile, FindNext, FindPrevious, Paste, S
 use ui::{find_bar, notice, shared_actions, text_input};
 use workspace::{
     CloseTab, CloseWindow, DEFAULT_TITLE, FocusFileTree, FocusSearch, Minimize, NewTab, NextTab,
-    OpenPreviewToSide, OpenSettings, PreviousTab, RunningProcess, SplitDown, SplitRight,
-    ToggleFileFinder, TogglePreview, ToggleSidebar, Workspace, Zoom,
+    OpenPreviewToSide, OpenSettings, PreviousTab, RestartToUpdate, RunningProcess, SplitDown,
+    SplitRight, ToggleFileFinder, TogglePreview, ToggleSidebar, Workspace, Zoom,
 };
 
 actions!(
@@ -62,6 +62,7 @@ pub fn register(cx: &mut App) {
     cx.on_action(|_: &Quit, cx| cx.defer(request_quit));
     cx.on_action(|_: &About, cx| cx.defer(show_about));
     cx.on_action(|_: &CheckForUpdates, cx| cx.defer(update_check::check_from_menu));
+    cx.on_action(|_: &RestartToUpdate, cx| cx.defer(update_install::restart_to_update));
     cx.on_action(|_: &OpenSettings, cx| cx.defer(opening::open_settings_file));
     cx.on_action(|_: &InstallShellCommand, cx| cx.defer(shell_command::install_from_menu));
     cx.on_action(|_: &Hide, cx| cx.hide());
@@ -103,20 +104,27 @@ pub(crate) fn busy_workspace(cx: &App) -> Option<WindowHandle<Workspace>> {
 }
 
 pub(crate) fn request_quit(cx: &mut App) {
+    request_quit_then(crate::update_install::quit, cx);
+}
+
+/// Runs the quit checks like `request_quit`, and calls `finish` instead of quitting once they all
+/// pass. A cancelled check never calls `finish`.
+pub(crate) fn request_quit_then(finish: fn(&mut App), cx: &mut App) {
     let busy = busy_workspace(cx).map(|handle| handle.window_id());
     let windows = cx
         .windows()
         .into_iter()
         .filter_map(|window| window.downcast::<Workspace>())
         .collect();
-    quit_after_confirming(windows, busy, cx);
+    quit_after_confirming(windows, busy, finish, cx);
 }
 
 /// Checks each of `windows` in order for unsaved files and (for windows that are `busy`) running
-/// processes, and quits once all checks pass.
+/// processes, and calls `finish` once all checks pass.
 fn quit_after_confirming(
     mut windows: VecDeque<WindowHandle<Workspace>>,
     busy: Option<gpui::WindowId>,
+    finish: fn(&mut App),
     cx: &mut App,
 ) {
     while let Some(handle) = windows.pop_front() {
@@ -131,14 +139,14 @@ fn quit_after_confirming(
         let asked = handle.update(cx, move |workspace, window, cx| {
             window.activate_window();
             workspace.confirm_close(dirty, process, window, cx, move |_, _, cx| {
-                quit_after_confirming(rest, busy, cx)
+                quit_after_confirming(rest, busy, finish, cx)
             });
         });
         if asked.is_ok() {
             return;
         }
     }
-    cx.quit();
+    finish(cx);
 }
 
 fn menus(current_theme: ThemeName, language: Language) -> Vec<Menu> {

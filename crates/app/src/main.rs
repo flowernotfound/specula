@@ -9,6 +9,7 @@ mod single_instance;
 mod test_support;
 mod texts;
 mod update_check;
+mod update_install;
 
 use std::path::PathBuf;
 use std::process::ExitCode;

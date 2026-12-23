@@ -7,4 +7,9 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+log = "0.4"
+minisign-verify = "0.3.2"
 serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"

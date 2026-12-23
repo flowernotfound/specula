@@ -7,12 +7,16 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use futures::AsyncReadExt as _;
 use futures::future::BoxFuture;
 use http_client::http::{self, HeaderValue};
-use http_client::{AsyncBody, RedirectPolicy, Url};
+use http_client::{AsyncBody, RedirectPolicy, RequestTimeout, Url};
 use rustls_platform_verifier::BuilderVerifierExt as _;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_BODY_BYTES: u64 = 20 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 10;
+
+/// A request extension that replaces the client's body limit for that request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MaxBodyBytes(pub u64);
 
 #[derive(Clone, Copy)]
 struct Config {
@@ -233,11 +237,18 @@ impl http_client::HttpClient for ReqwestClient {
                 }
                 _ => runtime.no_follow.clone(),
             };
-            let request = client
+            let max_body_bytes = parts
+                .extensions
+                .get::<MaxBodyBytes>()
+                .map_or(config.max_body_bytes, |limit| limit.0);
+            let mut request = client
                 .request(parts.method, parts.uri.to_string())
                 .headers(parts.headers)
                 .body(bytes);
-            let mut task = AbortOnDrop(runtime.handle.spawn(fetch(request, config.max_body_bytes)));
+            if let Some(RequestTimeout(timeout)) = parts.extensions.get::<RequestTimeout>() {
+                request = request.timeout(*timeout);
+            }
+            let mut task = AbortOnDrop(runtime.handle.spawn(fetch(request, max_body_bytes)));
             (&mut task.0)
                 .await
                 .context("the HTTP request stopped midway")?
@@ -296,7 +307,7 @@ mod tests {
     use std::time::Instant;
 
     use futures::executor::block_on;
-    use http_client::HttpClient as _;
+    use http_client::{HttpClient as _, HttpRequestExt as _};
 
     use super::*;
 
@@ -384,6 +395,84 @@ mod tests {
         // Assert: Both fail with an over-the-limit error.
         assert!(declared.unwrap_err().to_string().contains("exceeds"));
         assert!(undeclared.unwrap_err().to_string().contains("exceeds"));
+    }
+
+    // Summary: A request with `MaxBodyBytes` is cut at its own limit, whether that is above or below
+    // the client's, and a request without it keeps the client's limit.
+    #[test]
+    fn the_body_limit_extension_replaces_the_limit_of_one_request() {
+        // Arrange: A server with a body over the client's limit at `/over` and a small body under
+        // it at `/under`, and a client with the default limit.
+        const LOWERED: u64 = 1024;
+        const UNDER_BYTES: usize = 2 * LOWERED as usize;
+        let (base, _) = serve(|stream, path| {
+            let size = if path == "/over" {
+                MAX_BODY_BYTES as usize + 1
+            } else {
+                UNDER_BYTES
+            };
+            let body = vec![b'x'; size];
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&body);
+        });
+        let client = test_client(Duration::from_secs(60), MAX_BODY_BYTES);
+        let get_with = |path: &str, limit: Option<u64>| {
+            let request = http::Request::builder()
+                .uri(format!("{base}{path}"))
+                .when_some(limit, |builder, limit| {
+                    builder.extension(MaxBodyBytes(limit))
+                })
+                .body(AsyncBody::empty())
+                .unwrap();
+            block_on(async {
+                let response = client.send(request).await?;
+                let mut body = Vec::new();
+                response.into_body().read_to_end(&mut body).await?;
+                Ok::<_, anyhow::Error>(body.len())
+            })
+        };
+
+        // Act: Fetch the large body without the extension, with a higher limit, and with a lower
+        // one, and the small body without the extension and with the lower limit.
+        let default = get_with("/over", None);
+        let raised = get_with("/over", Some(MAX_BODY_BYTES * 10));
+        let lowered = get_with("/over", Some(LOWERED));
+        let small_default = get_with("/under", None);
+        let small_lowered = get_with("/under", Some(LOWERED));
+
+        // Assert: The default limit cuts the large body, the raised limit lets it through, the
+        // lowered limit cuts it, and the lowered limit cuts the small body that the default lets
+        // through.
+        assert!(default.unwrap_err().to_string().contains("exceeds"));
+        assert_eq!(raised.unwrap(), MAX_BODY_BYTES as usize + 1);
+        assert!(lowered.unwrap_err().to_string().contains("exceeds"));
+        assert_eq!(small_default.unwrap(), UNDER_BYTES);
+        assert!(small_lowered.unwrap_err().to_string().contains("exceeds"));
+    }
+
+    // Summary: A request with `RequestTimeout` fails at its own deadline, not at the client's.
+    #[test]
+    fn the_timeout_extension_replaces_the_deadline_of_one_request() {
+        // Arrange: A server that never answers and a client whose deadline is a minute.
+        let (base, _) = serve(|_, _| std::thread::park());
+        let client = test_client(Duration::from_secs(60), MAX_BODY_BYTES);
+        let request = http::Request::builder()
+            .uri(format!("{base}/"))
+            .extension(RequestTimeout(Duration::from_millis(300)))
+            .body(AsyncBody::empty())
+            .unwrap();
+
+        // Act: Send it and measure the elapsed time.
+        let started = Instant::now();
+        let result = block_on(client.send(request));
+
+        // Assert: It failed long before the client's own deadline.
+        assert!(result.is_err());
+        assert!(started.elapsed() < Duration::from_secs(30));
     }
 
     // Summary: A request whose response does not finish by the timeout fails within the timeout.
