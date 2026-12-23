@@ -11,6 +11,7 @@ use crate::tabs::start_tab_or_failure;
 use crate::{DIVIDER_PX, Workspace, terminal_area};
 
 const SUM_TOLERANCE: f32 = 1e-4;
+const MIN_SHARE: f32 = 0.01;
 
 /// What a restored window holds, before any terminal is started.
 pub(super) struct Plan {
@@ -28,9 +29,8 @@ struct LeafPlan {
 }
 
 impl Plan {
-    /// Reads the saved window. A pane without tabs is dropped from the tree, and the ratios of the
-    /// panes that stay are scaled to add up to 1. When no pane stays, the plan is one pane that
-    /// starts one default terminal.
+    /// Drops panes without tabs and repairs values a file can get wrong. When no pane stays, the
+    /// plan is one pane that starts one default terminal.
     pub(super) fn of(window: &restore::Window) -> Plan {
         let mut leaves = Vec::new();
         let mut counted = 0;
@@ -155,8 +155,6 @@ fn plan_node(
             if children.len() <= 1 {
                 return children.pop();
             }
-            // Shares that already add up to 1 are kept as they are, so that saved ones come back
-            // exactly.
             let total: f32 = kept.iter().sum();
             let scale = if as_saved && (total - 1.0).abs() < SUM_TOLERANCE {
                 1.0
@@ -175,10 +173,14 @@ fn plan_node(
     }
 }
 
-/// `ratios` (and `true`) when there is one positive finite share per child, equal shares (and
-/// `false`) otherwise.
 fn sane_ratios(ratios: &[f32], children: usize) -> (Vec<f32>, bool) {
-    if ratios.len() == children && ratios.iter().all(|ratio| ratio.is_finite() && *ratio > 0.0) {
+    let total: f32 = ratios.iter().sum();
+    let usable = ratios.len() == children
+        && total.is_finite()
+        && ratios
+            .iter()
+            .all(|ratio| *ratio > 0.0 && ratio / total >= MIN_SHARE);
+    if usable {
         (ratios.to_vec(), true)
     } else {
         (vec![1.0; children], false)
@@ -186,10 +188,8 @@ fn sane_ratios(ratios: &[f32], children: usize) -> (Vec<f32>, bool) {
 }
 
 impl Workspace {
-    /// The layout to save: the folder, the split tree with its ratios, the terminal tabs with the
-    /// directory each shell is in now, and the selected tab and pane. Tabs that are not terminals
-    /// are left out, and so are panes with no terminal left (the ratios of the rest are scaled to
-    /// add up to 1).
+    /// The layout to save, with the directory each shell is in now. Tabs that are not terminals are
+    /// left out, and so are panes with no terminal left.
     pub fn snapshot(&self, cx: &mut App) -> restore::Window {
         let mut counted = 0;
         let mut focused = None;
@@ -359,6 +359,44 @@ mod tests {
         assert!(close(split.ratios[0], 0.5) && close(split.ratios[1], 0.5));
         assert_eq!(plan.leaves[1].active, 1);
         assert_eq!(plan.focused, plan.leaves[0].id);
+    }
+
+    // Summary: Shares that would leave a pane under 0.01 of the split, or whose sum overflows,
+    // become equal shares.
+    #[test]
+    fn plan_replaces_shares_that_would_hide_a_pane() {
+        for ratios in [[0.001, 0.999], [1e-30, 1.0], [1.0, 1e30], [3e38, 3e38]] {
+            // Arrange: Two panes with those shares.
+            let saved = window(split(&ratios, vec![pane(&["/a"], 0), pane(&["/b"], 0)]), 0);
+
+            // Act: Plan the window.
+            let plan = Plan::of(&saved);
+
+            // Assert: Both panes have half.
+            let Node::Split(split) = &plan.root else {
+                panic!("not split: {:?}", plan.root);
+            };
+            assert_eq!(split.ratios, vec![0.5, 0.5], "{ratios:?}");
+        }
+    }
+
+    // Summary: A narrow share that still shows its pane is kept.
+    #[test]
+    fn plan_keeps_a_narrow_share() {
+        // Arrange: Two panes, the first with 0.04 of the split.
+        let saved = window(
+            split(&[0.04, 0.96], vec![pane(&["/a"], 0), pane(&["/b"], 0)]),
+            0,
+        );
+
+        // Act: Plan the window.
+        let plan = Plan::of(&saved);
+
+        // Assert: The shares are as saved.
+        let Node::Split(split) = &plan.root else {
+            panic!("not split: {:?}", plan.root);
+        };
+        assert_eq!(split.ratios, vec![0.04, 0.96]);
     }
 
     // Summary: A window with no pane that has a tab is planned as one pane that starts the default

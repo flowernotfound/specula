@@ -15,6 +15,8 @@ struct Opening {
     /// The folders of windows that are being opened (`None` for a window without a folder).
     folders: Vec<Option<PathBuf>>,
     files_for_empty_window: Vec<FileToOpen>,
+    /// While set, a window that fails to open does not end the process.
+    restoring: bool,
 }
 
 impl Global for Opening {}
@@ -96,10 +98,8 @@ fn open_new_window(folder: Option<PathBuf>, file: Option<FileToOpen>, cx: &mut A
     start_window(folder, file, None, cx).detach();
 }
 
-/// Opens a window the way it was saved. The returned task finishes once the window is open (or
-/// failed to open), and a request for the same folder before that finds nothing to bring to the
-/// front.
-pub(crate) fn open_restored_window(saved: restore::Window, cx: &mut App) -> Task<()> {
+/// Opens a window the way it was saved, and yields whether it opened.
+pub(crate) fn open_restored_window(saved: restore::Window, cx: &mut App) -> Task<bool> {
     start_window(saved.folder.clone(), None, Some(saved), cx)
 }
 
@@ -108,7 +108,7 @@ fn start_window(
     file: Option<FileToOpen>,
     saved: Option<restore::Window>,
     cx: &mut App,
-) -> Task<()> {
+) -> Task<bool> {
     cx.default_global::<Opening>().start(folder.clone());
     let after_open = {
         let folder = folder.clone();
@@ -131,20 +131,43 @@ fn start_window(
     };
     cx.spawn(async move |cx| {
         let error = match opening.await {
-            Ok(_) => return cx.update(notice::show_waiting_notices),
+            Ok(_) => {
+                cx.update(notice::show_waiting_notices);
+                return true;
+            }
             Err(error) => error,
         };
         eprintln!("error: cannot open the window: {error}");
-        let no_window_left = cx.update(|cx| {
-            cx.default_global::<Opening>().fail(&folder);
-            cx.windows().is_empty()
+        cx.update(|cx| {
+            let opening = cx.default_global::<Opening>();
+            opening.fail(&folder);
+            if !opening.restoring && cx.windows().is_empty() {
+                exit_with_failure();
+            }
         });
-        if no_window_left {
-            // NSApplication's terminate: exits with code 0, so cx.quit() cannot change the exit
-            // code.
-            std::process::exit(1);
-        }
+        false
     })
+}
+
+fn exit_with_failure() -> ! {
+    // NSApplication's terminate: exits with code 0, so cx.quit() cannot change the exit code.
+    std::process::exit(1);
+}
+
+pub(crate) fn begin_restore(cx: &mut App) {
+    cx.default_global::<Opening>().restoring = true;
+}
+
+/// Opens `target` after the restored windows. Ends the process when no restored window opened and
+/// there is no window to show or to wait for.
+pub(crate) fn end_restore(any_opened: bool, target: Option<Target>, cx: &mut App) {
+    cx.default_global::<Opening>().restoring = false;
+    if let Some(target) = target {
+        open_target(target, cx);
+    }
+    if !any_opened && cx.windows().is_empty() && cx.default_global::<Opening>().is_empty() {
+        exit_with_failure();
+    }
 }
 
 /// When `folder` is `None`, opens a new window without a folder. When it is `Some`, brings the

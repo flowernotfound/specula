@@ -3,12 +3,12 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyWindowHandle, AppContext, Context, Entity, EntityId, Hsla, InputEvent, Modifiers,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, TestAppContext, VisualTestContext, Window,
-    WindowHandle, WindowOptions, point, px,
+    AnyWindowHandle, App, AppContext, Context, Entity, EntityId, Global, Hsla, InputEvent,
+    Modifiers, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render, Task, TestAppContext,
+    VisualTestContext, Window, WindowHandle, WindowOptions, point, px,
 };
 use session::Command;
 use tempfile::TempDir;
@@ -1333,7 +1333,6 @@ pub fn terminal_dir(
     cx.update(|cx| terminal.update(cx, |terminal, cx| terminal.current_dir(cx)))
 }
 
-/// Waits until the terminal reports `dir`.
 pub fn wait_for_dir(
     cx: &mut TestAppContext,
     handle: WindowHandle<Workspace>,
@@ -1350,4 +1349,38 @@ pub fn wait_for_dir(
         }),
         "the terminal did not report {dir:?} (it is in {now:?})"
     );
+}
+
+/// What goes wrong when a window is opened.
+pub enum OpeningFault {
+    Fail,
+    /// The window opens only after this much time of the test clock.
+    Delay(Duration),
+}
+
+/// Chooses, by the folder of the window, the fault of each window a test opens.
+pub struct OpeningFaults(pub fn(Option<&Path>) -> Option<OpeningFault>);
+
+impl Global for OpeningFaults {}
+
+pub(crate) fn open_with_fault<V: Render>(
+    folder: Option<&Path>,
+    options: WindowOptions,
+    build: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
+    cx: &mut App,
+) -> Task<gpui::Result<WindowHandle<V>>> {
+    let fault = cx
+        .try_global::<OpeningFaults>()
+        .and_then(|faults| (faults.0)(folder));
+    match fault {
+        None => cx.open_window(options, build),
+        Some(OpeningFault::Fail) => Task::ready(Err(std::io::Error::other(
+            "the test refused the window",
+        )
+        .into())),
+        Some(OpeningFault::Delay(delay)) => cx.spawn(async move |cx| {
+            cx.background_executor().timer(delay).await;
+            cx.update(|cx| cx.open_window(options, build)).await
+        }),
+    }
 }

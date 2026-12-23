@@ -249,8 +249,8 @@ impl TerminalView {
         }
     }
 
-    /// The directory the shell is in now: the one the shell integration reported last, or the one
-    /// the terminal started in when it has reported none.
+    /// The directory the shell reported last, used only after the shell has marked a prompt
+    /// (OSC 133). Before that it is the directory the terminal started in.
     pub fn current_dir(&mut self, cx: &mut Context<Self>) -> PathBuf {
         self.sync_label(cx);
         self.label.current_dir().to_path_buf()
@@ -359,7 +359,6 @@ impl TerminalView {
         cx.notify();
     }
 
-    /// Sends `bytes` to the shell as if they were typed.
     #[cfg(any(test, feature = "test-support"))]
     pub fn write_input(&self, bytes: &[u8]) {
         self.write(bytes);

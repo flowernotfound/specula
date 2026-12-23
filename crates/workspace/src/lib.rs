@@ -143,9 +143,7 @@ pub fn open_window(
     open_window_with(folder, None, cx, after_open)
 }
 
-/// Opens one window the way `saved` was when it was saved, in the folder of `saved`. The panes,
-/// the terminals and the selection are as saved, and a terminal whose directory is gone starts in
-/// the folder (or the home directory). The rest is as for `open_window`.
+/// Opens one window the way `saved` was when it was saved, in the folder of `saved`.
 pub fn open_restored_window(
     saved: restore::Window,
     cx: &mut App,
@@ -164,7 +162,9 @@ fn open_window_with(
     if let Some(observe) = cx.try_global::<OnWindowOptions>().map(|observe| observe.0) {
         observe(&options);
     }
-    let opening = cx.open_window(options, move |window, cx| {
+    #[cfg(any(test, feature = "test-support"))]
+    let faulted_folder = folder.clone();
+    let build = move |window: &mut Window, cx: &mut App| {
         let restored = saved.is_some();
         let workspace = cx.new(|cx| Workspace::new(folder, saved.as_ref(), window, cx));
         workspace.update(cx, |workspace, cx| {
@@ -174,7 +174,11 @@ fn open_window_with(
             after_open(workspace, window, cx)
         });
         workspace
-    });
+    };
+    #[cfg(any(test, feature = "test-support"))]
+    let opening = test_support::open_with_fault(faulted_folder.as_deref(), options, build, cx);
+    #[cfg(not(any(test, feature = "test-support")))]
+    let opening = cx.open_window(options, build);
     cx.activate(true);
     opening
 }

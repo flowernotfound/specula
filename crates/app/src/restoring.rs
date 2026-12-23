@@ -1,24 +1,28 @@
 //! Bringing the previous windows back on launch, and saving the layout of the windows while the
 //! app runs.
 
+use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use gpui::{App, Global};
+use gpui::{App, AsyncApp, Global};
 
-use crate::opening::{open_folder, open_restored_window, open_target, windows_front_to_back};
+use crate::opening::{
+    begin_restore, end_restore, open_folder, open_restored_window, open_target,
+    windows_front_to_back,
+};
 use launch::args::Target;
 use workspace::Launch;
 
-/// How often the layout of the windows is compared with the saved one.
 const SAVE_INTERVAL: Duration = Duration::from_secs(5);
+const MAX_WINDOWS: usize = 16;
+const MAX_TERMINALS: usize = 64;
 
 #[derive(Default)]
 struct Saver {
-    /// Whether this run reads and writes the session at all.
     enabled: bool,
-    /// What the file holds, as far as this run knows.
+    restoring: bool,
     last: Option<restore::Session>,
     #[cfg(test)]
     writes: usize,
@@ -26,8 +30,7 @@ struct Saver {
 
 impl Global for Saver {}
 
-/// Whether a launch reads and writes the session. A measurement run and a run that exits by itself
-/// neither read nor write it, so that every such run starts from the same state.
+/// Whether a launch reads and writes the session.
 pub(crate) fn persists(measuring: bool, exits_by_itself: bool) -> bool {
     !measuring && !exits_by_itself
 }
@@ -37,15 +40,16 @@ fn session_file(cx: &App) -> Option<PathBuf> {
     Some(restore::session_path(home))
 }
 
+fn restoring(cx: &App) -> bool {
+    cx.try_global::<Saver>()
+        .is_some_and(|saver| saver.restoring)
+}
+
 fn enabled(cx: &App) -> bool {
     cx.try_global::<Saver>().is_some_and(|saver| saver.enabled)
         && ui::settings::current(cx).restore_session
 }
 
-/// Opens the first windows of a launch: the windows of the previous run when `persist` is set and
-/// the setting allows it, then `target` (which only brings a window to the front when the folder
-/// came back), or one window without a folder when neither gave a window. Starts saving the layout
-/// when `persist` is set.
 pub(crate) fn open_initial_windows(target: Option<Target>, persist: bool, cx: &mut App) {
     cx.set_global(Saver {
         enabled: persist,
@@ -61,27 +65,37 @@ pub(crate) fn open_initial_windows(target: Option<Target>, persist: bool, cx: &m
             Some(target) => open_target(target, cx),
             None => open_folder(None, cx),
         }
+        if persist {
+            keep_saving(cx);
+        }
     } else {
-        // The windows are opened one after the other, from the backmost to the frontmost, so that
-        // the frontmost one ends up in front. `target` waits until they all exist, so that it
-        // finds the one of its folder.
+        begin_restore(cx);
+        cx.global_mut::<Saver>().restoring = true;
         cx.spawn(async move |cx| {
-            for window in windows.into_iter().rev() {
-                cx.update(|cx| open_restored_window(window, cx)).await;
-            }
-            if let Some(target) = target {
-                cx.update(|cx| open_target(target, cx));
-            }
+            open_in_stacking_order_then_target(windows, target, cx).await;
+            cx.update(|cx| {
+                cx.global_mut::<Saver>().restoring = false;
+                if persist {
+                    keep_saving(cx);
+                }
+            });
         })
         .detach();
     }
-    if persist {
-        keep_saving(cx);
-    }
 }
 
-/// The windows of the saved session that can be opened again, from the frontmost. A window whose
-/// folder is gone is left out.
+async fn open_in_stacking_order_then_target(
+    windows: Vec<restore::Window>,
+    target: Option<Target>,
+    cx: &mut AsyncApp,
+) {
+    let mut any_opened = false;
+    for window in windows.into_iter().rev() {
+        any_opened |= cx.update(|cx| open_restored_window(window, cx)).await;
+    }
+    cx.update(|cx| end_restore(any_opened, target, cx));
+}
+
 fn saved_windows(cx: &mut App) -> Vec<restore::Window> {
     let Some(path) = session_file(cx) else {
         return Vec::new();
@@ -97,11 +111,65 @@ fn saved_windows(cx: &mut App) -> Vec<restore::Window> {
         }
     };
     cx.global_mut::<Saver>().last = Some(session.clone());
-    session
+    let mut folders = HashSet::new();
+    let mut windows: Vec<_> = session
         .windows
         .into_iter()
         .filter(|window| window.folder.as_deref().is_none_or(Path::is_dir))
-        .collect()
+        .filter(|window| {
+            window
+                .folder
+                .as_ref()
+                .is_none_or(|folder| folders.insert(folder.clone()))
+        })
+        .collect();
+    if drop_beyond_limits(&mut windows) {
+        log::warn!(
+            "the saved session {} holds more than {MAX_WINDOWS} windows or {MAX_TERMINALS} \
+             terminals, so the rest is not restored",
+            path.display()
+        );
+    }
+    windows
+}
+
+/// Keeps the frontmost windows and the earlier tabs within the limits, and returns whether anything
+/// was dropped. A window without tabs counts as one terminal, the one it starts with.
+fn drop_beyond_limits(windows: &mut Vec<restore::Window>) -> bool {
+    let mut dropped = windows.len() > MAX_WINDOWS;
+    windows.truncate(MAX_WINDOWS);
+    let mut room = MAX_TERMINALS;
+    windows.retain_mut(|window| {
+        if room == 0 {
+            dropped = true;
+            return false;
+        }
+        let before = room;
+        dropped |= drop_tabs_beyond(&mut window.root, &mut room);
+        if room == before {
+            room -= 1;
+        }
+        true
+    });
+    dropped
+}
+
+fn drop_tabs_beyond(node: &mut restore::Node, room: &mut usize) -> bool {
+    match node {
+        restore::Node::Pane(pane) => {
+            let over = pane.tabs.len() > *room;
+            pane.tabs.truncate(*room);
+            *room -= pane.tabs.len();
+            over
+        }
+        restore::Node::Split(split) => {
+            let mut dropped = false;
+            for child in &mut split.children {
+                dropped |= drop_tabs_beyond(child, room);
+            }
+            dropped
+        }
+    }
 }
 
 fn keep_saving(cx: &mut App) {
@@ -119,9 +187,10 @@ fn keep_saving(cx: &mut App) {
 }
 
 /// The layout of all windows now, or `None` when nothing should be saved: saving is off, there is
-/// no window, or a window could not be read (it is in the middle of an update).
+/// no window, the saved windows are still being restored, or a window could not be read (it is in
+/// the middle of an update).
 pub(crate) fn snapshot(cx: &mut App) -> Option<restore::Session> {
-    if !enabled(cx) {
+    if !enabled(cx) || restoring(cx) {
         return None;
     }
     let handles = windows_front_to_back(cx);
@@ -136,7 +205,6 @@ pub(crate) fn snapshot(cx: &mut App) -> Option<restore::Session> {
     (!windows.is_empty() && windows.len() == handles.len()).then_some(restore::Session { windows })
 }
 
-/// Writes `session` unless the file already holds it.
 pub(crate) fn save(session: restore::Session, cx: &mut App) {
     let Some(path) = session_file(cx) else {
         return;
@@ -157,7 +225,6 @@ pub(crate) fn save(session: restore::Session, cx: &mut App) {
     }
 }
 
-/// How many times the session file was written in this run.
 #[cfg(test)]
 pub(crate) fn write_count(cx: &App) -> usize {
     cx.global::<Saver>().writes
@@ -174,6 +241,7 @@ mod tests {
     use crate::actions::request_quit;
     use crate::test_support::*;
     use restore::{Axis, Node, Pane, Session, Tab, Window};
+    use workspace::test_support::{OpeningFault, OpeningFaults};
     use workspace::{NewTab, SelectTab, SplitRight};
 
     fn session_file_of(fixture: &Fixture) -> PathBuf {
@@ -197,7 +265,6 @@ mod tests {
         cx.run_until_parked();
     }
 
-    /// The layout of the open windows, from the frontmost.
     fn layout(cx: &mut TestAppContext) -> Vec<Window> {
         cx.update(snapshot).expect("a layout").windows
     }
@@ -249,9 +316,8 @@ mod tests {
         assert!(!persists(true, true));
     }
 
-    // Summary: When the quit checks pass, the windows, the split with its ratios, the terminal tabs
-    // with the directory each shell is in, and the selected tab and pane are written to the
-    // session file under the home directory.
+    // Summary: A quit that passes its checks writes every window's splits, tabs, shell directories
+    // and selection.
     #[gpui::test]
     fn quit_writes_the_layout_of_every_window(cx: &mut TestAppContext) {
         // Arrange: Two windows with folders. The first is split, its divider is moved, the second
@@ -323,7 +389,6 @@ mod tests {
         );
     }
 
-    /// Starts the saver the way a launch does, without opening or restoring anything.
     fn launch_saving(cx: &mut TestAppContext) {
         cx.update(|cx| {
             cx.set_global(Saver {
@@ -507,7 +572,7 @@ mod tests {
         }
     }
 
-    // Summary: The layout is written within five seconds of a change (a new directory of a shell
+    // Summary: The layout is written within SAVE_INTERVAL of a change (a new directory of a shell
     // included), not again while nothing changes, and not at all once no window is left.
     #[gpui::test]
     fn the_layout_is_written_only_when_it_changes(cx: &mut TestAppContext) {
@@ -519,7 +584,7 @@ mod tests {
         started(&fixture, 1);
         assert_eq!(writes(cx), 0);
 
-        // Act: Split the window and let five seconds pass.
+        // Act: Split the window and let SAVE_INTERVAL pass.
         dispatch(cx, SplitRight);
         started(&fixture, 2);
         five_seconds_pass(cx);
@@ -529,13 +594,13 @@ mod tests {
         let saved = restore::read(&path).unwrap();
         assert!(matches!(&saved.windows[0].root, Node::Split(split) if split.children.len() == 2));
 
-        // Act: Let five seconds pass with no change.
+        // Act: Let SAVE_INTERVAL pass with no change.
         five_seconds_pass(cx);
 
         // Assert: Nothing was written.
         assert_eq!(writes(cx), 1);
 
-        // Act: A shell reports another directory, and five seconds pass.
+        // Act: A shell reports another directory, and SAVE_INTERVAL passes.
         let window = workspace_handle(cx);
         report_dir(cx, window, 0, 0, &d[0]);
         wait_for_dir(cx, window, 0, 0, &d[0]);
@@ -549,7 +614,7 @@ mod tests {
         };
         assert_eq!(split.children[0], pane(vec![terminal(&d[0])], 0));
 
-        // Act: Close the only window and let five seconds pass.
+        // Act: Close the only window and let SAVE_INTERVAL pass.
         let before = fs::read_to_string(&path).unwrap();
         close_first_window(cx);
         assert_eq!(window_count(cx), 0);
@@ -626,5 +691,201 @@ mod tests {
             fs::read_to_string(session_file_of(&fixture)).unwrap(),
             before
         );
+    }
+    fn shell_window(folder: Option<&Path>, cwd: &Path) -> Window {
+        Window {
+            folder: folder.map(Path::to_path_buf),
+            root: pane(vec![terminal(cwd)], 0),
+            focused: 0,
+        }
+    }
+
+    fn refuse_folderless(folder: Option<&Path>) -> Option<OpeningFault> {
+        folder.is_none().then_some(OpeningFault::Fail)
+    }
+
+    fn delay_folders(folder: Option<&Path>) -> Option<OpeningFault> {
+        folder.map(|_| OpeningFault::Delay(SAVE_INTERVAL * 3))
+    }
+
+    // Summary: A restored window that fails to open is skipped, and the windows after it still open.
+    #[gpui::test]
+    fn a_window_that_fails_to_open_is_skipped(cx: &mut TestAppContext) {
+        // Arrange: A saved session whose backmost window, opened first, is refused.
+        let fixture = setup_with_script(cx, ECHO_SCRIPT);
+        let (_a_dir, a) = folder("a");
+        let (_dirs, d) = dirs(&["w", "x"]);
+        put(
+            &fixture,
+            vec![shell_window(Some(&a), &d[0]), shell_window(None, &d[1])],
+        );
+        cx.update(|cx| cx.set_global(OpeningFaults(refuse_folderless)));
+
+        // Act: Launch.
+        launch(cx, None, true);
+
+        // Assert: The other window is open.
+        assert_eq!(folders(cx), vec![Some(a)]);
+    }
+
+    // Summary: When every restored window fails to open, the target of the launch still opens.
+    #[gpui::test]
+    fn the_target_opens_when_no_window_comes_back(cx: &mut TestAppContext) {
+        // Arrange: A saved session whose only window is refused.
+        let fixture = setup_with_script(cx, ECHO_SCRIPT);
+        let (_a_dir, a) = folder("a");
+        let (_dirs, d) = dirs(&["w"]);
+        put(&fixture, vec![shell_window(None, &d[0])]);
+        cx.update(|cx| cx.set_global(OpeningFaults(refuse_folderless)));
+
+        // Act: Launch with a folder.
+        launch(cx, Some(Target::Folder(a.clone())), true);
+
+        // Assert: The window of the folder is open.
+        assert_eq!(folders(cx), vec![Some(a)]);
+    }
+
+    // Summary: While a window is still being restored, the timer does not write the session, and
+    // it writes the layout after the restore.
+    #[gpui::test]
+    fn the_timer_starts_after_the_restore(cx: &mut TestAppContext) {
+        // Arrange: A saved session of two windows. The front one takes three times SAVE_INTERVAL
+        // to open.
+        let fixture = setup_with_script(cx, ECHO_SCRIPT);
+        let (_a_dir, a) = folder("a");
+        let (_dirs, d) = dirs(&["w", "x"]);
+        put(
+            &fixture,
+            vec![shell_window(Some(&a), &d[0]), shell_window(None, &d[1])],
+        );
+        let before = fs::read_to_string(session_file_of(&fixture)).unwrap();
+        cx.update(|cx| cx.set_global(OpeningFaults(delay_folders)));
+        launch(cx, None, true);
+
+        // Act: Let SAVE_INTERVAL pass while the front window is not open yet.
+        five_seconds_pass(cx);
+
+        // Assert: Only the back window is open, and the file is as it was.
+        assert_eq!(folders(cx), vec![None]);
+        assert_eq!(writes(cx), 0);
+        assert_eq!(
+            fs::read_to_string(session_file_of(&fixture)).unwrap(),
+            before
+        );
+
+        // Act: Let the front window open, split it, and let SAVE_INTERVAL pass.
+        five_seconds_pass(cx);
+        five_seconds_pass(cx);
+        assert_eq!(window_count(cx), 2);
+        let window = window_with_folder(cx, Some(&a));
+        activate_window(cx, window);
+        dispatch(cx, SplitRight);
+        five_seconds_pass(cx);
+
+        // Assert: The layout was written.
+        assert_eq!(writes(cx), 1);
+    }
+
+    // Summary: Quitting while a window is still being restored leaves the session file as it was.
+    #[gpui::test]
+    fn quit_during_the_restore_does_not_write_the_session(cx: &mut TestAppContext) {
+        // Arrange: A saved session of two windows. The front one is still being opened.
+        let fixture = setup_with_script(cx, ECHO_SCRIPT);
+        let (_a_dir, a) = folder("a");
+        let (_dirs, d) = dirs(&["w", "x"]);
+        put(
+            &fixture,
+            vec![shell_window(Some(&a), &d[0]), shell_window(None, &d[1])],
+        );
+        let before = fs::read_to_string(session_file_of(&fixture)).unwrap();
+        cx.update(|cx| cx.set_global(OpeningFaults(delay_folders)));
+        launch(cx, None, true);
+        assert_eq!(folders(cx), vec![None]);
+
+        // Act: Quit.
+        cx.update(request_quit);
+        cx.run_until_parked();
+
+        // Assert: The file is as it was.
+        assert_eq!(
+            fs::read_to_string(session_file_of(&fixture)).unwrap(),
+            before
+        );
+    }
+
+    // Summary: A folder saved twice opens one window, and windows without a folder all open.
+    #[gpui::test]
+    fn a_folder_saved_twice_opens_one_window(cx: &mut TestAppContext) {
+        // Arrange: A saved session with folder `a` twice and two windows without a folder.
+        let fixture = setup_with_script(cx, ECHO_SCRIPT);
+        let (_a_dir, a) = folder("a");
+        let (_dirs, d) = dirs(&["w", "x", "y", "z"]);
+        put(
+            &fixture,
+            vec![
+                shell_window(Some(&a), &d[0]),
+                shell_window(None, &d[1]),
+                shell_window(Some(&a), &d[2]),
+                shell_window(None, &d[3]),
+            ],
+        );
+
+        // Act: Launch.
+        launch(cx, None, true);
+
+        // Assert: The first window of `a` is the one that came back.
+        assert_eq!(
+            layout(cx),
+            vec![
+                shell_window(Some(&a), &d[0]),
+                shell_window(None, &d[1]),
+                shell_window(None, &d[3]),
+            ]
+        );
+    }
+
+    // Summary: Of more than 16 saved windows, the 16 frontmost ones open.
+    #[gpui::test]
+    fn windows_beyond_the_limit_are_dropped(cx: &mut TestAppContext) {
+        // Arrange: A saved session of 17 windows, the backmost in another directory.
+        let fixture = setup_with_script(cx, ECHO_SCRIPT);
+        let (_dirs, d) = dirs(&["kept", "dropped"]);
+        let mut windows = vec![shell_window(None, &d[0]); 16];
+        windows.push(shell_window(None, &d[1]));
+        put(&fixture, windows);
+
+        // Act: Launch.
+        launch(cx, None, true);
+
+        // Assert: 16 windows are open, all in the directory of the front ones.
+        assert_eq!(window_count(cx), 16);
+        assert_eq!(layout(cx), vec![shell_window(None, &d[0]); 16]);
+    }
+
+    // Summary: Of more than 64 saved terminals, the first 64 start, and a window left without one
+    // does not open.
+    #[gpui::test]
+    fn terminals_beyond_the_limit_are_dropped(cx: &mut TestAppContext) {
+        // Arrange: A window of two panes with 40 and 30 tabs, and a window behind it.
+        let fixture = setup_with_script(cx, ECHO_SCRIPT);
+        let (_dirs, d) = dirs(&["w"]);
+        let tabs = |count: usize| pane(vec![terminal(&d[0]); count], 0);
+        let split = |second: usize| Window {
+            folder: None,
+            root: Node::Split(restore::Split {
+                axis: Axis::Horizontal,
+                ratios: vec![0.5, 0.5],
+                children: vec![tabs(40), tabs(second)],
+            }),
+            focused: 0,
+        };
+        put(&fixture, vec![split(30), shell_window(None, &d[0])]);
+
+        // Act: Launch.
+        launch(cx, None, true);
+
+        // Assert: One window, whose second pane keeps 24 tabs.
+        assert_eq!(layout(cx), vec![split(24)]);
+        assert_eq!(started(&fixture, 64).len(), 64);
     }
 }

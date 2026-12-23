@@ -8,12 +8,10 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-/// The only format version this code reads and writes.
 const VERSION: u32 = 1;
 const SESSION_FILE: &str = "Library/Application Support/specula/session.json";
 const TEMP_SUFFIX: &str = ".tmp";
 
-/// Where the session is saved for the user whose home directory is `home`.
 pub fn session_path(home: &Path) -> PathBuf {
     home.join(SESSION_FILE)
 }
@@ -78,13 +76,9 @@ struct FileIn {
 
 #[derive(Debug)]
 pub enum ReadError {
-    /// The file could not be read.
     Io(io::Error),
-    /// The file is not JSON.
     Parse(String),
-    /// The file has a `version` other than the one this code reads, or none.
     Version(Option<u64>),
-    /// The file is JSON of this version, but not of the expected shape.
     Shape(String),
 }
 
