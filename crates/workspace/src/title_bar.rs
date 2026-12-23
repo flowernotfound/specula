@@ -10,7 +10,7 @@ use ui::theme::Theme;
 use ui::update::{UpdateState, state as update_state};
 
 use super::texts::texts;
-use super::{DEFAULT_TITLE, TAB_FONT_SIZE_PX, TITLE_BAR_HEIGHT_PX, Workspace};
+use super::{DEFAULT_TITLE, RestartToUpdate, TAB_FONT_SIZE_PX, TITLE_BAR_HEIGHT_PX, Workspace};
 
 const TITLE_BAR_TITLE_MARGIN_PX: f32 = 80.0;
 const TRAFFIC_LIGHT_POSITION_PX: (f32, f32) = (12.0, 9.0);
@@ -62,13 +62,27 @@ pub(crate) fn window_options(folder: Option<&Path>) -> WindowOptions {
     }
 }
 
+enum UpdateClick {
+    OpenNotes(String),
+    Restart,
+}
+
 impl Workspace {
     fn render_update_button(cx: &App) -> Option<impl IntoElement + use<>> {
-        let UpdateState::Available { version, notes_url } = update_state(cx).clone() else {
-            return None;
+        let texts = texts(cx);
+        let (label, click): (String, Option<UpdateClick>) = match update_state(cx).clone() {
+            UpdateState::Idle => return None,
+            UpdateState::Available { version, notes_url } => (
+                (texts.update_available)(&version),
+                Some(UpdateClick::OpenNotes(notes_url)),
+            ),
+            UpdateState::Downloading { version } => ((texts.update_downloading)(&version), None),
+            UpdateState::Ready { .. } => {
+                (texts.update_restart.to_owned(), Some(UpdateClick::Restart))
+            }
         };
         let theme = *Theme::of(cx);
-        let label = (texts(cx).update_available)(&version);
+        let clickable = click.is_some();
         Some(
             div()
                 .id("title-bar-update")
@@ -83,10 +97,19 @@ impl Workspace {
                 .rounded(px(theme.radius.small))
                 .bg(theme.surface.raised)
                 .text_color(theme.text.primary)
-                .hover(|style| style.bg(theme.surface.hover))
-                .cursor_pointer()
+                .when(clickable, |button| {
+                    button
+                        .hover(|style| style.bg(theme.surface.hover))
+                        .cursor_pointer()
+                })
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(move |_: &ClickEvent, _, cx| cx.open_url(&notes_url))
+                .on_click(move |_: &ClickEvent, window, cx| match &click {
+                    Some(UpdateClick::OpenNotes(url)) => cx.open_url(url),
+                    Some(UpdateClick::Restart) => {
+                        window.dispatch_action(Box::new(RestartToUpdate), cx)
+                    }
+                    None => {}
+                })
                 .child(label),
         )
     }
@@ -358,6 +381,116 @@ mod tests {
         assert_eq!(
             cx.opened_url().as_deref(),
             Some("https://example.test/notes/0.1.0")
+        );
+    }
+
+    fn click_update_button(cx: &mut TestAppContext) {
+        assert!(update_button_drawn(cx, 0));
+        let button = debug_bounds_of(cx, "title-bar-update").center();
+        click(cx, f32::from(button.x), f32::from(button.y), 1);
+    }
+
+    fn count_restart_requests(cx: &mut TestAppContext) -> std::rc::Rc<std::cell::Cell<usize>> {
+        let count = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counted = count.clone();
+        cx.update(|cx| {
+            cx.on_action(move |_: &RestartToUpdate, _| counted.set(counted.get() + 1));
+        });
+        count
+    }
+
+    // Summary: Clicking the button while the update downloads does nothing, and clicking it once
+    // the update is ready sends `RestartToUpdate` and opens no URL.
+    #[gpui::test]
+    fn clicking_follows_the_state_of_the_install(cx: &mut TestAppContext) {
+        // Arrange: Open a window, count the restart requests, and report a download.
+        let _fixture = setup(cx);
+        open_active_window(cx, None);
+        let restarts = count_restart_requests(cx);
+        cx.update(|cx| {
+            ui::update::set_state(
+                UpdateState::Downloading {
+                    version: "0.1.0".to_owned(),
+                },
+                cx,
+            )
+        });
+
+        // Act: Click the button.
+        click_update_button(cx);
+
+        // Assert: Nothing happened.
+        assert_eq!((restarts.get(), cx.opened_url()), (0, None));
+
+        // Act: Report that the update is ready, and click the button.
+        cx.update(|cx| {
+            ui::update::set_state(
+                UpdateState::Ready {
+                    version: "0.1.0".to_owned(),
+                },
+                cx,
+            )
+        });
+        click_update_button(cx);
+
+        // Assert: One restart was requested and no URL was opened.
+        assert_eq!((restarts.get(), cx.opened_url()), (1, None));
+    }
+
+    // Summary: The button is drawn while the update downloads and once it is ready.
+    #[gpui::test]
+    fn the_button_is_drawn_while_downloading_and_when_ready(cx: &mut TestAppContext) {
+        // Arrange: Open a window.
+        let _fixture = setup(cx);
+        open_active_window(cx, None);
+
+        // Act & Assert: Each state draws the button, and idle does not.
+        for (state, drawn) in [
+            (UpdateState::Idle, false),
+            (
+                UpdateState::Downloading {
+                    version: "0.1.0".to_owned(),
+                },
+                true,
+            ),
+            (
+                UpdateState::Ready {
+                    version: "0.1.0".to_owned(),
+                },
+                true,
+            ),
+        ] {
+            cx.update(|cx| ui::update::set_state(state.clone(), cx));
+            assert_eq!(update_button_drawn(cx, 0), drawn, "{state:?}");
+        }
+    }
+
+    // Summary: The labels of the downloading and ready states are in the table of each language.
+    #[gpui::test]
+    fn install_labels_follow_the_language(cx: &mut TestAppContext) {
+        // Arrange: Open a window.
+        let _fixture = setup(cx);
+        open_active_window(cx, None);
+
+        // Act: Read the labels in English and then in Japanese.
+        let english = cx.update(|cx| {
+            let table = texts(cx);
+            ((table.update_downloading)("0.1.0"), table.update_restart)
+        });
+        cx.update(|cx| ui::test_support::use_language(cx, settings::Language::Ja));
+        let japanese = cx.update(|cx| {
+            let table = texts(cx);
+            ((table.update_downloading)("0.1.0"), table.update_restart)
+        });
+
+        // Assert: Each label is the wording of its language.
+        assert_eq!(
+            english,
+            ("Downloading 0.1.0…".to_owned(), "Restart to update")
+        );
+        assert_eq!(
+            japanese,
+            ("0.1.0 をダウンロード中…".to_owned(), "再起動して更新")
         );
     }
 

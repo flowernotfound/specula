@@ -4,6 +4,12 @@ use std::fmt;
 
 use serde_json::Value;
 
+mod install;
+mod verify;
+
+pub use install::{InstallError, can_install_into, install};
+pub use verify::{PUBLIC_KEY, VerifyError, verify, verify_with};
+
 pub const MANIFEST_URL: &str =
     "https://github.com/flowernotfound/specula/releases/latest/download/latest.json";
 pub const PLATFORM: &str = "darwin-aarch64";

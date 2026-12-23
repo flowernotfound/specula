@@ -12,6 +12,7 @@ use launch::app_bundle::current_executable;
 use update::{Check, MANIFEST_URL, ManifestError, Release, Version, compare, parse_manifest};
 
 use crate::texts::{DialogTexts, dialogs};
+use crate::update_install::{installable_target, offer};
 use ui::notice::show_notice;
 use ui::update::{UpdateState, set_state};
 use workspace::DEFAULT_TITLE;
@@ -58,13 +59,15 @@ async fn fetch(client: Arc<dyn HttpClient>) -> Result<Release, FetchError> {
     parse_manifest(&body).map_err(FetchError::Manifest)
 }
 
-fn state_of(check: &Check) -> UpdateState {
+/// Puts the result of a check in the shared state, and starts installing a newer release. Once an
+/// install is running or done, the state is left alone.
+fn apply(check: &Check, cx: &mut App) {
+    if ui::update::state(cx).is_installing_or_ready() {
+        return;
+    }
     match check {
-        Check::UpToDate => UpdateState::Idle,
-        Check::Available(release) => UpdateState::Available {
-            version: release.version.to_string(),
-            notes_url: release.notes_url.clone(),
-        },
+        Check::UpToDate => set_state(UpdateState::Idle, cx),
+        Check::Available(release) => offer(release.clone(), cx),
     }
 }
 
@@ -75,7 +78,7 @@ fn check_now(current: &str, cx: &mut App) -> Task<Result<Check, FetchError>> {
     cx.spawn(async move |cx| {
         let current = Version::parse(&current).ok_or(FetchError::CurrentVersion(current))?;
         let check = compare(current, fetch(client).await?);
-        cx.update(|cx| set_state(state_of(&check), cx));
+        cx.update(|cx| apply(&check, cx));
         Ok(check)
     })
 }
@@ -87,13 +90,26 @@ struct Notice {
     detail: String,
 }
 
-fn describe(result: &Result<Check, FetchError>, current: &str, texts: &DialogTexts) -> Notice {
+/// `installing` is whether the new version is going to be downloaded and installed.
+fn describe(
+    result: &Result<Check, FetchError>,
+    current: &str,
+    installing: bool,
+    texts: &DialogTexts,
+) -> Notice {
     let (level, detail) = match result {
         Ok(Check::UpToDate) => (PromptLevel::Info, (texts.up_to_date)(current)),
-        Ok(Check::Available(release)) => (
-            PromptLevel::Info,
-            (texts.update_available)(&release.version.to_string(), current),
-        ),
+        Ok(Check::Available(release)) => {
+            let wording = if installing {
+                texts.update_available_installing
+            } else {
+                texts.update_available
+            };
+            (
+                PromptLevel::Info,
+                wording(&release.version.to_string(), current),
+            )
+        }
         Err(error) => (
             PromptLevel::Warning,
             (texts.update_check_failed)(&error.to_string()),
@@ -116,8 +132,19 @@ pub fn check_from_menu(cx: &mut App) {
     check_from_menu_with(CURRENT_VERSION, cx);
 }
 
-fn check_from_menu_with(current: &'static str, cx: &mut App) {
+pub(crate) fn check_from_menu_with(current: &'static str, cx: &mut App) {
     if cx.default_global::<CheckRunning>().0 {
+        return;
+    }
+    let pending = match ui::update::state(cx) {
+        UpdateState::Downloading { version } => {
+            Some((dialogs(cx).update_downloading, version.clone()))
+        }
+        UpdateState::Ready { version } => Some((dialogs(cx).update_ready, version.clone())),
+        _ => None,
+    };
+    if let Some((wording, version)) = pending {
+        show_notice(PromptLevel::Info, DEFAULT_TITLE, &wording(&version), cx);
         return;
     }
     cx.default_global::<CheckRunning>().0 = true;
@@ -129,7 +156,8 @@ fn check_from_menu_with(current: &'static str, cx: &mut App) {
             if let Err(error) = &result {
                 log::warn!("could not check for updates: {error}");
             }
-            let notice = describe(&result, current, dialogs(cx));
+            let installing = installable_target(cx).is_some();
+            let notice = describe(&result, current, installing, dialogs(cx));
             show_notice(notice.level, &notice.message, &notice.detail, cx);
         });
     })
@@ -146,7 +174,7 @@ pub fn start_auto_check(cx: &mut App) {
     start_auto_check_with(launched_from_bundle(), CURRENT_VERSION, CHECK_INTERVAL, cx);
 }
 
-fn start_auto_check_with(
+pub(crate) fn start_auto_check_with(
     from_bundle: bool,
     current: &'static str,
     interval: Duration,
@@ -157,7 +185,11 @@ fn start_auto_check_with(
     }
     cx.spawn(async move |cx| {
         loop {
-            if cx.update(|cx| ui::settings::current(cx).auto_update) {
+            let wanted = cx.update(|cx| {
+                ui::settings::current(cx).auto_update
+                    && !ui::update::state(cx).is_installing_or_ready()
+            });
+            if wanted {
                 let task = cx.update(|cx| check_now(current, cx));
                 if let Err(error) = task.await {
                     log::warn!("could not check for updates: {error}");
@@ -516,7 +548,7 @@ mod tests {
         let failed = Err(FetchError::Status(500));
 
         // Act & Assert: The English wording and the levels.
-        let notice = describe(&available, "0.0.9", &DIALOGS_EN);
+        let notice = describe(&available, "0.0.9", false, &DIALOGS_EN);
         assert_eq!(
             (notice.level, notice.detail.as_str()),
             (
@@ -524,12 +556,12 @@ mod tests {
                 "Specula 0.1.0 is available (you have 0.0.9)."
             )
         );
-        let notice = describe(&latest, "0.0.9", &DIALOGS_EN);
+        let notice = describe(&latest, "0.0.9", false, &DIALOGS_EN);
         assert_eq!(
             (notice.level, notice.detail.as_str()),
             (PromptLevel::Info, "Specula 0.0.9 is the latest version.")
         );
-        let notice = describe(&failed, "0.0.9", &DIALOGS_EN);
+        let notice = describe(&failed, "0.0.9", false, &DIALOGS_EN);
         assert_eq!(
             (notice.level, notice.detail.as_str()),
             (
@@ -540,16 +572,49 @@ mod tests {
 
         // Act & Assert: The Japanese wording.
         assert_eq!(
-            describe(&available, "0.0.9", &DIALOGS_JA).detail,
+            describe(&available, "0.0.9", false, &DIALOGS_JA).detail,
             "Specula 0.1.0 が出ています（お使いの版は 0.0.9）。"
         );
         assert_eq!(
-            describe(&latest, "0.0.9", &DIALOGS_JA).detail,
+            describe(&latest, "0.0.9", false, &DIALOGS_JA).detail,
             "Specula 0.0.9 は最新です。"
         );
         assert_eq!(
-            describe(&failed, "0.0.9", &DIALOGS_JA).detail,
+            describe(&failed, "0.0.9", false, &DIALOGS_JA).detail,
             "アップデートを確認できませんでした: the server answered with status 500"
+        );
+    }
+
+    // Summary: The notices of an install that will run, and of one that is downloading or ready,
+    // are worded in each language.
+    #[test]
+    fn install_notices_are_worded_in_each_language() {
+        // Arrange: A newer release.
+        let release = Release {
+            version: Version::parse("0.1.0").unwrap(),
+            notes_url: "notes".to_owned(),
+            download_url: "download".to_owned(),
+            signature: "signature".to_owned(),
+        };
+        let available = Ok(Check::Available(release));
+
+        // Act & Assert: The Japanese notice says that it downloads, and the other two states have
+        // their own wording.
+        assert_eq!(
+            describe(&available, "0.0.9", true, &DIALOGS_JA).detail,
+            "Specula 0.1.0 が出ています（お使いの版は 0.0.9）。ダウンロードして、終わったらタイトルバーで再起動できます。"
+        );
+        assert_eq!(
+            (DIALOGS_JA.update_downloading)("0.1.0"),
+            "Specula 0.1.0 をダウンロードしています。"
+        );
+        assert_eq!(
+            (DIALOGS_JA.update_ready)("0.1.0"),
+            "Specula 0.1.0 の準備ができています。タイトルバーから再起動してください。"
+        );
+        assert_eq!(
+            (DIALOGS_JA.restart_failed)("x"),
+            "再起動できませんでした: x"
         );
     }
 

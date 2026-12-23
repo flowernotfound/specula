@@ -62,6 +62,7 @@ actions!(
     [
         CloseWindow,
         OpenSettings,
+        RestartToUpdate,
         Minimize,
         Zoom,
         NewTab,

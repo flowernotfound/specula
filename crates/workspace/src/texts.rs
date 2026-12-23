@@ -31,6 +31,9 @@ pub struct Texts {
 
     /// Takes the version.
     pub update_available: fn(&str) -> String,
+    /// Takes the version.
+    pub update_downloading: fn(&str) -> String,
+    pub update_restart: &'static str,
 
     pub files_label: &'static str,
     pub search_label: &'static str,
@@ -124,6 +127,8 @@ pub(crate) const EN: Texts = Texts {
     settings_unreadable: |reason| format!("can't read the settings file: {reason}"),
 
     update_available: |version| format!("Update available: {version}"),
+    update_downloading: |version| format!("Downloading {version}…"),
+    update_restart: "Restart to update",
 
     files_label: "Files",
     search_label: "Search",
@@ -169,6 +174,8 @@ pub(crate) const JA: Texts = Texts {
     settings_unreadable: |reason| format!("設定ファイルを読めない：{reason}"),
 
     update_available: |version| format!("アップデートあり：{version}"),
+    update_downloading: |version| format!("{version} をダウンロード中…"),
+    update_restart: "再起動して更新",
 
     files_label: "ファイル",
     search_label: "検索",

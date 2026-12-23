@@ -6,10 +6,28 @@ use gpui::{App, Global};
 pub enum UpdateState {
     #[default]
     Idle,
+    /// A newer release exists but was not installed. The title bar opens its notes.
     Available {
         version: String,
         notes_url: String,
     },
+    Downloading {
+        version: String,
+    },
+    /// The new version replaced the running app. The title bar offers a restart.
+    Ready {
+        version: String,
+    },
+}
+
+impl UpdateState {
+    /// Whether an install is in progress or done, so a new check must not start another one.
+    pub fn is_installing_or_ready(&self) -> bool {
+        matches!(
+            self,
+            UpdateState::Downloading { .. } | UpdateState::Ready { .. }
+        )
+    }
 }
 
 #[derive(Default)]
@@ -64,6 +82,26 @@ mod tests {
 
         // Assert: The state is idle.
         assert_eq!(cx.update(|cx| state(cx).clone()), UpdateState::Idle);
+    }
+
+    // Summary: Only `Downloading` and `Ready` count as an install in progress or done.
+    #[test]
+    fn installing_or_ready_covers_only_those_two_states() {
+        // Act & Assert: Each state.
+        assert!(!UpdateState::Idle.is_installing_or_ready());
+        assert!(!available("1.2.3").is_installing_or_ready());
+        assert!(
+            UpdateState::Downloading {
+                version: "1.2.3".to_owned()
+            }
+            .is_installing_or_ready()
+        );
+        assert!(
+            UpdateState::Ready {
+                version: "1.2.3".to_owned()
+            }
+            .is_installing_or_ready()
+        );
     }
 
     // Summary: `set_state` notifies the observers of the state only when the state changes.

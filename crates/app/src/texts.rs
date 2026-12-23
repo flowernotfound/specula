@@ -85,8 +85,17 @@ pub struct DialogTexts {
     pub up_to_date: fn(&str) -> String,
     /// Takes the new version and the version of this app.
     pub update_available: fn(&str, &str) -> String,
+    /// Takes the new version and the version of this app. Used when the new version is going to
+    /// be downloaded.
+    pub update_available_installing: fn(&str, &str) -> String,
+    /// Takes the version being downloaded.
+    pub update_downloading: fn(&str) -> String,
+    /// Takes the version that is ready.
+    pub update_ready: fn(&str) -> String,
     /// Takes the reason.
     pub update_check_failed: fn(&str) -> String,
+    /// Takes the reason.
+    pub restart_failed: fn(&str) -> String,
 }
 
 pub fn dialogs_for(language: Language) -> &'static DialogTexts {
@@ -126,7 +135,17 @@ pub(crate) const DIALOGS_EN: DialogTexts = DialogTexts {
 
     up_to_date: |version| format!("Specula {version} is the latest version."),
     update_available: |new, current| format!("Specula {new} is available (you have {current})."),
+    update_available_installing: |new, current| {
+        format!(
+            "Specula {new} is available (you have {current}). It downloads in the background, and when it is ready you can restart from the title bar."
+        )
+    },
+    update_downloading: |version| format!("Specula {version} is downloading."),
+    update_ready: |version| {
+        format!("Specula {version} is ready. Restart from the title bar to use it.")
+    },
     update_check_failed: |reason| format!("Could not check for updates: {reason}"),
+    restart_failed: |reason| format!("Could not restart: {reason}"),
 };
 
 pub(crate) const DIALOGS_JA: DialogTexts = DialogTexts {
@@ -155,7 +174,17 @@ pub(crate) const DIALOGS_JA: DialogTexts = DialogTexts {
     update_available: |new, current| {
         format!("Specula {new} が出ています（お使いの版は {current}）。")
     },
+    update_available_installing: |new, current| {
+        format!(
+            "Specula {new} が出ています（お使いの版は {current}）。ダウンロードして、終わったらタイトルバーで再起動できます。"
+        )
+    },
+    update_downloading: |version| format!("Specula {version} をダウンロードしています。"),
+    update_ready: |version| {
+        format!("Specula {version} の準備ができています。タイトルバーから再起動してください。")
+    },
     update_check_failed: |reason| format!("アップデートを確認できませんでした: {reason}"),
+    restart_failed: |reason| format!("再起動できませんでした: {reason}"),
 };
 
 pub fn menu_for(language: Language) -> &'static MenuTexts {
