@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use gpui::{App, Global, PathPromptOptions, PromptLevel, WindowHandle};
+use gpui::{App, Global, PathPromptOptions, PromptLevel, Task, WindowHandle};
 
 use crate::texts::dialogs;
 use launch::args::Target;
@@ -93,10 +93,28 @@ struct FileToOpen {
 }
 
 fn open_new_window(folder: Option<PathBuf>, file: Option<FileToOpen>, cx: &mut App) {
+    start_window(folder, file, None, cx).detach();
+}
+
+/// Opens a window the way it was saved. The returned task finishes once the window is open (or
+/// failed to open), and a request for the same folder before that finds nothing to bring to the
+/// front.
+pub(crate) fn open_restored_window(saved: restore::Window, cx: &mut App) -> Task<()> {
+    start_window(saved.folder.clone(), None, Some(saved), cx)
+}
+
+fn start_window(
+    folder: Option<PathBuf>,
+    file: Option<FileToOpen>,
+    saved: Option<restore::Window>,
+    cx: &mut App,
+) -> Task<()> {
     cx.default_global::<Opening>().start(folder.clone());
-    let opening = workspace::open_window(folder.clone(), cx, {
+    let after_open = {
         let folder = folder.clone();
-        move |workspace, window, cx| {
+        move |workspace: &mut Workspace,
+              window: &mut gpui::Window,
+              cx: &mut gpui::Context<Workspace>| {
             if let Some(file) = file {
                 workspace.open_file(file.path, false, file.position, None, window, cx);
                 window.activate_window();
@@ -106,7 +124,11 @@ fn open_new_window(folder: Option<PathBuf>, file: Option<FileToOpen>, cx: &mut A
                 workspace.open_file(file.path, false, file.position, None, window, cx);
             }
         }
-    });
+    };
+    let opening = match saved {
+        Some(saved) => workspace::open_restored_window(saved, cx, after_open),
+        None => workspace::open_window(folder.clone(), cx, after_open),
+    };
     cx.spawn(async move |cx| {
         let error = match opening.await {
             Ok(_) => return cx.update(notice::show_waiting_notices),
@@ -123,7 +145,6 @@ fn open_new_window(folder: Option<PathBuf>, file: Option<FileToOpen>, cx: &mut A
             std::process::exit(1);
         }
     })
-    .detach();
 }
 
 /// When `folder` is `None`, opens a new window without a folder. When it is `Some`, brings the
@@ -158,7 +179,7 @@ fn front_to_back<T: Copy + PartialEq>(
     ordered
 }
 
-fn windows_front_to_back(cx: &App) -> Vec<WindowHandle<Workspace>> {
+pub(crate) fn windows_front_to_back(cx: &App) -> Vec<WindowHandle<Workspace>> {
     front_to_back(cx.window_stack(), cx.active_window(), &cx.windows())
         .into_iter()
         .filter_map(|window| window.downcast::<Workspace>())
@@ -892,7 +913,7 @@ mod window_tests {
         });
         assert_eq!(
             fs::read_to_string(&config).unwrap(),
-            "# Settings for Specula. Changes take effect as soon as you save.\n# Settings and their default values:\n\n# Theme: \"dusk\" or \"dawn\".\n# theme = \"dusk\"\n\n# Language: \"en\" (English) or \"ja\" (Japanese).\n# language = \"en\"\n\n# Automatic update check: true or false. When false, Specula does not check for a newer release\n# by itself. The menu item \"Check for Updates…\" still works.\n# auto_update = true\n"
+            "# Settings for Specula. Changes take effect as soon as you save.\n# Settings and their default values:\n\n# Theme: \"dusk\" or \"dawn\".\n# theme = \"dusk\"\n\n# Language: \"en\" (English) or \"ja\" (Japanese).\n# language = \"en\"\n\n# Automatic update check: true or false. When false, Specula does not check for a newer release\n# by itself. The menu item \"Check for Updates…\" still works.\n# auto_update = true\n\n# Restore the previous windows, splits and terminal directories on launch: true or false. When\n# false, Specula neither reads nor writes the saved session and starts with one window.\n# restore_session = true\n"
         );
 
         // Arrange: Rewrite the content, and open another window.

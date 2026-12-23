@@ -23,6 +23,7 @@ mod pane_tree;
 mod panes;
 mod preview;
 mod render;
+mod restoring;
 mod sidebar_frame;
 mod tab_drag;
 mod tabs;
@@ -38,6 +39,7 @@ use drag::DividerDrag;
 use finder::{FileList, OpenFinder};
 use panes::{Pane, Panes};
 use render::content_top;
+use restoring::Plan;
 use sidebar_frame::Sidebar;
 use tabs::{Tab, start_tab, start_tab_or_failure};
 use title_bar::title_for;
@@ -138,13 +140,39 @@ pub fn open_window(
     cx: &mut App,
     after_open: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
 ) -> Task<gpui::Result<WindowHandle<Workspace>>> {
+    open_window_with(folder, None, cx, after_open)
+}
+
+/// Opens one window the way `saved` was when it was saved, in the folder of `saved`. The panes,
+/// the terminals and the selection are as saved, and a terminal whose directory is gone starts in
+/// the folder (or the home directory). The rest is as for `open_window`.
+pub fn open_restored_window(
+    saved: restore::Window,
+    cx: &mut App,
+    after_open: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
+) -> Task<gpui::Result<WindowHandle<Workspace>>> {
+    open_window_with(saved.folder.clone(), Some(saved), cx, after_open)
+}
+
+fn open_window_with(
+    folder: Option<PathBuf>,
+    saved: Option<restore::Window>,
+    cx: &mut App,
+    after_open: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
+) -> Task<gpui::Result<WindowHandle<Workspace>>> {
     let options = window_options(folder.as_deref());
     if let Some(observe) = cx.try_global::<OnWindowOptions>().map(|observe| observe.0) {
         observe(&options);
     }
     let opening = cx.open_window(options, move |window, cx| {
-        let workspace = cx.new(|cx| Workspace::new(folder, window, cx));
-        workspace.update(cx, |workspace, cx| after_open(workspace, window, cx));
+        let restored = saved.is_some();
+        let workspace = cx.new(|cx| Workspace::new(folder, saved.as_ref(), window, cx));
+        workspace.update(cx, |workspace, cx| {
+            if restored {
+                workspace.focus_active(window, cx);
+            }
+            after_open(workspace, window, cx)
+        });
         workspace
     });
     cx.activate(true);
@@ -195,6 +223,7 @@ fn pane_area(window: &Window, sidebar: Option<&Sidebar>, top: f32) -> Rect {
 impl Workspace {
     pub(crate) fn new(
         folder: Option<PathBuf>,
+        saved: Option<&restore::Window>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Workspace {
@@ -202,8 +231,14 @@ impl Workspace {
             .clone()
             .map(|folder| Sidebar::new(folder, window, cx));
         let top = content_top(!settings_errors(cx).is_empty());
-        let area = terminal_area(&pane_area(window, sidebar.as_ref(), top));
-        let tab = start_tab_or_failure(folder.as_deref(), area, window, cx);
+        let area = pane_area(window, sidebar.as_ref(), top);
+        let panes = match saved {
+            Some(saved) => Plan::of(saved).start(folder.as_deref(), area, window, cx),
+            None => {
+                let tab = start_tab_or_failure(folder.as_deref(), terminal_area(&area), window, cx);
+                Panes::new(Pane::single(tab))
+            }
+        };
         let title = title_for(folder.as_deref());
         window.set_window_title(&title);
         let this = cx.weak_entity();
@@ -238,7 +273,7 @@ impl Workspace {
             sidebar,
             folder_watch,
             sidebar_drag: false,
-            panes: Panes::new(Pane::single(tab)),
+            panes,
             divider_drag: None,
             drop_target: None,
             focus_handle: cx.focus_handle(),

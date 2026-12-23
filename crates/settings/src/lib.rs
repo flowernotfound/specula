@@ -17,6 +17,7 @@ pub const CONFIG_FILE: &str = "config.toml";
 const THEME_KEY: &str = "theme";
 const LANGUAGE_KEY: &str = "language";
 const AUTO_UPDATE_KEY: &str = "auto_update";
+const RESTORE_SESSION_KEY: &str = "restore_session";
 const COMMENTED_THEME_LINE: &str = "# theme = \"dusk\"\n";
 const COMMENTED_LANGUAGE_LINE: &str = "# language = \"en\"\n";
 
@@ -33,6 +34,8 @@ pub struct Settings {
     pub language: Language,
     /// Whether the app checks for a newer release by itself.
     pub auto_update: bool,
+    /// Whether the app brings back the previous windows on launch and saves them while it runs.
+    pub restore_session: bool,
 }
 
 impl Default for Settings {
@@ -41,6 +44,7 @@ impl Default for Settings {
             theme: ThemeName::default(),
             language: Language::default(),
             auto_update: true,
+            restore_session: true,
         }
     }
 }
@@ -281,6 +285,14 @@ pub fn parse(text: &str) -> Loaded {
                 &mut settings.auto_update,
                 &mut errors,
             ),
+            RESTORE_SESSION_KEY => read_bool(
+                text,
+                RESTORE_SESSION_KEY,
+                key,
+                item,
+                &mut settings.restore_session,
+                &mut errors,
+            ),
             _ => errors.push(error_at(
                 text,
                 key,
@@ -405,6 +417,8 @@ mod tests {
         // Act & Assert: The default settings and an empty file turn it on.
         assert!(Settings::default().auto_update);
         assert!(parse("").settings.unwrap().auto_update);
+        assert!(Settings::default().restore_session);
+        assert!(parse("").settings.unwrap().restore_session);
 
         // Act & Assert: Both templates mention the key, and leave it commented out.
         for template in [TEMPLATE_EN, TEMPLATE_JA] {
@@ -456,6 +470,25 @@ mod tests {
                 vec![SettingsError::new(
                     Some(1),
                     SettingsErrorKind::NotABoolean { key: "auto_update" },
+                )],
+            ),
+            ("restore_session = true\n", dusk, vec![]),
+            (
+                "restore_session = false\n",
+                Some(Settings {
+                    restore_session: false,
+                    ..Settings::default()
+                }),
+                vec![],
+            ),
+            (
+                "restore_session = 1\n",
+                dusk,
+                vec![SettingsError::new(
+                    Some(1),
+                    SettingsErrorKind::NotABoolean {
+                        key: "restore_session",
+                    },
                 )],
             ),
             (
@@ -699,7 +732,7 @@ mod tests {
         // errors.
         assert_eq!(
             english,
-            "# Settings for Specula. Changes take effect as soon as you save.\n# Settings and their default values:\n\n# Theme: \"dusk\" or \"dawn\".\n# theme = \"dusk\"\n\n# Language: \"en\" (English) or \"ja\" (Japanese).\nlanguage = \"en\"\n\n# Automatic update check: true or false. When false, Specula does not check for a newer release\n# by itself. The menu item \"Check for Updates…\" still works.\n# auto_update = true\n"
+            "# Settings for Specula. Changes take effect as soon as you save.\n# Settings and their default values:\n\n# Theme: \"dusk\" or \"dawn\".\n# theme = \"dusk\"\n\n# Language: \"en\" (English) or \"ja\" (Japanese).\nlanguage = \"en\"\n\n# Automatic update check: true or false. When false, Specula does not check for a newer release\n# by itself. The menu item \"Check for Updates…\" still works.\n# auto_update = true\n\n# Restore the previous windows, splits and terminal directories on launch: true or false. When\n# false, Specula neither reads nor writes the saved session and starts with one window.\n# restore_session = true\n"
         );
         assert_eq!(
             parse(&english),
@@ -713,7 +746,7 @@ mod tests {
         );
         assert_eq!(
             japanese,
-            "# Specula の設定。保存するとすぐに反映される。\n# 項目と既定の値：\n\n# テーマ。使えるのは \"dusk\"（夕暮れ）と \"dawn\"（夜明け）。\n# theme = \"dusk\"\n\n# 言語。使えるのは \"en\"（English）と \"ja\"（日本語）。\nlanguage = \"ja\"\n\n# 自動のアップデート確認。true か false。false にすると、Specula は新しい版を自動では確認しない。\n# メニューの「アップデートを確認…」は使える。\n# auto_update = true\n"
+            "# Specula の設定。保存するとすぐに反映される。\n# 項目と既定の値：\n\n# テーマ。使えるのは \"dusk\"（夕暮れ）と \"dawn\"（夜明け）。\n# theme = \"dusk\"\n\n# 言語。使えるのは \"en\"（English）と \"ja\"（日本語）。\nlanguage = \"ja\"\n\n# 自動のアップデート確認。true か false。false にすると、Specula は新しい版を自動では確認しない。\n# メニューの「アップデートを確認…」は使える。\n# auto_update = true\n\n# 起動時に前回のウィンドウ・分割・ターミナルのディレクトリを戻す。true か false。false にすると、\n# Specula は保存した配置を読まず、書かず、ウィンドウ 1 つで始まる。\n# restore_session = true\n"
         );
         assert_eq!(
             parse(&japanese),
@@ -780,11 +813,11 @@ mod tests {
         // with the values that can be used, and reads without errors.
         assert_eq!(
             english,
-            "# Settings for Specula. Changes take effect as soon as you save.\n# Settings and their default values:\n\n# Theme: \"dusk\" or \"dawn\".\ntheme = \"dawn\"\n\n# Language: \"en\" (English) or \"ja\" (Japanese).\n# language = \"en\"\n\n# Automatic update check: true or false. When false, Specula does not check for a newer release\n# by itself. The menu item \"Check for Updates…\" still works.\n# auto_update = true\n"
+            "# Settings for Specula. Changes take effect as soon as you save.\n# Settings and their default values:\n\n# Theme: \"dusk\" or \"dawn\".\ntheme = \"dawn\"\n\n# Language: \"en\" (English) or \"ja\" (Japanese).\n# language = \"en\"\n\n# Automatic update check: true or false. When false, Specula does not check for a newer release\n# by itself. The menu item \"Check for Updates…\" still works.\n# auto_update = true\n\n# Restore the previous windows, splits and terminal directories on launch: true or false. When\n# false, Specula neither reads nor writes the saved session and starts with one window.\n# restore_session = true\n"
         );
         assert_eq!(
             japanese,
-            "# Specula の設定。保存するとすぐに反映される。\n# 項目と既定の値：\n\n# テーマ。使えるのは \"dusk\"（夕暮れ）と \"dawn\"（夜明け）。\ntheme = \"dawn\"\n\n# 言語。使えるのは \"en\"（English）と \"ja\"（日本語）。\n# language = \"en\"\n\n# 自動のアップデート確認。true か false。false にすると、Specula は新しい版を自動では確認しない。\n# メニューの「アップデートを確認…」は使える。\n# auto_update = true\n"
+            "# Specula の設定。保存するとすぐに反映される。\n# 項目と既定の値：\n\n# テーマ。使えるのは \"dusk\"（夕暮れ）と \"dawn\"（夜明け）。\ntheme = \"dawn\"\n\n# 言語。使えるのは \"en\"（English）と \"ja\"（日本語）。\n# language = \"en\"\n\n# 自動のアップデート確認。true か false。false にすると、Specula は新しい版を自動では確認しない。\n# メニューの「アップデートを確認…」は使える。\n# auto_update = true\n\n# 起動時に前回のウィンドウ・分割・ターミナルのディレクトリを戻す。true か false。false にすると、\n# Specula は保存した配置を読まず、書かず、ウィンドウ 1 つで始まる。\n# restore_session = true\n"
         );
         for text in [english, japanese] {
             assert_eq!(

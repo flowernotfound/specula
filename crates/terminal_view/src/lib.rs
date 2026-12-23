@@ -7,6 +7,7 @@ mod texts;
 
 use std::cell::Cell;
 use std::ops::Range;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -248,6 +249,13 @@ impl TerminalView {
         }
     }
 
+    /// The directory the shell is in now: the one the shell integration reported last, or the one
+    /// the terminal started in when it has reported none.
+    pub fn current_dir(&mut self, cx: &mut Context<Self>) -> PathBuf {
+        self.sync_label(cx);
+        self.label.current_dir().to_path_buf()
+    }
+
     /// Returns `true` when the command-start notification was received.
     fn apply_terminal_events(&mut self) -> bool {
         let label = &mut self.label;
@@ -349,6 +357,12 @@ impl TerminalView {
             log::warn!("failed to resize: {error}");
         }
         cx.notify();
+    }
+
+    /// Sends `bytes` to the shell as if they were typed.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn write_input(&self, bytes: &[u8]) {
+        self.write(bytes);
     }
 
     fn write(&self, bytes: &[u8]) {
@@ -2688,6 +2702,31 @@ mod tests {
         let tooltip = view.read_with(cx, |view, _| view.tooltip());
         assert!(tooltip.ends_with("/a b/日本 語"), "{tooltip:?}");
         assert!(!tooltip.contains('@'), "{tooltip:?}");
+    }
+
+    // Summary: The current directory is the start directory at first, and follows cd once the shell
+    // has reported it.
+    #[gpui::test]
+    fn current_dir_follows_cd(cx: &mut TestAppContext) {
+        // Arrange: Open zsh with the integration and wait for the first prompt.
+        let home = tempfile::tempdir().unwrap();
+        let (view, cx) = open_zsh(cx, home.path());
+        assert_screen_shows(&view, cx, "READY>");
+        let start = view.update(cx, |view, cx| view.current_dir(cx));
+
+        // Act: Create a folder whose name contains a space and Japanese characters, and cd into it.
+        send(&view, cx, "mkdir -p 'a b/日本 語' && cd 'a b/日本 語'\n");
+
+        // Assert: The directory becomes that folder, and before that it was the start directory.
+        assert_eq!(start.file_name(), home.path().file_name());
+        let mut now = PathBuf::new();
+        assert!(
+            test_wait::wait_until(|| {
+                now = view.update(cx, |view, cx| view.current_dir(cx));
+                now.ends_with("a b/日本 語")
+            }),
+            "the directory did not follow cd (now {now:?})"
+        );
     }
 
     // Summary: While a command runs in zsh, the title that was set or the command name becomes the

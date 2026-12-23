@@ -529,7 +529,7 @@ mod tests {
         // and the Theme global become Dawn.
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
-            "# Settings for Specula. Changes take effect as soon as you save.\n# Settings and their default values:\n\n# Theme: \"dusk\" or \"dawn\".\ntheme = \"dawn\"\n\n# Language: \"en\" (English) or \"ja\" (Japanese).\n# language = \"en\"\n\n# Automatic update check: true or false. When false, Specula does not check for a newer release\n# by itself. The menu item \"Check for Updates…\" still works.\n# auto_update = true\n"
+            "# Settings for Specula. Changes take effect as soon as you save.\n# Settings and their default values:\n\n# Theme: \"dusk\" or \"dawn\".\ntheme = \"dawn\"\n\n# Language: \"en\" (English) or \"ja\" (Japanese).\n# language = \"en\"\n\n# Automatic update check: true or false. When false, Specula does not check for a newer release\n# by itself. The menu item \"Check for Updates…\" still works.\n# auto_update = true\n\n# Restore the previous windows, splits and terminal directories on launch: true or false. When\n# false, Specula neither reads nor writes the saved session and starts with one window.\n# restore_session = true\n"
         );
         assert_eq!(cx.update(|cx| current(cx).theme), ThemeName::Dawn);
         assert_eq!(
@@ -717,7 +717,7 @@ mod tests {
         // settings become Japanese with the default theme.
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
-            "# Specula の設定。保存するとすぐに反映される。\n# 項目と既定の値：\n\n# テーマ。使えるのは \"dusk\"（夕暮れ）と \"dawn\"（夜明け）。\n# theme = \"dusk\"\n\n# 言語。使えるのは \"en\"（English）と \"ja\"（日本語）。\nlanguage = \"ja\"\n\n# 自動のアップデート確認。true か false。false にすると、Specula は新しい版を自動では確認しない。\n# メニューの「アップデートを確認…」は使える。\n# auto_update = true\n"
+            "# Specula の設定。保存するとすぐに反映される。\n# 項目と既定の値：\n\n# テーマ。使えるのは \"dusk\"（夕暮れ）と \"dawn\"（夜明け）。\n# theme = \"dusk\"\n\n# 言語。使えるのは \"en\"（English）と \"ja\"（日本語）。\nlanguage = \"ja\"\n\n# 自動のアップデート確認。true か false。false にすると、Specula は新しい版を自動では確認しない。\n# メニューの「アップデートを確認…」は使える。\n# auto_update = true\n\n# 起動時に前回のウィンドウ・分割・ターミナルのディレクトリを戻す。true か false。false にすると、\n# Specula は保存した配置を読まず、書かず、ウィンドウ 1 つで始まる。\n# restore_session = true\n"
         );
         assert_eq!(
             cx.update(|cx| *current(cx)),
@@ -746,7 +746,7 @@ mod tests {
         // Assert: The file is created with the English template plus an English entry.
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
-            "# Settings for Specula. Changes take effect as soon as you save.\n# Settings and their default values:\n\n# Theme: \"dusk\" or \"dawn\".\n# theme = \"dusk\"\n\n# Language: \"en\" (English) or \"ja\" (Japanese).\nlanguage = \"en\"\n\n# Automatic update check: true or false. When false, Specula does not check for a newer release\n# by itself. The menu item \"Check for Updates…\" still works.\n# auto_update = true\n"
+            "# Settings for Specula. Changes take effect as soon as you save.\n# Settings and their default values:\n\n# Theme: \"dusk\" or \"dawn\".\n# theme = \"dusk\"\n\n# Language: \"en\" (English) or \"ja\" (Japanese).\nlanguage = \"en\"\n\n# Automatic update check: true or false. When false, Specula does not check for a newer release\n# by itself. The menu item \"Check for Updates…\" still works.\n# auto_update = true\n\n# Restore the previous windows, splits and terminal directories on launch: true or false. When\n# false, Specula neither reads nor writes the saved session and starts with one window.\n# restore_session = true\n"
         );
     }
 
@@ -1064,7 +1064,7 @@ mod tests {
         // Assert: The file is the Japanese template with the theme line, and explains `language`.
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
-            "# Specula の設定。保存するとすぐに反映される。\n# 項目と既定の値：\n\n# テーマ。使えるのは \"dusk\"（夕暮れ）と \"dawn\"（夜明け）。\ntheme = \"dawn\"\n\n# 言語。使えるのは \"en\"（English）と \"ja\"（日本語）。\n# language = \"en\"\n\n# 自動のアップデート確認。true か false。false にすると、Specula は新しい版を自動では確認しない。\n# メニューの「アップデートを確認…」は使える。\n# auto_update = true\n"
+            "# Specula の設定。保存するとすぐに反映される。\n# 項目と既定の値：\n\n# テーマ。使えるのは \"dusk\"（夕暮れ）と \"dawn\"（夜明け）。\ntheme = \"dawn\"\n\n# 言語。使えるのは \"en\"（English）と \"ja\"（日本語）。\n# language = \"en\"\n\n# 自動のアップデート確認。true か false。false にすると、Specula は新しい版を自動では確認しない。\n# メニューの「アップデートを確認…」は使える。\n# auto_update = true\n\n# 起動時に前回のウィンドウ・分割・ターミナルのディレクトリを戻す。true か false。false にすると、\n# Specula は保存した配置を読まず、書かず、ウィンドウ 1 つで始まる。\n# restore_session = true\n"
         );
     }
 }

@@ -18,7 +18,7 @@ pub(super) struct Pane {
     pub(super) active: usize,
 }
 
-fn next_pane_id() -> PaneId {
+pub(super) fn next_pane_id() -> PaneId {
     NEXT_PANE_ID.fetch_add(1, Ordering::Relaxed)
 }
 
@@ -104,6 +104,21 @@ impl Panes {
             focused: id,
             last_file_pane: None,
         }
+    }
+
+    /// Builds the layout of a restored window. `tree` and the keys of `panes` must have the same
+    /// leaves, and `focused` must be one of them.
+    pub(super) fn restored(tree: PaneTree, panes: HashMap<PaneId, Pane>, focused: PaneId) -> Panes {
+        Panes {
+            tree,
+            panes,
+            focused,
+            last_file_pane: None,
+        }
+    }
+
+    pub(super) fn tree(&self) -> &PaneTree {
+        &self.tree
     }
 
     pub(super) fn focused(&self) -> PaneId {

@@ -23,6 +23,7 @@ launch = { path = "../launch" }
 locale = { path = "../locale" }
 markdown_view = { path = "../markdown_view" }
 project = { path = "../project" }
+restore = { path = "../restore" }
 settings = { path = "../settings" }
 sidebar = { path = "../sidebar" }
 specula-http = { path = "../http" }

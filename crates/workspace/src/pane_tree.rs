@@ -111,16 +111,17 @@ impl Layout {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-enum Node {
+pub enum Node {
     Leaf(PaneId),
     Split(Split),
 }
 
+/// `ratios` has one share per child, and the shares add up to 1.
 #[derive(Debug, Clone, PartialEq)]
-struct Split {
-    axis: Axis,
-    children: Vec<Node>,
-    ratios: Vec<f32>,
+pub struct Split {
+    pub axis: Axis,
+    pub children: Vec<Node>,
+    pub ratios: Vec<f32>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -133,6 +134,16 @@ impl PaneTree {
         PaneTree {
             root: Node::Leaf(id),
         }
+    }
+
+    /// Builds a tree from `root`. Every split must have as many ratios as children.
+    pub fn from_root(mut root: Node) -> PaneTree {
+        normalize(&mut root);
+        PaneTree { root }
+    }
+
+    pub fn root(&self) -> &Node {
+        &self.root
     }
 
     pub fn panes(&self) -> Vec<PaneId> {

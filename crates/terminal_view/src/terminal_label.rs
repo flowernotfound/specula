@@ -97,7 +97,7 @@ impl TerminalLabel {
         program.map_or(Name::Folder, |name| Name::Program(name.to_owned()))
     }
 
-    fn current_dir(&self) -> &Path {
+    pub(crate) fn current_dir(&self) -> &Path {
         match &self.pwd {
             Some(pwd) if self.marks_seen => pwd,
             _ => &self.start_dir,

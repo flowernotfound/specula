@@ -139,6 +139,18 @@ pub fn use_auto_update(cx: &mut App, auto_update: bool) {
     );
 }
 
+/// Switches `restore_session` of the settings, as the settings do when the file changes. Needs
+/// the settings to be installed (`install_defaults`).
+pub fn use_restore_session(cx: &mut App, restore_session: bool) {
+    settings::set_current(
+        Settings {
+            restore_session,
+            ..*settings::current(cx)
+        },
+        cx,
+    );
+}
+
 pub fn install_in_home(cx: &mut App, home: &Path) {
     settings::install_with(cx, |name| {
         (name == "HOME").then(|| home.as_os_str().to_owned())

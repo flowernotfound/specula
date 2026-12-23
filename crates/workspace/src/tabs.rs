@@ -177,9 +177,9 @@ impl Tab {
     }
 }
 
-fn terminal_command(base: &Command, folder: Option<&Path>, home: Option<&Path>) -> Command {
+fn terminal_command(base: &Command, dir: Option<&Path>, home: Option<&Path>) -> Command {
     let mut command = base.clone();
-    command.cwd = folder.or(home).map(Path::to_path_buf);
+    command.cwd = dir.or(home).map(Path::to_path_buf);
     command
 }
 
@@ -654,13 +654,14 @@ fn start_failure(kind: StartFailureKind, error: impl fmt::Display) -> StartFailu
     }
 }
 
+/// Starts a terminal tab in `dir`, or in the home directory when `dir` is `None`.
 pub(super) fn start_tab_or_failure(
-    folder: Option<&Path>,
+    dir: Option<&Path>,
     area: (f32, f32),
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> Tab {
-    start_tab(folder, area, window, cx).unwrap_or_else(|error| {
+    start_tab(dir, area, window, cx).unwrap_or_else(|error| {
         log::error!("{error}");
         Tab {
             id: next_tab_id(),
@@ -674,12 +675,12 @@ pub(super) fn start_tab_or_failure(
 }
 
 pub(super) fn start_tab(
-    folder: Option<&Path>,
+    dir: Option<&Path>,
     area: (f32, f32),
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> Result<Tab, StartFailure> {
-    let terminal = start_terminal_view(folder, area, window, cx)?;
+    let terminal = start_terminal_view(dir, area, window, cx)?;
     let events = cx.subscribe_in(
         &terminal,
         window,
@@ -699,13 +700,13 @@ pub(super) fn start_tab(
 }
 
 fn start_terminal_view(
-    folder: Option<&Path>,
+    dir: Option<&Path>,
     area: (f32, f32),
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> Result<Entity<TerminalView>, StartFailure> {
     let launch = cx.global_mut::<Launch>();
-    let command = terminal_command(&launch.command, folder, launch.home.as_deref());
+    let command = terminal_command(&launch.command, dir, launch.home.as_deref());
 
     let metrics = Metrics::measure(window.text_system(), Theme::of(cx));
     let (cols, rows) = metrics.grid_size(area.0, area.1);
