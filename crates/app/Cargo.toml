@@ -16,6 +16,7 @@ gpui_platform = { version = "0.3", features = ["runtime_shaders", "font-kit"] }
 env_logger = "0.11.13"
 log = "0.4"
 async-channel = "2.5"
+futures = "0.3"
 file_view = { path = "../file_view" }
 launch = { path = "../launch" }
 locale = { path = "../locale" }
@@ -25,6 +26,7 @@ settings = { path = "../settings" }
 sidebar = { path = "../sidebar" }
 specula-http = { path = "../http" }
 ui = { path = "../ui" }
+update = { path = "../update" }
 workspace = { path = "../workspace" }
 
 [dev-dependencies]

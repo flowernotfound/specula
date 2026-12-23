@@ -9,6 +9,10 @@ pub(crate) const TEMPLATE_EN: &str = "\
 
 # Language: \"en\" (English) or \"ja\" (Japanese).
 # language = \"en\"
+
+# Automatic update check: true or false. When false, Specula does not check for a newer release
+# by itself. The menu item \"Check for Updates…\" still works.
+# auto_update = true
 ";
 
 pub(crate) const TEMPLATE_JA: &str = "\
@@ -20,6 +24,10 @@ pub(crate) const TEMPLATE_JA: &str = "\
 
 # 言語。使えるのは \"en\"（English）と \"ja\"（日本語）。
 # language = \"en\"
+
+# 自動のアップデート確認。true か false。false にすると、Specula は新しい版を自動では確認しない。
+# メニューの「アップデートを確認…」は使える。
+# auto_update = true
 ";
 
 pub(crate) const NATIVE_NAME_EN: &str = "English";

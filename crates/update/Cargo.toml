@@ -1,0 +1,10 @@
+[package]
+name = "update"
+description = "Reads the release manifest latest.json and compares versions (independent of GPUI)"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+serde_json = "1"
