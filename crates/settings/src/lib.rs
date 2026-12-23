@@ -147,7 +147,7 @@ impl_choice!(ThemeName, Setting::Theme);
 pub enum SettingsErrorKind {
     /// The value of `setting` is not a string.
     NotAString { setting: Setting },
-    /// The value of the setting with the key `key` is not `true` or `false`.
+    /// The value of the setting with the key `key` is not true or false.
     NotABoolean { key: &'static str },
     /// The value of `setting` is a string that is not one of `allowed`.
     UnknownValue {
@@ -398,7 +398,8 @@ pub fn ensure_file(path: &Path, language: Language) -> io::Result<()> {
 mod tests {
     use super::*;
 
-    // Summary: `auto_update` is true by default, and the template parses to the defaults.
+    // Summary: `auto_update` is true by default, and the template, whose `auto_update = true` line
+    // is commented out, parses to the defaults.
     #[test]
     fn auto_update_is_on_by_default() {
         // Act & Assert: The default settings and an empty file turn it on.
@@ -712,7 +713,7 @@ mod tests {
         );
         assert_eq!(
             japanese,
-            "# Specula の設定。保存するとすぐに反映される。\n# 項目と既定の値：\n\n# テーマ。使えるのは \"dusk\"（夕暮れ）と \"dawn\"（夜明け）。\n# theme = \"dusk\"\n\n# 言語。使えるのは \"en\"（English）と \"ja\"（日本語）。\nlanguage = \"ja\"\n\n# 自動のアップデート確認。true か false。false にすると、Specula は新しい版を自分では確認しない。\n# メニューの「アップデートを確認…」は使える。\n# auto_update = true\n"
+            "# Specula の設定。保存するとすぐに反映される。\n# 項目と既定の値：\n\n# テーマ。使えるのは \"dusk\"（夕暮れ）と \"dawn\"（夜明け）。\n# theme = \"dusk\"\n\n# 言語。使えるのは \"en\"（English）と \"ja\"（日本語）。\nlanguage = \"ja\"\n\n# 自動のアップデート確認。true か false。false にすると、Specula は新しい版を自動では確認しない。\n# メニューの「アップデートを確認…」は使える。\n# auto_update = true\n"
         );
         assert_eq!(
             parse(&japanese),
@@ -783,7 +784,7 @@ mod tests {
         );
         assert_eq!(
             japanese,
-            "# Specula の設定。保存するとすぐに反映される。\n# 項目と既定の値：\n\n# テーマ。使えるのは \"dusk\"（夕暮れ）と \"dawn\"（夜明け）。\ntheme = \"dawn\"\n\n# 言語。使えるのは \"en\"（English）と \"ja\"（日本語）。\n# language = \"en\"\n\n# 自動のアップデート確認。true か false。false にすると、Specula は新しい版を自分では確認しない。\n# メニューの「アップデートを確認…」は使える。\n# auto_update = true\n"
+            "# Specula の設定。保存するとすぐに反映される。\n# 項目と既定の値：\n\n# テーマ。使えるのは \"dusk\"（夕暮れ）と \"dawn\"（夜明け）。\ntheme = \"dawn\"\n\n# 言語。使えるのは \"en\"（English）と \"ja\"（日本語）。\n# language = \"en\"\n\n# 自動のアップデート確認。true か false。false にすると、Specula は新しい版を自動では確認しない。\n# メニューの「アップデートを確認…」は使える。\n# auto_update = true\n"
         );
         for text in [english, japanese] {
             assert_eq!(

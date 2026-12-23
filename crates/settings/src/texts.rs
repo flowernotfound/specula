@@ -25,7 +25,7 @@ pub(crate) const TEMPLATE_JA: &str = "\
 # 言語。使えるのは \"en\"（English）と \"ja\"（日本語）。
 # language = \"en\"
 
-# 自動のアップデート確認。true か false。false にすると、Specula は新しい版を自分では確認しない。
+# 自動のアップデート確認。true か false。false にすると、Specula は新しい版を自動では確認しない。
 # メニューの「アップデートを確認…」は使える。
 # auto_update = true
 ";

@@ -35,6 +35,9 @@ pub fn set_state(state: UpdateState, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
     use super::*;
 
     fn available(version: &str) -> UpdateState {
@@ -61,5 +64,27 @@ mod tests {
 
         // Assert: The state is idle.
         assert_eq!(cx.update(|cx| state(cx).clone()), UpdateState::Idle);
+    }
+
+    // Summary: `set_state` notifies the observers of the state only when the state changes.
+    #[gpui::test]
+    fn set_state_notifies_only_on_a_change(cx: &mut gpui::TestAppContext) {
+        // Arrange: Count the notifications of the state.
+        let count = Rc::new(Cell::new(0));
+        let observed = count.clone();
+        cx.update(|cx| {
+            cx.observe_global::<UpdateStatus>(move |_| observed.set(observed.get() + 1))
+                .detach();
+        });
+
+        // Act: Set the same state twice, then another one.
+        cx.update(|cx| set_state(available("1.2.3"), cx));
+        cx.update(|cx| set_state(available("1.2.3"), cx));
+        let after_same = count.get();
+        cx.update(|cx| set_state(available("1.2.4"), cx));
+
+        // Assert: Only the changes notified.
+        assert_eq!(after_same, 1);
+        assert_eq!(count.get(), 2);
     }
 }

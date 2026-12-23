@@ -51,8 +51,10 @@ pub struct Release {
 pub enum ManifestError {
     /// The body is not valid JSON. The payload is the parser's message.
     Json(String),
-    /// The field is absent or is not a string.
+    /// The field is absent, or has the wrong type: not a string, or for `platforms` not an object.
     MissingField(&'static str),
+    /// The URL field does not start with `https://`. The payload is the field name.
+    NotHttps(&'static str),
     /// The `version` field is not of the form `MAJOR.MINOR.PATCH`. The payload is its text.
     BadVersion(String),
     /// The manifest has no entry for `PLATFORM`.
@@ -65,6 +67,9 @@ impl fmt::Display for ManifestError {
             ManifestError::Json(message) => write!(f, "the manifest is not valid JSON: {message}"),
             ManifestError::MissingField(field) => {
                 write!(f, "the manifest has no \"{field}\" field")
+            }
+            ManifestError::NotHttps(field) => {
+                write!(f, "the manifest \"{field}\" is not an https:// URL")
             }
             ManifestError::BadVersion(text) => {
                 write!(f, "the manifest has an unreadable version \"{text}\"")
@@ -84,13 +89,20 @@ fn string_field(object: &Value, field: &'static str) -> Result<String, ManifestE
         .ok_or(ManifestError::MissingField(field))
 }
 
+fn https_field(object: &Value, field: &'static str) -> Result<String, ManifestError> {
+    let url = string_field(object, field)?;
+    url.starts_with("https://")
+        .then_some(url)
+        .ok_or(ManifestError::NotHttps(field))
+}
+
 /// Builds the `Release` for `PLATFORM` from the body of `latest.json`.
 pub fn parse_manifest(json: &[u8]) -> Result<Release, ManifestError> {
     let manifest: Value =
         serde_json::from_slice(json).map_err(|error| ManifestError::Json(error.to_string()))?;
     let version_text = string_field(&manifest, "version")?;
     let version = Version::parse(&version_text).ok_or(ManifestError::BadVersion(version_text))?;
-    let notes_url = string_field(&manifest, "notes_url")?;
+    let notes_url = https_field(&manifest, "notes_url")?;
     let platforms = manifest
         .get("platforms")
         .filter(|platforms| platforms.is_object())
@@ -99,7 +111,7 @@ pub fn parse_manifest(json: &[u8]) -> Result<Release, ManifestError> {
     Ok(Release {
         version,
         notes_url,
-        download_url: string_field(platform, "url")?,
+        download_url: https_field(platform, "url")?,
         signature: string_field(platform, "signature")?,
     })
 }
@@ -208,11 +220,10 @@ mod tests {
     fn parse_manifest_reports_each_defect() {
         // Arrange: Build manifests that each lack one thing.
         let no_notes = r#"{"version":"1.0.0","platforms":{}}"#;
-        let no_platforms = r#"{"version":"1.0.0","notes_url":"n"}"#;
-        let no_url = r#"{"version":"1.0.0","notes_url":"n","platforms":{"darwin-aarch64":{"signature":"s"}}}"#;
-        let no_signature =
-            r#"{"version":"1.0.0","notes_url":"n","platforms":{"darwin-aarch64":{"url":"u"}}}"#;
-        let no_version = r#"{"notes_url":"n","platforms":{}}"#;
+        let no_platforms = r#"{"version":"1.0.0","notes_url":"https://n.test"}"#;
+        let no_url = r#"{"version":"1.0.0","notes_url":"https://n.test","platforms":{"darwin-aarch64":{"signature":"s"}}}"#;
+        let no_signature = r#"{"version":"1.0.0","notes_url":"https://n.test","platforms":{"darwin-aarch64":{"url":"https://u.test"}}}"#;
+        let no_version = r#"{"notes_url":"https://n.test","platforms":{}}"#;
 
         // Act & Assert: Each manifest gives its own error.
         assert_eq!(
@@ -248,6 +259,42 @@ mod tests {
             Err(ManifestError::Json(_))
         ));
         assert!(matches!(parse_manifest(b""), Err(ManifestError::Json(_))));
+    }
+
+    // Summary: `parse_manifest` accepts only `https://` URLs for the notes and the download.
+    #[test]
+    fn parse_manifest_requires_https_urls() {
+        // Arrange: Build a manifest from a notes URL and a download URL.
+        let with_urls = |notes: &str, url: &str| {
+            format!(
+                r#"{{"version":"1.0.0","notes_url":"{notes}","platforms":{{"darwin-aarch64":{{"url":"{url}","signature":"s"}}}}}}"#
+            )
+        };
+        let https = "https://example.test/x";
+
+        // Act & Assert: Other schemes are rejected for each field.
+        for bad in [
+            "http://example.test/x",
+            "file:///Applications/Calculator.app",
+            "x-custom-scheme://run",
+            "HTTPS://example.test/x",
+            " https://example.test/x",
+            "",
+        ] {
+            assert_eq!(
+                parse_manifest(with_urls(bad, https).as_bytes()),
+                Err(ManifestError::NotHttps("notes_url")),
+                "{bad:?}"
+            );
+            assert_eq!(
+                parse_manifest(with_urls(https, bad).as_bytes()),
+                Err(ManifestError::NotHttps("url")),
+                "{bad:?}"
+            );
+        }
+
+        // Act & Assert: An `https://` URL is accepted.
+        assert!(parse_manifest(with_urls(https, https).as_bytes()).is_ok());
     }
 
     // Summary: A release is available only when it is newer than the current version.

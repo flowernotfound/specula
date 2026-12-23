@@ -1,10 +1,10 @@
-use std::path::Path;
-
+use gpui::prelude::FluentBuilder;
 use gpui::{
     App, ClickEvent, Context, Global, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
     MouseMoveEvent, ParentElement, StatefulInteractiveElement, Styled, TitlebarOptions, Window,
     WindowOptions, div, point, px,
 };
+use std::path::Path;
 
 use ui::theme::Theme;
 use ui::update::{UpdateState, state as update_state};
@@ -73,8 +73,9 @@ impl Workspace {
             div()
                 .id("title-bar-update")
                 .debug_selector(|| "title-bar-update".into())
-                .absolute()
-                .right(px(UPDATE_BUTTON_MARGIN_PX))
+                .flex_none()
+                .mr(px(UPDATE_BUTTON_MARGIN_PX))
+                .whitespace_nowrap()
                 .flex()
                 .items_center()
                 .px(px(8.0))
@@ -103,8 +104,6 @@ impl Workspace {
             .h(px(TITLE_BAR_HEIGHT_PX))
             .flex()
             .items_center()
-            .justify_center()
-            .px(px(TITLE_BAR_TITLE_MARGIN_PX))
             .bg(theme.surface.panel)
             .text_size(px(TAB_FONT_SIZE_PX))
             .text_color(theme.text.muted)
@@ -125,13 +124,24 @@ impl Workspace {
                     press_title_bar(TitleBarPress::MoveWindow, window, cx);
                 }
             }))
+            .child(div().flex_1().min_w(px(TITLE_BAR_TITLE_MARGIN_PX)))
             .child(
                 div()
                     .debug_selector(|| "title-bar-title".into())
+                    .min_w_0()
                     .truncate()
                     .child(self.title.clone()),
             )
-            .children(update_button)
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .justify_end()
+                    .when(update_button.is_none(), |side| {
+                        side.min_w(px(TITLE_BAR_TITLE_MARGIN_PX))
+                    })
+                    .children(update_button),
+            )
     }
 }
 
@@ -351,30 +361,61 @@ mod tests {
         );
     }
 
-    // Summary: The update button states the version in the language of the settings, and stays
-    // inside the title bar on the right of the title.
+    // Summary: The update button is inside the title bar and on the right of the title.
     #[gpui::test]
-    fn update_button_is_labelled_in_the_language_and_sits_on_the_right(cx: &mut TestAppContext) {
+    fn update_button_sits_on_the_right_of_the_title(cx: &mut TestAppContext) {
         // Arrange: Open a window and report an available release.
         let _fixture = setup(cx);
         open_active_window(cx, None);
         cx.update(|cx| ui::update::set_state(available("0.1.0"), cx));
 
-        // Act: Read the labels and the positions.
-        let english = cx.update(|cx| (texts(cx).update_available)("0.1.0"));
-        cx.update(|cx| ui::test_support::use_language(cx, settings::Language::Ja));
-        let japanese = cx.update(|cx| (texts(cx).update_available)("0.1.0"));
+        // Act: Read the positions.
         assert!(update_button_drawn(cx, 0));
         let bar = debug_bounds_of(cx, "title-bar");
         let title = debug_bounds_of(cx, "title-bar-title");
         let button = debug_bounds_of(cx, "title-bar-update");
 
-        // Assert: The labels are the wording of the table, and the button is inside the bar and
-        // right of the title.
-        assert_eq!(english, "Update available: 0.1.0");
-        assert_eq!(japanese, "アップデートあり: 0.1.0");
+        // Assert: The button is inside the bar and right of the title.
         assert!(button.right() <= bar.right());
         assert!(button.left() > title.right());
+    }
+
+    // Summary: The label of the update button comes from the texts of the language of the
+    // settings.
+    #[gpui::test]
+    fn update_button_label_follows_the_language(cx: &mut TestAppContext) {
+        // Arrange: Open a window.
+        let _fixture = setup(cx);
+        open_active_window(cx, None);
+
+        // Act: Read the label in English and then in Japanese.
+        let english = cx.update(|cx| (texts(cx).update_available)("0.1.0"));
+        cx.update(|cx| ui::test_support::use_language(cx, settings::Language::Ja));
+        let japanese = cx.update(|cx| (texts(cx).update_available)("0.1.0"));
+
+        // Assert: Each label is the wording of the table of its language.
+        assert_eq!(english, "Update available: 0.1.0");
+        assert_eq!(japanese, "アップデートあり：0.1.0");
+    }
+
+    // Summary: A long folder name is truncated before the left edge of the update button.
+    #[gpui::test]
+    fn long_title_does_not_run_under_the_update_button(cx: &mut TestAppContext) {
+        // Arrange: Open a window with a folder whose name is 200 characters long, and report an
+        // available release.
+        let _fixture = setup(cx);
+        let (_dir, path) = folder(&"x".repeat(200));
+        open_active_window(cx, Some(&path));
+        cx.update(|cx| ui::update::set_state(available("0.1.0"), cx));
+        assert!(update_button_drawn(cx, 0));
+
+        // Act: Read the positions of the title and the button.
+        let title = debug_bounds_of(cx, "title-bar-title");
+        let button = debug_bounds_of(cx, "title-bar-update");
+
+        // Assert: The title ends before the button begins, and the button keeps its place.
+        assert!(title.right() <= button.left());
+        assert!(button.left() > px(0.0));
     }
 
     // Summary: The title bar is drawn at the top edge of the window, full width and 34px high.

@@ -1,5 +1,5 @@
-//! Checks `latest.json` for a newer release, by itself at startup and every hour and from the
-//! menu, and reports the result in the title bar and as a notice.
+//! Checks `latest.json` for a newer release, by itself at startup and every `CHECK_INTERVAL` and
+//! from the menu, and reports the result in the title bar and as a notice.
 
 use std::fmt;
 use std::sync::Arc;
@@ -126,6 +126,9 @@ fn check_from_menu_with(current: &'static str, cx: &mut App) {
         let result = task.await;
         cx.update(|cx| {
             cx.default_global::<CheckRunning>().0 = false;
+            if let Err(error) = &result {
+                log::warn!("could not check for updates: {error}");
+            }
             let notice = describe(&result, current, dialogs(cx));
             show_notice(notice.level, &notice.message, &notice.detail, cx);
         });
@@ -137,7 +140,7 @@ fn launched_from_bundle() -> bool {
     current_executable().is_ok_and(|current| current.bundle.is_some())
 }
 
-/// Starts the check at startup and then every hour, when launched from an .app. Every round
+/// Starts the check at startup and then every `CHECK_INTERVAL`, when launched from an .app. Every round
 /// reads `auto_update` again, and a failed check is only logged.
 pub fn start_auto_check(cx: &mut App) {
     start_auto_check_with(launched_from_bundle(), CURRENT_VERSION, CHECK_INTERVAL, cx);
@@ -490,17 +493,18 @@ mod tests {
             cx.pending_prompt(),
             Some((
                 "Specula".to_owned(),
-                "Specula 0.1.0 が出ています（今は 0.0.9）。".to_owned()
+                "Specula 0.1.0 が出ています（お使いの版は 0.0.9）。".to_owned()
             ))
         );
         cx.simulate_prompt_answer("閉じる");
         cx.run_until_parked();
     }
 
-    // Summary: `describe` words each result and takes the language from the texts.
+    // Summary: `describe` words an available release, an up-to-date result and a failed check in
+    // each language.
     #[test]
     fn describe_words_each_result_in_each_language() {
-        // Arrange: A newer release, and an unreadable body.
+        // Arrange: A newer release, an up-to-date result, and a failed check with status 500.
         let release = Release {
             version: Version::parse("0.1.0").unwrap(),
             notes_url: "notes".to_owned(),
@@ -537,7 +541,7 @@ mod tests {
         // Act & Assert: The Japanese wording.
         assert_eq!(
             describe(&available, "0.0.9", &DIALOGS_JA).detail,
-            "Specula 0.1.0 が出ています（今は 0.0.9）。"
+            "Specula 0.1.0 が出ています（お使いの版は 0.0.9）。"
         );
         assert_eq!(
             describe(&latest, "0.0.9", &DIALOGS_JA).detail,

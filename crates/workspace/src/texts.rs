@@ -168,7 +168,7 @@ pub(crate) const JA: Texts = Texts {
     settings_unknown_key: |name| format!("知らない項目「{name}」"),
     settings_unreadable: |reason| format!("設定ファイルを読めない：{reason}"),
 
-    update_available: |version| format!("アップデートあり: {version}"),
+    update_available: |version| format!("アップデートあり：{version}"),
 
     files_label: "ファイル",
     search_label: "検索",

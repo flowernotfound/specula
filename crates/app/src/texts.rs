@@ -152,7 +152,9 @@ pub(crate) const DIALOGS_JA: DialogTexts = DialogTexts {
     executable_unknown_detail: |error| format!("実行ファイルの場所を取得できませんでした: {error}"),
 
     up_to_date: |version| format!("Specula {version} は最新です。"),
-    update_available: |new, current| format!("Specula {new} が出ています（今は {current}）。"),
+    update_available: |new, current| {
+        format!("Specula {new} が出ています（お使いの版は {current}）。")
+    },
     update_check_failed: |reason| format!("アップデートを確認できませんでした: {reason}"),
 };
 
