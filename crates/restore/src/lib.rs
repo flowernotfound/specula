@@ -291,6 +291,24 @@ mod tests {
         assert_eq!(names, vec![std::ffi::OsString::from("session.json")]);
     }
 
+    // Summary: A write that cannot make its temporary file keeps the old content of the file.
+    #[test]
+    fn a_write_that_cannot_make_the_temporary_file_keeps_the_old_content() {
+        // Arrange: A written session, and a directory where the temporary file would go.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        write(&path, &Session::default()).unwrap();
+        let before = fs::read_to_string(&path).unwrap();
+        fs::create_dir(dir.path().join("session.json.tmp")).unwrap();
+
+        // Act: Write another session.
+        let result = write(&path, &sample());
+
+        // Assert: The write failed and the file is as it was.
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+    }
+
     // Summary: The session path lies under the given home.
     #[test]
     fn the_session_path_is_under_the_home() {

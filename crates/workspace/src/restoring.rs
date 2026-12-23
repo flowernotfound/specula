@@ -152,8 +152,8 @@ fn plan_node(
                     kept.push(ratio);
                 }
             }
-            if children.len() <= 1 {
-                return children.pop();
+            if children.is_empty() {
+                return None;
             }
             let total: f32 = kept.iter().sum();
             let scale = if as_saved && (total - 1.0).abs() < SUM_TOLERANCE {
@@ -176,7 +176,6 @@ fn plan_node(
 fn sane_ratios(ratios: &[f32], children: usize) -> (Vec<f32>, bool) {
     let total: f32 = ratios.iter().sum();
     let usable = ratios.len() == children
-        && total.is_finite()
         && ratios
             .iter()
             .all(|ratio| *ratio > 0.0 && ratio / total >= MIN_SHARE);
@@ -341,21 +340,29 @@ mod tests {
                 &[1.0],
                 vec![
                     pane(&["/a"], 0),
-                    split(&[0.5, 0.5], vec![pane(&[], 0), pane(&["/b", "/c"], 9)]),
+                    restore::Node::Split(restore::Split {
+                        axis: restore::Axis::Vertical,
+                        ratios: vec![0.5, 0.5],
+                        children: vec![pane(&[], 0), pane(&["/b", "/c"], 9)],
+                    }),
                 ],
             ),
             7,
         );
 
-        // Act: Plan the window.
+        // Act: Plan the window, and build the tree of the plan.
         let plan = Plan::of(&saved);
+        let tree = PaneTree::from_root(plan.root);
 
         // Assert: Two panes share the space equally, the second selects its last tab, and a
         // focused number out of range leaves the focus on the first pane.
-        let Node::Split(split) = &plan.root else {
-            panic!("not split: {:?}", plan.root);
+        let Node::Split(split) = tree.root() else {
+            panic!("not split: {:?}", tree.root());
         };
-        assert_eq!(split.children.len(), 2);
+        assert_eq!(
+            split.children,
+            vec![Node::Leaf(plan.leaves[0].id), Node::Leaf(plan.leaves[1].id)]
+        );
         assert!(close(split.ratios[0], 0.5) && close(split.ratios[1], 0.5));
         assert_eq!(plan.leaves[1].active, 1);
         assert_eq!(plan.focused, plan.leaves[0].id);
@@ -414,6 +421,30 @@ mod tests {
         assert_eq!(plan.leaves.len(), 1);
         assert!(plan.leaves[0].cwds.is_empty());
         assert_eq!(plan.focused, plan.leaves[0].id);
+    }
+
+    // Summary: When a snapshot leaves out a pane of a split that keeps other panes, the shares of
+    // the others are scaled to add up to 1.
+    #[gpui::test]
+    fn snapshot_scales_the_shares_when_a_pane_is_left_out(cx: &mut TestAppContext) {
+        // Arrange: Three terminal panes with shares 1/4, 1/8 and 1/8, beside a file pane and a
+        // preview pane with 1/4 each.
+        let (_fixture, _, _) = open_side_by_side(cx);
+        let terminal_pane = pane_ids(cx)[0];
+        focus_pane_now(cx, terminal_pane);
+        dispatch(cx, crate::SplitRight);
+        dispatch(cx, crate::SplitRight);
+        assert_eq!(pane_ids(cx).len(), 5);
+
+        // Act: Take the snapshot.
+        let saved = with_workspace(cx, |workspace, _, cx| workspace.snapshot(cx));
+
+        // Assert: Three panes remain with shares 1/2, 1/4 and 1/4.
+        let restore::Node::Split(split) = &saved.root else {
+            panic!("not split: {saved:?}");
+        };
+        assert_eq!(split.children.len(), 3);
+        assert_eq!(split.ratios, vec![0.5, 0.25, 0.25]);
     }
 
     // Summary: A snapshot leaves out tabs that are not terminals and panes with only such tabs, so

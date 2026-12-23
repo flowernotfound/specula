@@ -2703,21 +2703,50 @@ mod tests {
         assert!(!tooltip.contains('@'), "{tooltip:?}");
     }
 
-    // Summary: The current directory is the start directory at first, and follows cd once the shell
-    // has reported it.
+    // Summary: A directory that the shell reports is the current directory only after the shell has
+    // marked a prompt, and the start directory is the current directory before that.
+    #[gpui::test]
+    fn current_dir_is_the_start_directory_until_a_prompt_is_marked(cx: &mut TestAppContext) {
+        // Arrange: A shell that reports a directory other than the start directory, and marks a
+        // prompt only after a line of input.
+        let start = tempfile::tempdir().unwrap();
+        let reported = tempfile::tempdir().unwrap();
+        let script = format!(
+            "printf '\\033]7;file://localhost{}\\007'; printf REPORTED; read line; \
+             printf '\\033]133;A\\007'; printf MARKED; sleep 60",
+            reported.path().display()
+        );
+        let command = Command::new("/bin/sh").arg("-c").arg(script);
+        let (view, cx) = open_command(cx, command, start.path().to_path_buf());
+        assert_screen_shows(&view, cx, "REPORTED");
+
+        // Act: Read the current directory.
+        let before = view.update(cx, |view, cx| view.current_dir(cx));
+
+        // Assert: It is the start directory.
+        assert_eq!(before, start.path());
+
+        // Act: Let the shell mark a prompt.
+        send(&view, cx, "\n");
+        assert_screen_shows(&view, cx, "MARKED");
+        let after = view.update(cx, |view, cx| view.current_dir(cx));
+
+        // Assert: It is the reported directory.
+        assert_eq!(after, reported.path());
+    }
+
+    // Summary: The current directory follows cd in zsh.
     #[gpui::test]
     fn current_dir_follows_cd(cx: &mut TestAppContext) {
         // Arrange: Open zsh with the integration and wait for the first prompt.
         let home = tempfile::tempdir().unwrap();
         let (view, cx) = open_zsh(cx, home.path());
         assert_screen_shows(&view, cx, "READY>");
-        let start = view.update(cx, |view, cx| view.current_dir(cx));
 
         // Act: Create a folder whose name contains a space and Japanese characters, and cd into it.
         send(&view, cx, "mkdir -p 'a b/日本 語' && cd 'a b/日本 語'\n");
 
-        // Assert: The directory becomes that folder, and before that it was the start directory.
-        assert_eq!(start.file_name(), home.path().file_name());
+        // Assert: The directory becomes that folder.
         let mut now = PathBuf::new();
         assert!(
             test_wait::wait_until(|| {

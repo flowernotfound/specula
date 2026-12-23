@@ -270,7 +270,7 @@ mod tests {
     }
 
     fn five_seconds_pass(cx: &mut TestAppContext) {
-        cx.executor().advance_clock(SAVE_INTERVAL);
+        cx.executor().advance_clock(Duration::from_secs(5));
         cx.run_until_parked();
     }
 
@@ -410,15 +410,18 @@ mod tests {
         started(&fixture, 2);
         wait_for_foreground_job(cx, true);
 
-        // Act: Request quit and confirm ending the process.
+        // Act: Request quit, split again while the confirmation is shown, and confirm ending the
+        // process.
         cx.update(request_quit);
         cx.run_until_parked();
         assert!(cx.has_pending_prompt());
         assert!(!session_file_of(&fixture).exists());
+        dispatch(cx, SplitRight);
+        assert!(matches!(&layout(cx)[0].root, Node::Split(split) if split.children.len() == 3));
         cx.simulate_prompt_answer("End Process");
         cx.run_until_parked();
 
-        // Assert: The file holds one window with two panes.
+        // Assert: The file holds one window with the two panes it had at the request.
         let saved = restore::read(&session_file_of(&fixture)).unwrap();
         assert_eq!(saved.windows.len(), 1);
         assert!(matches!(&saved.windows[0].root, Node::Split(split) if split.children.len() == 2));
@@ -570,9 +573,20 @@ mod tests {
             assert_eq!(fs::read_to_string(&path).unwrap(), text);
             close_first_window(cx);
         }
+
+        // Arrange: A directory where the file would be, so reading it is an I/O error.
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+
+        // Act: Launch.
+        launch(cx, None, true);
+
+        // Assert: One window without a folder opened, and the directory is still there.
+        assert_eq!(folders(cx), vec![None]);
+        assert!(path.is_dir());
     }
 
-    // Summary: The layout is written within SAVE_INTERVAL of a change (a new directory of a shell
+    // Summary: The layout is written within 5 seconds of a change (a new directory of a shell
     // included), not again while nothing changes, and not at all once no window is left.
     #[gpui::test]
     fn the_layout_is_written_only_when_it_changes(cx: &mut TestAppContext) {
@@ -584,7 +598,7 @@ mod tests {
         started(&fixture, 1);
         assert_eq!(writes(cx), 0);
 
-        // Act: Split the window and let SAVE_INTERVAL pass.
+        // Act: Split the window and let 5 seconds pass.
         dispatch(cx, SplitRight);
         started(&fixture, 2);
         five_seconds_pass(cx);
@@ -594,13 +608,13 @@ mod tests {
         let saved = restore::read(&path).unwrap();
         assert!(matches!(&saved.windows[0].root, Node::Split(split) if split.children.len() == 2));
 
-        // Act: Let SAVE_INTERVAL pass with no change.
+        // Act: Let 5 seconds pass with no change.
         five_seconds_pass(cx);
 
         // Assert: Nothing was written.
         assert_eq!(writes(cx), 1);
 
-        // Act: A shell reports another directory, and SAVE_INTERVAL passes.
+        // Act: A shell reports another directory, and 5 seconds pass.
         let window = workspace_handle(cx);
         report_dir(cx, window, 0, 0, &d[0]);
         wait_for_dir(cx, window, 0, 0, &d[0]);
@@ -614,7 +628,7 @@ mod tests {
         };
         assert_eq!(split.children[0], pane(vec![terminal(&d[0])], 0));
 
-        // Act: Close the only window and let SAVE_INTERVAL pass.
+        // Act: Close the only window and let 5 seconds pass.
         let before = fs::read_to_string(&path).unwrap();
         close_first_window(cx);
         assert_eq!(window_count(cx), 0);
@@ -705,7 +719,7 @@ mod tests {
     }
 
     fn delay_folders(folder: Option<&Path>) -> Option<OpeningFault> {
-        folder.map(|_| OpeningFault::Delay(SAVE_INTERVAL * 3))
+        folder.map(|_| OpeningFault::Delay(Duration::from_secs(15)))
     }
 
     // Summary: A restored window that fails to open is skipped, and the windows after it still open.
@@ -749,8 +763,8 @@ mod tests {
     // it writes the layout after the restore.
     #[gpui::test]
     fn the_timer_starts_after_the_restore(cx: &mut TestAppContext) {
-        // Arrange: A saved session of two windows. The front one takes three times SAVE_INTERVAL
-        // to open.
+        // Arrange: A saved session of two windows. The front one takes 15 seconds to
+        // open.
         let fixture = setup_with_script(cx, ECHO_SCRIPT);
         let (_a_dir, a) = folder("a");
         let (_dirs, d) = dirs(&["w", "x"]);
@@ -762,7 +776,7 @@ mod tests {
         cx.update(|cx| cx.set_global(OpeningFaults(delay_folders)));
         launch(cx, None, true);
 
-        // Act: Let SAVE_INTERVAL pass while the front window is not open yet.
+        // Act: Let 5 seconds pass while the front window is not open yet.
         five_seconds_pass(cx);
 
         // Assert: Only the back window is open, and the file is as it was.
@@ -773,7 +787,7 @@ mod tests {
             before
         );
 
-        // Act: Let the front window open, split it, and let SAVE_INTERVAL pass.
+        // Act: Let the front window open, split it, and let 5 seconds pass.
         five_seconds_pass(cx);
         five_seconds_pass(cx);
         assert_eq!(window_count(cx), 2);
