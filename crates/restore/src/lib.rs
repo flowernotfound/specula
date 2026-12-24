@@ -57,10 +57,69 @@ pub struct Pane {
     pub active: usize,
 }
 
+impl Pane {
+    /// Keeps the tabs that `keep` accepts. The selection stays on the selected tab, or else goes to
+    /// the nearest one before it that stays, or else to the first.
+    pub fn retain_tabs(&mut self, mut keep: impl FnMut(&Tab) -> bool) {
+        let selected = self.active.min(self.tabs.len().saturating_sub(1));
+        let mut position = 0;
+        let mut kept = 0;
+        let mut active = 0;
+        self.tabs.retain(|tab| {
+            let stays = keep(tab);
+            if stays {
+                if position <= selected {
+                    active = kept;
+                }
+                kept += 1;
+            }
+            position += 1;
+            stays
+        });
+        self.active = active;
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum Tab {
-    Terminal { cwd: PathBuf },
+    Terminal {
+        cwd: PathBuf,
+    },
+    File(FileTab),
+    /// A preview shown beside the file tab of `path` in the same window.
+    SidePreview {
+        path: PathBuf,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FileTab {
+    pub path: PathBuf,
+    /// Whether the next file opened in the pane that has no tab yet replaces this tab.
+    pub preview: bool,
+    /// What a Markdown tab shows. `None` for other files.
+    pub showing: Option<Showing>,
+    pub cursor: Cursor,
+    /// The topmost line of the source (fractional, 0-based).
+    pub top_line: f32,
+    /// The source line at the top of the Markdown preview (fractional, 0-based). `None` for other
+    /// files, and for a preview that has neither read its file nor been asked to scroll to a line.
+    pub preview_top_line: Option<f32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Showing {
+    Preview,
+    Source,
+}
+
+/// A 0-based line and the byte position within it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Cursor {
+    pub line: usize,
+    pub byte: usize,
 }
 
 #[derive(Serialize)]
@@ -208,6 +267,94 @@ mod tests {
             "/repo/crates"
         );
         assert_eq!(value["windows"][1]["folder"], serde_json::Value::Null);
+    }
+
+    // Summary: A session with file tabs and a side preview reads back equal, and the file has the
+    // documented shape.
+    #[test]
+    fn a_session_with_file_tabs_reads_back_equal() {
+        // Arrange: A pane with a Markdown file tab showing its preview, a preview tab of another
+        // file, a side preview, and a Markdown file tab showing its source.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        let session = Session {
+            windows: vec![Window {
+                folder: None,
+                root: Node::Pane(Pane {
+                    tabs: vec![
+                        Tab::File(FileTab {
+                            path: "/p/README.md".into(),
+                            preview: false,
+                            showing: Some(Showing::Preview),
+                            cursor: Cursor { line: 12, byte: 4 },
+                            top_line: 3.5,
+                            preview_top_line: Some(8.25),
+                        }),
+                        Tab::File(FileTab {
+                            path: "/p/a.rs".into(),
+                            preview: true,
+                            showing: None,
+                            cursor: Cursor::default(),
+                            top_line: 0.0,
+                            preview_top_line: None,
+                        }),
+                        Tab::SidePreview {
+                            path: "/p/README.md".into(),
+                        },
+                        Tab::File(FileTab {
+                            path: "/p/NOTES.md".into(),
+                            preview: false,
+                            showing: Some(Showing::Source),
+                            cursor: Cursor::default(),
+                            top_line: 0.0,
+                            preview_top_line: Some(0.0),
+                        }),
+                    ],
+                    active: 1,
+                }),
+                focused: 0,
+            }],
+        };
+
+        // Act: Write it, then read it.
+        write(&path, &session).unwrap();
+        let read_back = read(&path).unwrap();
+
+        // Assert: Both are equal, and the tabs have the documented keys.
+        assert_eq!(read_back, session);
+        let value: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let tabs = &value["windows"][0]["root"]["pane"]["tabs"];
+        assert_eq!(
+            tabs,
+            &serde_json::json!([
+                {"file": {
+                    "path": "/p/README.md",
+                    "preview": false,
+                    "showing": "preview",
+                    "cursor": {"line": 12, "byte": 4},
+                    "top_line": 3.5,
+                    "preview_top_line": 8.25
+                }},
+                {"file": {
+                    "path": "/p/a.rs",
+                    "preview": true,
+                    "showing": null,
+                    "cursor": {"line": 0, "byte": 0},
+                    "top_line": 0.0,
+                    "preview_top_line": null
+                }},
+                {"side_preview": {"path": "/p/README.md"}},
+                {"file": {
+                    "path": "/p/NOTES.md",
+                    "preview": false,
+                    "showing": "source",
+                    "cursor": {"line": 0, "byte": 0},
+                    "top_line": 0.0,
+                    "preview_top_line": 0.0
+                }}
+            ])
+        );
     }
 
     // Summary: Input that is not a session of this version is refused with the matching error.

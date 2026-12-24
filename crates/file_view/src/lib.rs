@@ -477,6 +477,16 @@ pub enum FileViewEvent {
     Scrolled,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SavedPosition {
+    /// The 0-based line of the cursor.
+    pub line: usize,
+    /// The byte position of the cursor within the line.
+    pub byte: usize,
+    /// The topmost visible line (fractional, 0-based).
+    pub top_line: f32,
+}
+
 pub struct FileView {
     path: PathBuf,
     state: FileState,
@@ -507,6 +517,7 @@ pub struct FileView {
     window_active: bool,
     _activation: Subscription,
     pending_reveal: Option<(Position, Option<usize>)>,
+    pending_restore: Option<SavedPosition>,
     find: Option<FindBar>,
     pending_find: Option<Range<usize>>,
     drag: Option<Drag>,
@@ -584,6 +595,7 @@ impl FileView {
                 view.set_window_active(window.is_window_active(), cx)
             }),
             pending_reveal: None,
+            pending_restore: None,
             find: None,
             pending_find: None,
             drag: None,
@@ -592,6 +604,19 @@ impl FileView {
             focus_handle: cx.focus_handle(),
         };
         view.reload(cx);
+        view
+    }
+
+    /// A view that puts the cursor and the vertical scroll at `position` once the file is loaded,
+    /// without scrolling to the cursor.
+    pub fn restored(
+        path: PathBuf,
+        position: SavedPosition,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> FileView {
+        let mut view = FileView::new(path, window, cx);
+        view.pending_restore = Some(position);
         view
     }
 
@@ -694,6 +719,36 @@ impl FileView {
         cx.notify();
     }
 
+    /// The position to save: the one still waiting for the file to load, or the current one.
+    pub fn saved_position(&self) -> SavedPosition {
+        self.pending_restore.unwrap_or_else(|| {
+            let (line, byte) = self.cursor_pos();
+            SavedPosition {
+                line,
+                byte,
+                top_line: self.top_line(),
+            }
+        })
+    }
+
+    fn apply_restore(&mut self, cx: &mut Context<Self>) {
+        let (Some(position), Some(file)) = (self.pending_restore.take(), self.file()) else {
+            return;
+        };
+        let cursor = snap_to_grapheme(
+            file,
+            Pos {
+                line: position.line.min(file.line_count() - 1),
+                byte: position.byte,
+            },
+        );
+        self.place_cursor(Cursor::range(cursor, cursor));
+        let before = self.scroll.y;
+        self.scroll.y =
+            (self.line_height() * position.top_line).clamp(px(0.0), self.max_scroll().y);
+        self.emit_scrolled_from(before, cx);
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -785,6 +840,7 @@ impl FileView {
             highlight: None,
         };
         self.highlighted_content = None;
+        self.apply_restore(cx);
         self.schedule_highlight(cx);
         self.scroll.y = self.scroll.y.min(self.max_scroll().y);
         self.research_after_load(cx);
@@ -1679,7 +1735,7 @@ impl FileView {
         (display, runs)
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    /// The 0-based line of the cursor and its byte position within the line.
     pub fn cursor_pos(&self) -> (usize, usize) {
         (self.cursor.head.line, self.cursor.head.byte)
     }
@@ -1931,8 +1987,8 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use gpui::{
-        Entity, EntityInputHandler, InputHandler, Modifiers, ScrollDelta, TestAppContext,
-        TouchPhase, VisualTestContext,
+        AppContext, Entity, EntityInputHandler, InputHandler, Modifiers, ScrollDelta,
+        TestAppContext, TouchPhase, VisualTestContext,
     };
     use tempfile::TempDir;
     use ui::text_input::TextInput;
@@ -2196,6 +2252,76 @@ mod tests {
         let path = dir.path().join(name);
         fs::write(&path, content).unwrap();
         open_path(cx, dir, path)
+    }
+
+    // Summary: A restored position is reported as the one to save while the file is not loaded, and
+    // once loaded in a file that got shorter, the cursor is on the last line and on a character
+    // boundary, and the scroll is limited to the end.
+    #[gpui::test]
+    fn a_restored_position_is_kept_until_loaded_and_fits_the_file(cx: &mut TestAppContext) {
+        // Arrange: A file of two lines, and a position past its end.
+        let (_dir, view, cx) = open_view(cx, "one\n日本".as_bytes());
+        let path = view.read_with(cx, |view, _| view.path().to_path_buf());
+        let position = SavedPosition {
+            line: 9,
+            byte: 4,
+            top_line: 5.0,
+        };
+
+        // Act: Give the position to a new view of the file.
+        let restored =
+            cx.update(|window, cx| cx.new(|cx| FileView::restored(path, position, window, cx)));
+        let waiting = restored.read_with(cx, |view, _| view.saved_position());
+
+        // Assert: It is what would be saved.
+        assert_eq!(waiting, position);
+
+        // Act: Let the file load.
+        assert_eventually_in(&restored, cx, "the file did not load", FileView::is_loaded);
+
+        // Assert: The cursor is after the first character of the last line, and the top line is the
+        // last one.
+        restored.read_with(cx, |view, _| {
+            assert_eq!(view.cursor_pos(), (1, 3));
+            assert_eq!(view.top_line(), 1.0);
+        });
+    }
+
+    // Summary: A restored position stays the one to save when the load fails, and is applied when a
+    // later load succeeds.
+    #[gpui::test]
+    fn a_restored_position_outlives_a_failed_load(cx: &mut TestAppContext) {
+        // Arrange: A file containing NUL.
+        let (_dir, view, cx) = open_view(cx, "one".as_bytes());
+        let path = view.read_with(cx, |view, _| view.path().to_path_buf());
+        fs::write(&path, b"abc\0def").unwrap();
+        let position = SavedPosition {
+            line: 2,
+            byte: 1,
+            top_line: 1.0,
+        };
+
+        // Act: Restore a view of the file at the position, and let the load fail.
+        let restored = cx.update(|window, cx| {
+            cx.new(|cx| FileView::restored(path.clone(), position, window, cx))
+        });
+        assert_eventually_in(&restored, cx, "the load did not fail", |view| {
+            view.failure().is_some()
+        });
+
+        // Assert: The position is still the one to save.
+        restored.read_with(cx, |view, _| assert_eq!(view.saved_position(), position));
+
+        // Act: Rewrite the file into readable content and reload.
+        fs::write(&path, numbered_lines(10)).unwrap();
+        reload(&restored, cx);
+        assert_eventually_in(&restored, cx, "the file did not load", FileView::is_loaded);
+
+        // Assert: The cursor and the top line are at the position.
+        restored.read_with(cx, |view, _| {
+            assert_eq!(view.cursor_pos(), (2, 1));
+            assert_eq!(view.top_line(), 1.0);
+        });
     }
 
     fn wait_for_spans(view: &Entity<FileView>, cx: &mut VisualTestContext) {

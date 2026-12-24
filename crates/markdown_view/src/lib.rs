@@ -508,6 +508,28 @@ impl MarkdownView {
         Some(sync::line_of_point(&rendered.lines, point))
     }
 
+    /// The source line (fractional, 0-based) to save for the top of the preview: the one of a
+    /// scroll that is still pending, or else the one at the top now. `None` when no file has been
+    /// read and no line has been asked for.
+    pub fn line_to_save(&self) -> Option<f32> {
+        match (&self.pending_sync, &self.rendered) {
+            (Some(PendingSync::Line(line)), _) => Some(*line),
+            (
+                Some(PendingSync::FractionInBlock {
+                    block, fraction, ..
+                }),
+                Some(rendered),
+            ) => Some(sync::line_of_point(
+                &rendered.lines,
+                sync::SyncPoint {
+                    block: *block,
+                    fraction: *fraction,
+                },
+            )),
+            _ => self.top_line(),
+        }
+    }
+
     fn apply_fraction_after_block_is_measured(&mut self, cx: &mut Context<Self>) {
         let Some(PendingSync::FractionInBlock {
             block,

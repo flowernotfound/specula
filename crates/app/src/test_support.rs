@@ -73,3 +73,36 @@ pub(crate) fn open_markdown_window(cx: &mut TestAppContext) -> (Fixture, TempDir
     );
     (fixture, dir, path)
 }
+
+thread_local! {
+    static WARNINGS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct WarningLog;
+
+impl log::Log for WarningLog {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        metadata.level() <= log::Level::Warn
+    }
+
+    fn log(&self, record: &log::Record) {
+        if self.enabled(record.metadata()) {
+            WARNINGS.with(|warnings| warnings.borrow_mut().push(record.args().to_string()));
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+pub(crate) fn capture_warnings_of_this_thread() {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        log::set_logger(&WarningLog).expect("no other logger is installed in tests");
+        log::set_max_level(log::LevelFilter::Warn);
+    });
+    WARNINGS.with(|warnings| warnings.borrow_mut().clear());
+}
+
+pub(crate) fn warnings() -> Vec<String> {
+    WARNINGS.with(|warnings| warnings.borrow().clone())
+}

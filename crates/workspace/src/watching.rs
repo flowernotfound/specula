@@ -97,14 +97,18 @@ impl Watch {
     }
 }
 
+pub(super) fn watched_by_folder(folder: Option<&Path>, watch: Option<&Watch>, path: &Path) -> bool {
+    match (folder, watch) {
+        (Some(folder), Some(_)) => {
+            path.starts_with(folder) && !project::is_hidden_path(folder, path)
+        }
+        _ => false,
+    }
+}
+
 impl Workspace {
     pub(super) fn folder_watch_covers(&self, path: &Path) -> bool {
-        match (&self.folder, &self.folder_watch) {
-            (Some(folder), Some(_)) => {
-                path.starts_with(folder) && !project::is_hidden_path(folder, path)
-            }
-            _ => false,
-        }
+        watched_by_folder(self.folder.as_deref(), self.folder_watch.as_ref(), path)
     }
 
     pub(super) fn apply_changes(&mut self, changes: Changes, cx: &mut Context<Self>) {

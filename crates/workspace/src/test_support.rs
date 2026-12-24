@@ -16,6 +16,7 @@ use watch::Changes;
 
 use crate::pane_tree::{PaneId, Rect};
 use file_view::FileView;
+use markdown_view::MarkdownView;
 use project::Position;
 use sidebar::file_tree::{ROW_HEIGHT_PX, RowKind};
 use sidebar::search_panel::{SearchPanel, SearchState};
@@ -633,6 +634,48 @@ pub fn wait_for_files_loaded(cx: &mut TestAppContext) {
         })
     });
     draw_frame(cx);
+}
+
+/// The views of the file tabs of the first window, in pane order, then tab order.
+pub fn file_views(cx: &mut TestAppContext) -> Vec<Entity<FileView>> {
+    with_workspace(cx, |workspace, _, _| {
+        workspace
+            .panes
+            .leaves()
+            .into_iter()
+            .flat_map(|pane| &workspace.panes[pane].tabs)
+            .filter_map(Tab::file)
+            .cloned()
+            .collect()
+    })
+}
+
+pub fn file_tab_preview_views(cx: &mut TestAppContext) -> Vec<Entity<MarkdownView>> {
+    with_workspace(cx, |workspace, _, _| {
+        workspace
+            .panes
+            .leaves()
+            .into_iter()
+            .flat_map(|pane| &workspace.panes[pane].tabs)
+            .filter_map(|tab| tab.markdown.as_ref())
+            .map(|markdown| markdown.view.clone())
+            .collect()
+    })
+}
+
+pub fn side_preview_views(cx: &mut TestAppContext) -> Vec<Entity<MarkdownView>> {
+    with_workspace(cx, |workspace, _, _| {
+        workspace
+            .panes
+            .leaves()
+            .into_iter()
+            .flat_map(|pane| &workspace.panes[pane].tabs)
+            .filter_map(|tab| match &tab.content {
+                TabContent::SidePreview(side) => Some(side.view.clone()),
+                _ => None,
+            })
+            .collect()
+    })
 }
 
 pub fn file_view_has_focus(cx: &mut TestAppContext) -> bool {
