@@ -273,8 +273,8 @@ mod tests {
     // documented shape.
     #[test]
     fn a_session_with_file_tabs_reads_back_equal() {
-        // Arrange: A pane with a Markdown file tab, a preview tab of another file, and a side
-        // preview.
+        // Arrange: A pane with a Markdown file tab showing its preview, a preview tab of another
+        // file, a side preview, and a Markdown file tab showing its source.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("session.json");
         let session = Session {
@@ -301,6 +301,14 @@ mod tests {
                         Tab::SidePreview {
                             path: "/p/README.md".into(),
                         },
+                        Tab::File(FileTab {
+                            path: "/p/NOTES.md".into(),
+                            preview: false,
+                            showing: Some(Showing::Source),
+                            cursor: Cursor::default(),
+                            top_line: 0.0,
+                            preview_top_line: Some(0.0),
+                        }),
                     ],
                     active: 1,
                 }),
@@ -318,18 +326,35 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         let tabs = &value["windows"][0]["root"]["pane"]["tabs"];
         assert_eq!(
-            tabs[0]["file"],
-            serde_json::json!({
-                "path": "/p/README.md",
-                "preview": false,
-                "showing": "preview",
-                "cursor": {"line": 12, "byte": 4},
-                "top_line": 3.5,
-                "preview_top_line": 8.25
-            })
+            tabs,
+            &serde_json::json!([
+                {"file": {
+                    "path": "/p/README.md",
+                    "preview": false,
+                    "showing": "preview",
+                    "cursor": {"line": 12, "byte": 4},
+                    "top_line": 3.5,
+                    "preview_top_line": 8.25
+                }},
+                {"file": {
+                    "path": "/p/a.rs",
+                    "preview": true,
+                    "showing": null,
+                    "cursor": {"line": 0, "byte": 0},
+                    "top_line": 0.0,
+                    "preview_top_line": null
+                }},
+                {"side_preview": {"path": "/p/README.md"}},
+                {"file": {
+                    "path": "/p/NOTES.md",
+                    "preview": false,
+                    "showing": "source",
+                    "cursor": {"line": 0, "byte": 0},
+                    "top_line": 0.0,
+                    "preview_top_line": 0.0
+                }}
+            ])
         );
-        assert_eq!(tabs[1]["file"]["showing"], serde_json::Value::Null);
-        assert_eq!(tabs[2]["side_preview"]["path"], "/p/README.md");
     }
 
     // Summary: Input that is not a session of this version is refused with the matching error.

@@ -1300,6 +1300,54 @@ mod tests {
         assert_preview_reaches(cx, &preview, 46.0);
     }
 
+    // Summary: When two file tabs have the same path, the restored side preview follows the one in
+    // the pane further left.
+    #[gpui::test]
+    fn launch_connects_the_side_preview_to_the_first_file_tab_of_its_path(cx: &mut TestAppContext) {
+        // Arrange: A saved session of three panes: a file tab scrolled to line 40 (0-based), a
+        // file tab of the same file scrolled to line 80 (0-based), and the side preview of that
+        // file.
+        let fixture = setup_with_script(cx, ECHO_SCRIPT);
+        let (_dir, root) = folder("proj");
+        let source = write_file(&root, "source.md", &paragraphs(200));
+        let scrolled_to = |top_line: f32| {
+            file(FileTab {
+                top_line,
+                ..file_tab(&source)
+            })
+        };
+        put(
+            &fixture,
+            vec![Window {
+                folder: Some(root.clone()),
+                root: columns(
+                    vec![0.4, 0.3, 0.3],
+                    vec![
+                        pane(vec![scrolled_to(40.0)], 0),
+                        pane(vec![scrolled_to(80.0)], 0),
+                        pane(vec![side_preview(&source)], 0),
+                    ],
+                ),
+                focused: 0,
+            }],
+        );
+
+        // Act: Launch, and wait for the files.
+        launch(cx, None, true);
+        activate_first_window(cx);
+        wait_for_files_loaded(cx);
+        let preview = side_preview_views(cx)[0].clone();
+
+        // Assert: The preview reaches line 40 (0-based).
+        assert_preview_reaches(cx, &preview, 40.0);
+
+        // Act: Scroll the left tab by 6 lines.
+        scroll_lines(cx, 0, 6.0);
+
+        // Assert: The preview reaches line 46 (0-based).
+        assert_preview_reaches(cx, &preview, 46.0);
+    }
+
     // Summary: A restored side preview of a file tab that shows its Markdown preview is at the
     // restored scroll of the source after loading.
     #[gpui::test]
@@ -1399,13 +1447,14 @@ mod tests {
     }
 
     // Summary: The layout is written within 5 seconds of opening a file, moving its cursor,
-    // scrolling it or closing it, and not while nothing changes.
+    // scrolling it, scrolling a Markdown preview or closing a tab, and not while nothing changes.
     #[gpui::test]
     fn changes_of_file_tabs_are_written(cx: &mut TestAppContext) {
-        // Arrange: A window of a folder with a long file.
+        // Arrange: A window of a folder with a long file and a long Markdown file.
         let fixture = setup_with_script(cx, ECHO_SCRIPT);
         let (_dir, root) = folder("proj");
         let code = write_file(&root, "code.rs", &numbered_lines(200));
+        let note = write_file(&root, "note.md", &paragraphs(200));
         launch(cx, Some(Target::Folder(root.clone())), true);
         activate_first_window(cx);
         started(&fixture, 1);
@@ -1438,12 +1487,32 @@ mod tests {
         // Assert: Nothing was written.
         assert_eq!(writes(cx), 3);
 
+        // Act: Open the Markdown file, wait for its preview, and let 5 seconds pass.
+        open_file_now(cx, &note, false);
+        let preview = file_tab_preview_views(cx)[0].clone();
+        assert_preview_reaches(cx, &preview, 0.0);
+        five_seconds_pass(cx);
+
+        // Assert: The layout was written again.
+        assert_eq!(writes(cx), 4);
+
+        // Act: Scroll only the preview, and let 5 seconds pass.
+        let source_positions = positions(cx);
+        scroll_lines(cx, 1, 30.0);
+        let preview_line = top_line_of(cx, &preview).unwrap();
+        five_seconds_pass(cx);
+
+        // Assert: The preview moved, no source did, and the layout was written again.
+        assert!(preview_line > 1.0, "{preview_line}");
+        assert_eq!(positions(cx), source_positions);
+        assert_eq!(writes(cx), 5);
+
         // Act: Close the file tab, and let 5 seconds pass.
         type_keys(cx, "cmd-w");
         five_seconds_pass(cx);
 
         // Assert: The layout was written again.
-        assert_eq!(writes(cx), 4);
+        assert_eq!(writes(cx), 6);
     }
 
     // Summary: Of more than 128 saved file tabs and side previews, the first 128 from the front
