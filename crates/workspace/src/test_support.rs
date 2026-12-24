@@ -45,6 +45,7 @@ pub struct Fixture {
 thread_local! {
     pub static OPENED_WINDOW_OPTIONS: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     pub static TITLE_BAR_OPERATIONS: std::cell::RefCell<Vec<TitleBarPress>> = const { std::cell::RefCell::new(Vec::new()) };
+    pub static REVEALED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
     pub static FILE_WATCH_CHANGES: std::cell::RefCell<Vec<(PathBuf, watch::Changes)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -58,6 +59,11 @@ fn record_file_watch_changes(watched: &Path, changes: &watch::Changes) {
             .borrow_mut()
             .push((watched.to_path_buf(), changes.clone()))
     });
+}
+
+fn record_reveal(path: &Path) -> std::io::Result<()> {
+    REVEALED.with(|revealed| revealed.borrow_mut().push(path.to_path_buf()));
+    Ok(())
 }
 
 fn record_title_bar_press(press: TitleBarPress) {
@@ -93,6 +99,7 @@ pub fn setup_without_keys(cx: &mut TestAppContext, script: &str) -> Fixture {
             command,
             home: Some(home_path),
             perf: None,
+            reveal: record_reveal,
         });
         cx.set_global(OnWindowOptions(record_window_options));
         cx.set_global(OnTitleBarPress(record_title_bar_press));
@@ -101,6 +108,7 @@ pub fn setup_without_keys(cx: &mut TestAppContext, script: &str) -> Fixture {
     OPENED_WINDOW_OPTIONS.with(|opened| opened.borrow_mut().clear());
     TITLE_BAR_OPERATIONS.with(|operations| operations.borrow_mut().clear());
     FILE_WATCH_CHANGES.with(|recorded| recorded.borrow_mut().clear());
+    REVEALED.with(|revealed| revealed.borrow_mut().clear());
     Fixture {
         log,
         home,
@@ -110,6 +118,7 @@ pub fn setup_without_keys(cx: &mut TestAppContext, script: &str) -> Fixture {
 
 fn bind_view_keys(cx: &mut App) {
     ui::shared_actions::bind_keys(cx);
+    ui::context_menu::bind_keys(cx);
     bind_keys(cx);
     sidebar::search_panel::bind_keys(cx);
     sidebar::file_finder::bind_keys(cx);

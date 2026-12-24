@@ -47,6 +47,7 @@ mod tests {
                 command: Command::new("/bin/sh").arg("-c").arg("exec sleep 60"),
                 home: Some(home.path().canonicalize().unwrap()),
                 perf: None,
+                reveal: |_| Ok(()),
             });
             receive_requests(receiver, cx);
         });
@@ -83,6 +84,7 @@ mod tests {
                 command: Command::new("/bin/sh").arg("-c").arg("exec sleep 60"),
                 home: Some(home.path().canonicalize().unwrap()),
                 perf: None,
+                reveal: |_| Ok(()),
             });
             receive_requests(receiver, cx);
         });
@@ -120,6 +122,7 @@ mod tests {
                 command: Command::new("/bin/sh").arg("-c").arg("exec sleep 60"),
                 home: Some(home.path().canonicalize().unwrap()),
                 perf: None,
+                reveal: |_| Ok(()),
             });
             receive_requests(receiver, cx);
         });

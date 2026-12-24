@@ -6,15 +6,16 @@ use std::path::{Path, PathBuf};
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, ClickEvent, Context, Div, EventEmitter, FocusHandle, InteractiveElement, IntoElement,
-    KeyBinding, MouseButton, ParentElement, Render, ScrollStrategy, Stateful,
-    StatefulInteractiveElement, Styled, UniformListScrollHandle, Window, actions, div, px,
-    uniform_list,
+    App, AppContext, ClickEvent, ClipboardItem, Context, Div, Entity, EventEmitter, FocusHandle,
+    InteractiveElement, IntoElement, KeyBinding, MouseButton, MouseDownEvent, ParentElement,
+    Pixels, Point, Render, ScrollStrategy, Stateful, StatefulInteractiveElement, Styled,
+    Subscription, UniformListScrollHandle, Window, actions, div, px, uniform_list,
 };
 use project::{Entry, EntryKind};
 
 use crate::texts::texts;
 use ui::assets::{Icon, file_icon, icon};
+use ui::context_menu::{ContextMenu, ContextMenuEvent, MenuEntry, MenuItem};
 use ui::theme::{Color, SELECTION_MARGIN_PX, Theme};
 
 pub(crate) const KEY_CONTEXT: &str = "FileTree";
@@ -97,6 +98,36 @@ impl Row {
 
 pub enum FileTreeEvent {
     Open { path: PathBuf, preview: bool },
+    Reveal { path: PathBuf },
+    OpenTerminal { dir: PathBuf },
+}
+
+#[derive(Clone, Copy)]
+enum MenuCommand {
+    CopyPath,
+    CopyRelativePath,
+    Reveal,
+    OpenTerminal,
+}
+
+struct MenuTarget {
+    path: PathBuf,
+    is_dir: bool,
+}
+
+struct OpenMenu {
+    view: Entity<ContextMenu<MenuCommand>>,
+    _events: Subscription,
+}
+
+/// The path below `root` with `/` between the names, or `.` for `root` itself.
+fn relative_path(root: &Path, path: &Path) -> String {
+    let relative = path.strip_prefix(root).unwrap_or(path);
+    if relative.as_os_str().is_empty() {
+        ".".to_owned()
+    } else {
+        relative.to_string_lossy().into_owned()
+    }
 }
 
 type DirRead = (PathBuf, io::Result<Vec<Entry>>);
@@ -133,6 +164,7 @@ pub struct FileTree {
     rows: Vec<Row>,
     scroll: UniformListScrollHandle,
     focus_handle: FocusHandle,
+    menu: Option<OpenMenu>,
 }
 
 impl EventEmitter<FileTreeEvent> for FileTree {}
@@ -149,6 +181,7 @@ impl FileTree {
             rows: Vec::new(),
             scroll: UniformListScrollHandle::new(),
             focus_handle: cx.focus_handle(),
+            menu: None,
         };
         tree.load(root, false, cx);
         tree
@@ -429,6 +462,105 @@ impl FileTree {
         cx.notify();
     }
 
+    /// A right click on a row selects it and targets it. Without a row it targets the root.
+    fn open_menu(
+        &mut self,
+        index: Option<usize>,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = match index.and_then(|index| self.rows.get(index)) {
+            Some(row) => {
+                if row.is_selectable() {
+                    self.selected = Some(row.path.clone());
+                }
+                MenuTarget {
+                    path: row.path.clone(),
+                    is_dir: row.kind != RowKind::File,
+                }
+            }
+            None => MenuTarget {
+                path: self.root.clone(),
+                is_dir: true,
+            },
+        };
+        let texts = texts(cx);
+        let item = |id, label, value| {
+            MenuEntry::Item(MenuItem {
+                id,
+                label,
+                enabled: true,
+                value,
+            })
+        };
+        let entries = vec![
+            item(
+                "file-tree-menu-copy-path",
+                texts.tree_copy_path,
+                MenuCommand::CopyPath,
+            ),
+            item(
+                "file-tree-menu-copy-relative-path",
+                texts.tree_copy_relative_path,
+                MenuCommand::CopyRelativePath,
+            ),
+            MenuEntry::Separator,
+            item(
+                "file-tree-menu-reveal",
+                texts.tree_reveal_in_finder,
+                MenuCommand::Reveal,
+            ),
+            item(
+                "file-tree-menu-open-terminal",
+                texts.tree_open_in_terminal,
+                MenuCommand::OpenTerminal,
+            ),
+        ];
+        let menu = cx.new(|cx| ContextMenu::new("file-tree-menu", position, entries, window, cx));
+        let events = cx.subscribe(&menu, move |tree, _, event, cx| {
+            tree.menu = None;
+            if let ContextMenuEvent::Chosen(command) = event {
+                tree.run_menu_command(*command, &target, cx);
+            }
+            cx.notify();
+        });
+        self.menu = Some(OpenMenu {
+            view: menu,
+            _events: events,
+        });
+        cx.notify();
+    }
+
+    fn run_menu_command(
+        &mut self,
+        command: MenuCommand,
+        target: &MenuTarget,
+        cx: &mut Context<Self>,
+    ) {
+        let path = &target.path;
+        match command {
+            MenuCommand::CopyPath => {
+                let text = path.to_string_lossy().into_owned();
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
+            MenuCommand::CopyRelativePath => {
+                let text = relative_path(&self.root, path);
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
+            MenuCommand::Reveal => cx.emit(FileTreeEvent::Reveal { path: path.clone() }),
+            MenuCommand::OpenTerminal => {
+                let dir = match path.parent() {
+                    Some(parent) if !target.is_dir => parent,
+                    _ => path,
+                };
+                cx.emit(FileTreeEvent::OpenTerminal {
+                    dir: dir.to_path_buf(),
+                });
+            }
+        }
+    }
+
     fn selected_index(&self) -> Option<usize> {
         let selected = self.selected.as_ref()?;
         self.rows
@@ -603,6 +735,13 @@ impl FileTree {
             .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                 this.click_row(index, event.click_count(), cx)
             }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.open_menu(Some(index), event.position, window, cx);
+                    cx.stop_propagation();
+                }),
+            )
     }
 }
 
@@ -626,6 +765,12 @@ impl Render for FileTree {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| window.focus(&this.focus_handle, cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    this.open_menu(None, event.position, window, cx)
+                }),
             )
             .on_action(
                 cx.listener(|this, _: &SelectPreviousEntry, _, cx| this.select_adjacent(false, cx)),
@@ -652,6 +797,7 @@ impl Render for FileTree {
                 .track_scroll(&self.scroll)
                 .size_full(),
             )
+            .children(self.menu.as_ref().map(|menu| menu.view.clone()))
     }
 }
 
@@ -659,11 +805,12 @@ impl Render for FileTree {
 mod tests {
     use std::fs;
 
-    use gpui::{Entity, TestAppContext, VisualTestContext};
+    use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, point};
     use tempfile::TempDir;
 
     use super::*;
-    use ui::test_support::{assert_eventually_in, draw, is_drawn, project};
+    use ui::settings::Language;
+    use ui::test_support::{assert_eventually_in, clipboard_text, draw, is_drawn, project};
 
     fn open_tree<'a>(
         cx: &'a mut TestAppContext,
@@ -1202,5 +1349,145 @@ mod tests {
 
         // Assert: The same row now reads in Japanese.
         assert!(is_drawn(cx, "tree-unreadable:読めません".to_owned()));
+    }
+
+    fn right_click(cx: &mut VisualTestContext, position: Point<Pixels>) {
+        cx.simulate_mouse_down(position, MouseButton::Right, Modifiers::default());
+        cx.simulate_mouse_up(position, MouseButton::Right, Modifiers::default());
+        draw(cx);
+    }
+
+    fn row_position(index: usize) -> Point<Pixels> {
+        point(px(50.0), px(ROW_HEIGHT_PX * (index as f32 + 0.5)))
+    }
+
+    fn choose(cx: &mut VisualTestContext, item: &'static str) {
+        let center = cx.debug_bounds(item).expect("the item is drawn").center();
+        cx.simulate_click(center, Modifiers::default());
+        draw(cx);
+    }
+
+    // Summary: A right click on a row selects it and opens the menu at the cursor.
+    #[gpui::test]
+    fn right_click_on_a_row_selects_it_and_opens_the_menu(cx: &mut TestAppContext) {
+        // Arrange: Draw two files and select the first.
+        let (_dir, root, tree, cx) = open_tree(cx, &["a.txt", "b.txt"]);
+        draw(cx);
+        select(&tree, cx, &root.join("a.txt"));
+
+        // Act: Right click the second row.
+        right_click(cx, row_position(1));
+
+        // Assert: The second file is selected and the menu starts at the cursor.
+        tree.read_with(cx, |tree, _| {
+            assert_eq!(tree.selected(), Some(root.join("b.txt").as_path()));
+        });
+        let menu = cx.debug_bounds("file-tree-menu").unwrap();
+        assert_eq!(menu.origin, row_position(1));
+    }
+
+    // Summary: A right click below the rows targets the root and keeps the selection.
+    #[gpui::test]
+    fn right_click_on_empty_space_targets_the_root(cx: &mut TestAppContext) {
+        // Arrange: Draw one file and select it.
+        let (_dir, root, tree, cx) = open_tree(cx, &["a.txt"]);
+        cx.update(|_, cx| ui::context_menu::bind_keys(cx));
+        draw(cx);
+        select(&tree, cx, &root.join("a.txt"));
+
+        // Act: Right click far below the row and copy the path.
+        right_click(cx, row_position(10));
+        choose(cx, "file-tree-menu-copy-path");
+
+        // Assert: The root is copied, the selection stays and the menu closes.
+        assert_eq!(clipboard_text(cx), Some(root.display().to_string()));
+        tree.read_with(cx, |tree, _| {
+            assert_eq!(tree.selected(), Some(root.join("a.txt").as_path()));
+        });
+        assert!(cx.debug_bounds("file-tree-menu").is_none());
+
+        // Act: Right click there again and copy the relative path.
+        right_click(cx, row_position(10));
+        choose(cx, "file-tree-menu-copy-relative-path");
+
+        // Assert: The relative path of the root is a dot.
+        assert_eq!(clipboard_text(cx).as_deref(), Some("."));
+
+        // Act: Right click there and choose the first item with the keys.
+        right_click(cx, row_position(10));
+        cx.simulate_keystrokes("down enter");
+        draw(cx);
+
+        // Assert: The menu had the keys, so the absolute path of the root is copied.
+        assert_eq!(clipboard_text(cx), Some(root.display().to_string()));
+    }
+
+    // Summary: The two copy items put the absolute path and the path below the root on the
+    // clipboard.
+    #[gpui::test]
+    fn copy_items_put_the_paths_on_the_clipboard(cx: &mut TestAppContext) {
+        // Arrange: Open `d/` and draw.
+        let (_dir, root, tree, cx) = open_tree(cx, &["d/x.txt"]);
+        expand(&tree, cx, &root.join("d"));
+        draw(cx);
+
+        // Act: Copy the path of `d/x.txt`.
+        right_click(cx, row_position(1));
+        choose(cx, "file-tree-menu-copy-path");
+
+        // Assert: It is the absolute path.
+        assert_eq!(
+            clipboard_text(cx),
+            Some(root.join("d/x.txt").display().to_string())
+        );
+
+        // Act: Copy the relative path of the same file.
+        right_click(cx, row_position(1));
+        choose(cx, "file-tree-menu-copy-relative-path");
+
+        // Assert: It starts below the root.
+        assert_eq!(clipboard_text(cx).as_deref(), Some("d/x.txt"));
+    }
+
+    // Summary: The menu is labelled in the language of the screens.
+    #[gpui::test]
+    fn the_menu_is_in_the_chosen_language(cx: &mut TestAppContext) {
+        // Arrange: Draw one file.
+        let (_dir, _root, _tree, cx) = open_tree(cx, &["a.txt"]);
+        cx.update(|_, cx| ui::context_menu::bind_keys(cx));
+        draw(cx);
+        let cases = [
+            (
+                Language::En,
+                [
+                    "file-tree-menu-copy-path-label:Copy Path",
+                    "file-tree-menu-copy-relative-path-label:Copy Relative Path",
+                    "file-tree-menu-reveal-label:Reveal in Finder",
+                    "file-tree-menu-open-terminal-label:Open in Terminal",
+                ],
+            ),
+            (
+                Language::Ja,
+                [
+                    "file-tree-menu-copy-path-label:パスをコピー",
+                    "file-tree-menu-copy-relative-path-label:相対パスをコピー",
+                    "file-tree-menu-reveal-label:Finder で表示",
+                    "file-tree-menu-open-terminal-label:ターミナルで開く",
+                ],
+            ),
+        ];
+
+        for (language, labels) in cases {
+            // Act: Switch the language and open the menu.
+            cx.update(|_, cx| ui::test_support::use_language(cx, language));
+            right_click(cx, row_position(0));
+
+            // Assert: Every item has the label of the language.
+            for label in labels {
+                assert!(cx.debug_bounds(label).is_some(), "{label}");
+            }
+            cx.simulate_keystrokes("escape");
+            draw(cx);
+        }
     }
 }

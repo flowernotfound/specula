@@ -6,24 +6,23 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, CursorStyle, DispatchPhase,
-    EventEmitter, FocusHandle, Hitbox, HitboxBehavior, Hsla, InteractiveElement, IntoElement,
-    KeyBinding, KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, StatefulInteractiveElement,
-    Styled, Subscription, Task, WeakEntity, Window, anchored, canvas, deferred, div, list, px,
+    App, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, Entity, EventEmitter,
+    FocusHandle, Hitbox, HitboxBehavior, Hsla, InteractiveElement, IntoElement, KeyBinding,
+    KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, Styled, Subscription, Task,
+    WeakEntity, Window, canvas, div, list, px,
 };
 use markdown::{Block, DiagramColors, Diagrams};
 
 use file_view::{FileFailure, FileView};
+use ui::context_menu::{ContextMenu, ContextMenuEvent, MenuEntry, MenuItem};
 use ui::find_bar::{FindBar, FindHost};
-use ui::overlay::overlay_surface;
 use ui::settings::SettingsGlobal;
 use ui::shared_actions::{
     Copy, DismissFind, FindInFile, FindNext, FindPrevious, Save, SelectAll, bind_search_option_keys,
 };
-use ui::theme::{SELECTION_MARGIN_PX, Theme};
+use ui::theme::Theme;
 
 mod blocks;
 mod diagram_image;
@@ -66,14 +65,24 @@ const CLICK_SLOP_PX: f32 = 3.0;
 const MIN_AUTOSCROLL_PX: f32 = 4.0;
 const MAX_AUTOSCROLL_PX: f32 = 40.0;
 const REVEAL_ATTEMPTS: usize = 8;
-const MENU_WIDTH_PX: f32 = 200.0;
-const MENU_ITEM_HEIGHT_PX: f32 = 26.0;
 
 pub enum MarkdownViewEvent {
     OpenLink(FileLink),
     /// The scroll position changed through user action. It is not emitted when moved by
     /// synchronization.
     Scrolled,
+}
+
+#[derive(Clone, Copy)]
+enum MenuCommand {
+    Copy,
+    CopyAsMarkdown,
+    SelectAll,
+}
+
+struct OpenMenu {
+    view: Entity<ContextMenu<MenuCommand>>,
+    _events: Subscription,
 }
 
 enum PendingSync {
@@ -228,7 +237,7 @@ pub struct MarkdownView {
     caret: Option<DocPoint>,
     press: Option<Press>,
     hover_link: bool,
-    menu: Option<Point<Pixels>>,
+    menu: Option<OpenMenu>,
     find: Option<FindBar>,
     render_version: u64,
     pending_reveal: Option<(DocPoint, usize)>,
@@ -609,9 +618,7 @@ impl MarkdownView {
     }
 
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.menu.take().is_some() {
-            cx.notify();
-        } else if self.find_open() {
+        if self.find_open() {
             self.close_find(window, cx);
         } else if self.selection.take().is_some() {
             cx.notify();
@@ -811,85 +818,54 @@ impl MarkdownView {
 
     fn open_menu(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle, cx);
-        self.menu = Some(event.position);
-        cx.notify();
-    }
-
-    fn render_menu(&self, position: Point<Pixels>, cx: &mut Context<Self>) -> AnyElement {
-        let theme = *Theme::of(cx);
         let has_selection = self.selection_range().is_some();
         let texts = texts(cx);
-        let item = |id: &'static str,
-                    label: &'static str,
-                    enabled: bool,
-                    action: fn(&mut MarkdownView, &mut Context<MarkdownView>)| {
-            div()
-                .id(id)
-                .debug_selector(|| id.into())
-                .h(px(MENU_ITEM_HEIGHT_PX))
-                .px(px(SELECTION_MARGIN_PX))
-                .when(enabled, |element| {
-                    element.cursor_pointer().on_click(cx.listener(
-                        move |this, _: &ClickEvent, _, cx| {
-                            this.menu = None;
-                            action(this, cx);
-                            cx.notify();
-                        },
-                    ))
-                })
-                .child(
-                    div()
-                        .debug_selector(move || format!("{id}-label:{label}"))
-                        .size_full()
-                        .px(px(6.0))
-                        .rounded(px(theme.radius.medium))
-                        .flex()
-                        .items_center()
-                        .text_size(px(13.0))
-                        .text_color(if enabled {
-                            theme.text.primary
-                        } else {
-                            theme.text.faint
-                        })
-                        .when(enabled, |content| {
-                            content.hover(|style| style.bg(theme.selection.row))
-                        })
-                        .child(label),
-                )
+        let item = |id, label, enabled, value| {
+            MenuEntry::Item(MenuItem {
+                id,
+                label,
+                enabled,
+                value,
+            })
         };
-        deferred(
-            anchored()
-                .position(position)
-                .snap_to_window_with_margin(px(8.0))
-                .child(
-                    overlay_surface(&theme)
-                        .id("markdown-menu")
-                        .debug_selector(|| "markdown-menu".into())
-                        .w(px(MENU_WIDTH_PX))
-                        .cursor_default()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                        .child(item(
-                            "markdown-menu-copy",
-                            texts.copy,
-                            has_selection,
-                            |this, cx| this.copy(cx),
-                        ))
-                        .child(item(
-                            "markdown-menu-copy-markdown",
-                            texts.copy_as_markdown,
-                            has_selection,
-                            |this, cx| this.copy_as_markdown(cx),
-                        ))
-                        .child(item(
-                            "markdown-menu-select-all",
-                            texts.select_all,
-                            true,
-                            |this, cx| this.select_all(cx),
-                        )),
-                ),
-        )
-        .into_any_element()
+        let entries = vec![
+            item(
+                "markdown-menu-copy",
+                texts.copy,
+                has_selection,
+                MenuCommand::Copy,
+            ),
+            item(
+                "markdown-menu-copy-markdown",
+                texts.copy_as_markdown,
+                has_selection,
+                MenuCommand::CopyAsMarkdown,
+            ),
+            item(
+                "markdown-menu-select-all",
+                texts.select_all,
+                true,
+                MenuCommand::SelectAll,
+            ),
+        ];
+        let menu = gpui::AppContext::new(cx, |cx| {
+            ContextMenu::new("markdown-menu", event.position, entries, window, cx)
+        });
+        let events = cx.subscribe(&menu, |this, _, event, cx| {
+            this.menu = None;
+            match event {
+                ContextMenuEvent::Chosen(MenuCommand::Copy) => this.copy(cx),
+                ContextMenuEvent::Chosen(MenuCommand::CopyAsMarkdown) => this.copy_as_markdown(cx),
+                ContextMenuEvent::Chosen(MenuCommand::SelectAll) => this.select_all(cx),
+                ContextMenuEvent::Dismissed => {}
+            }
+            cx.notify();
+        });
+        self.menu = Some(OpenMenu {
+            view: menu,
+            _events: events,
+        });
+        cx.notify();
     }
 
     /// Called after drawing. If the drag continues beyond the edge of the pane, it extends the
@@ -1187,7 +1163,7 @@ impl Render for MarkdownView {
             .as_ref()
             .filter(|find| find.open)
             .map(|find| find.render(window, cx));
-        let menu = self.menu.map(|position| self.render_menu(position, cx));
+        let menu = self.menu.as_ref().map(|menu| menu.view.clone());
         let hover_link = self.hover_link;
         // In GPUI, the cursor shape that was requested last wins.
         root.child(
@@ -1331,6 +1307,7 @@ mod tests {
 
     pub(super) fn bind_all_keys(cx: &mut App) {
         ui::shared_actions::bind_keys(cx);
+        ui::context_menu::bind_keys(cx);
         ui::text_input::bind_keys(cx);
         ui::find_bar::bind_keys(cx);
         bind_keys(cx);

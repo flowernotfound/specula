@@ -26,6 +26,7 @@ tempfile = { version = "3", optional = true }
 test_wait = { path = "../test_wait", optional = true }
 file_view = { path = "../file_view" }
 highlight = { path = "../highlight" }
+launch = { path = "../launch" }
 markdown_view = { path = "../markdown_view" }
 project = { path = "../project" }
 restore = { path = "../restore" }

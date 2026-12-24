@@ -11,7 +11,7 @@ use settings::{Language, ThemeName};
 use sidebar::{file_finder, file_tree, search_panel};
 use ui::settings::SettingsGlobal;
 use ui::shared_actions::{Copy, Cut, FindInFile, FindNext, FindPrevious, Paste, Save, SelectAll};
-use ui::{find_bar, notice, shared_actions, text_input};
+use ui::{context_menu, find_bar, notice, shared_actions, text_input};
 use workspace::{
     CloseTab, CloseWindow, DEFAULT_TITLE, FocusFileTree, FocusSearch, Minimize, NewTab, NextTab,
     OpenPreviewToSide, OpenSettings, PreviousTab, RestartToUpdate, RunningProcess, SplitDown,
@@ -43,6 +43,7 @@ pub struct SetLanguage(pub Language);
 
 pub fn register(cx: &mut App) {
     shared_actions::bind_keys(cx);
+    context_menu::bind_keys(cx);
     workspace::bind_keys(cx);
     search_panel::bind_keys(cx);
     file_finder::bind_keys(cx);
