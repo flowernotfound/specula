@@ -508,6 +508,27 @@ impl MarkdownView {
         Some(sync::line_of_point(&rendered.lines, point))
     }
 
+    /// The line to save: the one the preview has been asked to scroll to and has not reached yet,
+    /// or the one at the top now.
+    pub fn line_to_save(&self) -> Option<f32> {
+        match (&self.pending_sync, &self.rendered) {
+            (Some(PendingSync::Line(line)), _) => Some(*line),
+            (
+                Some(PendingSync::FractionInBlock {
+                    block, fraction, ..
+                }),
+                Some(rendered),
+            ) => Some(sync::line_of_point(
+                &rendered.lines,
+                sync::SyncPoint {
+                    block: *block,
+                    fraction: *fraction,
+                },
+            )),
+            _ => self.top_line(),
+        }
+    }
+
     fn apply_fraction_after_block_is_measured(&mut self, cx: &mut Context<Self>) {
         let Some(PendingSync::FractionInBlock {
             block,

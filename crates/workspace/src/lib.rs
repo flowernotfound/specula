@@ -236,8 +236,13 @@ impl Workspace {
             .map(|folder| Sidebar::new(folder, window, cx));
         let top = content_top(!settings_errors(cx).is_empty());
         let area = pane_area(window, sidebar.as_ref(), top);
+        let folder_watch = folder
+            .as_deref()
+            .and_then(|folder| Watch::folder(folder, cx));
         let panes = match saved {
-            Some(saved) => Plan::of(saved).start(folder.as_deref(), area, window, cx),
+            Some(saved) => {
+                Plan::of(saved).start(folder.as_deref(), folder_watch.as_ref(), area, window, cx)
+            }
             None => {
                 let tab = start_tab_or_failure(folder.as_deref(), terminal_area(&area), window, cx);
                 Panes::new(Pane::single(tab))
@@ -269,9 +274,6 @@ impl Workspace {
             })
             .detach();
         }
-        let folder_watch = folder
-            .as_deref()
-            .and_then(|folder| Watch::folder(folder, cx));
         Workspace {
             folder,
             sidebar,

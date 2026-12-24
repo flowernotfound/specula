@@ -18,6 +18,7 @@ use workspace::Launch;
 const SAVE_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_WINDOWS: usize = 16;
 const MAX_TERMINALS: usize = 64;
+const MAX_FILE_TABS: usize = 128;
 
 #[derive(Default)]
 struct Saver {
@@ -125,42 +126,77 @@ fn saved_windows(cx: &mut App) -> Vec<restore::Window> {
         .collect();
     if drop_beyond_limits(&mut windows) {
         log::warn!(
-            "the saved session {} holds more than {MAX_WINDOWS} windows or {MAX_TERMINALS} \
-             terminals, so the rest is not restored",
+            "the saved session {} holds more than {MAX_WINDOWS} windows, {MAX_TERMINALS} \
+             terminals or {MAX_FILE_TABS} file tabs, so the rest is not restored",
             path.display()
         );
     }
     windows
 }
 
+/// How many more tabs of each kind can be restored.
+struct Room {
+    terminals: usize,
+    /// File tabs and side previews.
+    files: usize,
+}
+
 /// Keeps the frontmost windows and the earlier tabs within the limits, and returns whether anything
-/// was dropped. A window without tabs counts as one terminal, the one it starts with.
+/// was dropped. A window without tabs counts as one terminal, the one it starts with. A window that
+/// loses all its tabs is dropped.
 fn drop_beyond_limits(windows: &mut Vec<restore::Window>) -> bool {
     let mut dropped = windows.len() > MAX_WINDOWS;
     windows.truncate(MAX_WINDOWS);
-    let mut room = MAX_TERMINALS;
+    let mut room = Room {
+        terminals: MAX_TERMINALS,
+        files: MAX_FILE_TABS,
+    };
     windows.retain_mut(|window| {
-        if room == 0 {
-            dropped = true;
-            return false;
+        if tab_count(&window.root) == 0 {
+            let fits = room.terminals > 0;
+            room.terminals = room.terminals.saturating_sub(1);
+            dropped |= !fits;
+            return fits;
         }
-        let before = room;
         dropped |= drop_tabs_beyond(&mut window.root, &mut room);
-        if room == before {
-            room -= 1;
-        }
-        true
+        tab_count(&window.root) > 0
     });
     dropped
 }
 
-fn drop_tabs_beyond(node: &mut restore::Node, room: &mut usize) -> bool {
+fn tab_count(node: &restore::Node) -> usize {
+    match node {
+        restore::Node::Pane(pane) => pane.tabs.len(),
+        restore::Node::Split(split) => split.children.iter().map(tab_count).sum(),
+    }
+}
+
+fn drop_tabs_beyond(node: &mut restore::Node, room: &mut Room) -> bool {
     match node {
         restore::Node::Pane(pane) => {
-            let over = pane.tabs.len() > *room;
-            pane.tabs.truncate(*room);
-            *room -= pane.tabs.len();
-            over
+            let before = pane.tabs.len();
+            let selected = pane.active.min(before.saturating_sub(1));
+            let mut position = 0;
+            let mut kept = 0;
+            let mut active = 0;
+            pane.tabs.retain(|tab| {
+                let left = match tab {
+                    restore::Tab::Terminal { .. } => &mut room.terminals,
+                    restore::Tab::File(_) | restore::Tab::SidePreview { .. } => &mut room.files,
+                };
+                let fits = *left > 0;
+                if fits {
+                    *left -= 1;
+                    if position <= selected {
+                        active = kept;
+                    }
+                    kept += 1;
+                }
+                position += 1;
+                fits
+            });
+            pane.active = active;
+            kept < before
         }
         restore::Node::Split(split) => {
             let mut dropped = false;
@@ -235,12 +271,14 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
-    use gpui::TestAppContext;
+    use gpui::{Entity, TestAppContext};
 
     use super::*;
     use crate::actions::request_quit;
     use crate::test_support::*;
-    use restore::{Axis, Node, Pane, Session, Tab, Window};
+    use markdown_view::MarkdownView;
+    use restore::{Axis, Cursor, FileTab, Node, Pane, Session, Showing, Tab, Window};
+    use ui::test_support::{assert_eventually, draw_frame};
     use workspace::test_support::{OpeningFault, OpeningFaults};
     use workspace::{NewTab, SelectTab, SplitRight};
 
@@ -901,5 +939,474 @@ mod tests {
         // Assert: One window, whose second pane keeps 24 tabs.
         assert_eq!(layout(cx), vec![split(24)]);
         assert_eq!(started(&fixture, 64).len(), 64);
+    }
+
+    fn file_tab(path: &Path) -> FileTab {
+        FileTab {
+            path: path.into(),
+            preview: false,
+            showing: is_markdown(path).then_some(Showing::Source),
+            cursor: Cursor::default(),
+            top_line: 0.0,
+            preview_top_line: is_markdown(path).then_some(0.0),
+        }
+    }
+
+    fn is_markdown(path: &Path) -> bool {
+        path.extension().is_some_and(|extension| extension == "md")
+    }
+
+    fn file(tab: FileTab) -> Tab {
+        Tab::File(tab)
+    }
+
+    fn side_preview(path: &Path) -> Tab {
+        Tab::SidePreview { path: path.into() }
+    }
+
+    fn columns(ratios: Vec<f32>, children: Vec<Node>) -> Node {
+        Node::Split(restore::Split {
+            axis: Axis::Horizontal,
+            ratios,
+            children,
+        })
+    }
+
+    fn write_file(dir: &Path, name: &str, content: &str) -> PathBuf {
+        let path = dir.join(name);
+        fs::write(&path, content).unwrap();
+        path
+    }
+
+    fn numbered_lines(count: usize) -> String {
+        (0..count)
+            .map(|line| format!("日本語の行 {line}\n"))
+            .collect()
+    }
+
+    fn paragraphs(count: usize) -> String {
+        (0..count)
+            .map(|number| format!("paragraph {number}\n\n"))
+            .collect()
+    }
+
+    fn open_file_now(cx: &mut TestAppContext, path: &Path, preview: bool) {
+        with_workspace(cx, |workspace, window, cx| {
+            workspace.open_file(path.to_path_buf(), preview, None, None, window, cx)
+        });
+        cx.run_until_parked();
+        wait_for_files_loaded(cx);
+    }
+
+    fn scroll_lines(cx: &mut TestAppContext, pane: usize, lines: f32) {
+        let pane = pane_ids(cx)[pane];
+        let rect = pane_rect(cx, pane);
+        send_mouse(
+            cx,
+            gpui::ScrollEvent {
+                position: gpui::point(
+                    gpui::px(rect.x + rect.width / 2.0),
+                    gpui::px(rect.y + rect.height / 2.0),
+                ),
+                delta: gpui::ScrollDelta::Lines(gpui::point(0.0, -lines)),
+                modifiers: gpui::Modifiers::none(),
+                touch_phase: gpui::TouchPhase::Moved,
+                source: gpui::ScrollSource::Pointer,
+            },
+        );
+        draw_frame(cx);
+    }
+
+    fn top_line_of(cx: &mut TestAppContext, view: &Entity<MarkdownView>) -> Option<f32> {
+        cx.update(|cx| view.read(cx).top_line())
+    }
+
+    fn assert_preview_reaches(cx: &mut TestAppContext, view: &Entity<MarkdownView>, line: f32) {
+        assert_eventually(cx, "the preview did not reach the line", |cx| {
+            draw_frame(cx);
+            top_line_of(cx, view).is_some_and(|top| (top - line).abs() < 0.1)
+        });
+    }
+
+    fn positions(cx: &mut TestAppContext) -> Vec<((usize, usize), f32)> {
+        let views = file_views(cx);
+        cx.update(|cx| {
+            views
+                .iter()
+                .map(|view| {
+                    let view = view.read(cx);
+                    (view.cursor_pos(), view.top_line())
+                })
+                .collect()
+        })
+    }
+
+    fn tabs_of(node: &Node) -> Vec<(Vec<Tab>, usize)> {
+        match node {
+            Node::Pane(pane) => vec![(pane.tabs.clone(), pane.active)],
+            Node::Split(split) => split.children.iter().flat_map(tabs_of).collect(),
+        }
+    }
+
+    // Summary: A quit writes each file tab in its place with whether it is a preview tab, what it
+    // shows, its cursor and its scroll positions, and a side preview with the path of its file.
+    #[gpui::test]
+    fn quit_writes_the_file_tabs(cx: &mut TestAppContext) {
+        // Arrange: A terminal pane, a pane with a scrolled Markdown preview, a Markdown source with
+        // a moved cursor, a preview tab and a terminal, and a side preview of the source.
+        let fixture = setup_with_script(cx, ECHO_SCRIPT);
+        let (_dir, root) = folder("proj");
+        let note = write_file(&root, "note.md", &paragraphs(200));
+        let source = write_file(&root, "source.md", &paragraphs(200));
+        let code = write_file(&root, "code.rs", &numbered_lines(200));
+        launch(cx, Some(Target::Folder(root.clone())), true);
+        activate_first_window(cx);
+        started(&fixture, 1);
+        open_file_now(cx, &note, false);
+        let note_view = markdown_views(cx)[0].clone();
+        assert_preview_reaches(cx, &note_view, 0.0);
+        type_keys(cx, "pagedown");
+        let note_line = top_line_of(cx, &note_view).unwrap();
+        assert!(note_line > 1.0, "{note_line}");
+        open_file_now(cx, &source, false);
+        let source_view = markdown_views(cx)[1].clone();
+        assert_preview_reaches(cx, &source_view, 0.0);
+        type_keys(cx, "cmd-shift-v down down right");
+        type_keys(cx, "cmd-k v");
+        type_keys(cx, "cmd-alt-left");
+        scroll_lines(cx, 1, 23.0);
+        open_file_now(cx, &code, true);
+        let file_pane = pane_ids(cx)[1];
+        focus_pane_now(cx, file_pane);
+        type_keys(cx, "down down down right right");
+        scroll_lines(cx, 1, 40.0);
+        type_keys(cx, "cmd-t");
+        started(&fixture, 2);
+        type_keys(cx, "cmd-2");
+
+        // Act: Quit.
+        cx.update(request_quit);
+        cx.run_until_parked();
+
+        // Assert: The file holds the three panes with those tabs and positions.
+        let saved = restore::read(&session_file_of(&fixture)).unwrap();
+        assert_eq!(
+            tabs_of(&saved.windows[0].root),
+            vec![
+                (vec![terminal(&root)], 0),
+                (
+                    vec![
+                        file(FileTab {
+                            showing: Some(Showing::Preview),
+                            preview_top_line: Some(note_line),
+                            ..file_tab(&note)
+                        }),
+                        file(FileTab {
+                            cursor: Cursor { line: 2, byte: 1 },
+                            top_line: 23.0,
+                            ..file_tab(&source)
+                        }),
+                        file(FileTab {
+                            preview: true,
+                            cursor: Cursor { line: 3, byte: 6 },
+                            top_line: 40.0,
+                            ..file_tab(&code)
+                        }),
+                        terminal(&root),
+                    ],
+                    1
+                ),
+                (vec![side_preview(&source)], 0),
+            ]
+        );
+        assert_eq!(saved.windows[0].focused, 1);
+    }
+
+    // Summary: A launch brings the file tabs back in their panes with the selected tabs, the
+    // preview flag and what Markdown shows, and after loading each has its cursor and its scroll,
+    // even with the cursor out of view.
+    #[gpui::test]
+    fn launch_restores_the_file_tabs(cx: &mut TestAppContext) {
+        // Arrange: A saved session with a terminal and a scrolled Markdown preview in one pane, and
+        // a Markdown source and a selected preview tab in another, whose cursors are far from the
+        // first visible line.
+        let fixture = setup_with_script(cx, ECHO_SCRIPT);
+        let (_dir, root) = folder("proj");
+        let (_outside, outside) = folder("outside");
+        let note = write_file(&root, "note.md", &paragraphs(200));
+        let source = write_file(&root, "source.md", &numbered_lines(200));
+        let code = write_file(&outside, "code.rs", &numbered_lines(200));
+        let windows = vec![Window {
+            folder: Some(root.clone()),
+            root: columns(
+                vec![0.5, 0.5],
+                vec![
+                    pane(
+                        vec![
+                            terminal(&root),
+                            file(FileTab {
+                                showing: Some(Showing::Preview),
+                                cursor: Cursor { line: 4, byte: 3 },
+                                top_line: 2.0,
+                                preview_top_line: Some(41.0),
+                                ..file_tab(&note)
+                            }),
+                        ],
+                        1,
+                    ),
+                    pane(
+                        vec![
+                            file(FileTab {
+                                cursor: Cursor { line: 150, byte: 6 },
+                                top_line: 10.0,
+                                preview_top_line: Some(31.0),
+                                ..file_tab(&source)
+                            }),
+                            file(FileTab {
+                                preview: true,
+                                cursor: Cursor { line: 2, byte: 9 },
+                                top_line: 60.0,
+                                ..file_tab(&code)
+                            }),
+                        ],
+                        1,
+                    ),
+                ],
+            ),
+            focused: 1,
+        }];
+        put(&fixture, windows.clone());
+
+        // Act: Launch, and wait for the files.
+        launch(cx, None, true);
+        activate_first_window(cx);
+        wait_for_files_loaded(cx);
+
+        // Assert: The tabs are as saved, and so are the positions of the views.
+        assert_eq!(layout(cx), windows);
+        assert_eq!(
+            positions(cx),
+            vec![((4, 3), 2.0), ((150, 6), 10.0), ((2, 9), 60.0)]
+        );
+        let note_view = markdown_views(cx)[0].clone();
+        assert_preview_reaches(cx, &note_view, 41.0);
+    }
+
+    // Summary: A restored file outside the folder of its window is read again when it changes.
+    #[gpui::test]
+    fn launch_watches_a_restored_file_outside_the_folder(cx: &mut TestAppContext) {
+        // Arrange: A saved session whose window has a file tab of a file outside its folder.
+        let fixture = setup_with_script(cx, ECHO_SCRIPT);
+        let (_dir, root) = folder("proj");
+        let (_outside, outside) = folder("outside");
+        let code = write_file(&outside, "code.rs", "before\n");
+        put(
+            &fixture,
+            vec![Window {
+                folder: Some(root),
+                root: pane(vec![file(file_tab(&code))], 0),
+                focused: 0,
+            }],
+        );
+        launch(cx, None, true);
+        activate_first_window(cx);
+        wait_for_files_loaded(cx);
+
+        // Act: Rewrite the file.
+        fs::write(&code, "after\n").unwrap();
+
+        // Assert: The view shows the new text.
+        let view = file_views(cx)[0].clone();
+        assert_eventually(cx, "the file was not read again", |cx| {
+            cx.update(|cx| view.read(cx).text().as_deref() == Some("after\n"))
+        });
+    }
+
+    // Summary: A restored side preview follows the file tab of its path: it is at the restored
+    // scroll after loading, and it scrolls when that tab scrolls.
+    #[gpui::test]
+    fn launch_connects_the_side_preview_to_its_file_tab(cx: &mut TestAppContext) {
+        // Arrange: A saved session with another Markdown tab before the source, which is scrolled
+        // to line 40 (0-based), and the side preview of the source in a pane on the right.
+        let fixture = setup_with_script(cx, ECHO_SCRIPT);
+        let (_dir, root) = folder("proj");
+        let other = write_file(&root, "other.md", &paragraphs(200));
+        let source = write_file(&root, "source.md", &paragraphs(200));
+        put(
+            &fixture,
+            vec![Window {
+                folder: Some(root.clone()),
+                root: columns(
+                    vec![0.5, 0.5],
+                    vec![
+                        pane(
+                            vec![
+                                file(file_tab(&other)),
+                                file(FileTab {
+                                    top_line: 40.0,
+                                    ..file_tab(&source)
+                                }),
+                            ],
+                            1,
+                        ),
+                        pane(vec![side_preview(&source)], 0),
+                    ],
+                ),
+                focused: 0,
+            }],
+        );
+
+        // Act: Launch, and wait for the files.
+        launch(cx, None, true);
+        activate_first_window(cx);
+        wait_for_files_loaded(cx);
+        let preview = side_preview_views(cx)[0].clone();
+
+        // Assert: The preview reaches line 40 (0-based).
+        assert_preview_reaches(cx, &preview, 40.0);
+
+        // Act: Scroll the source by 6 lines.
+        scroll_lines(cx, 0, 6.0);
+
+        // Assert: The preview follows.
+        assert_preview_reaches(cx, &preview, 46.0);
+    }
+
+    // Summary: Tabs and side previews of files that are gone do not come back, a pane left without
+    // tabs gives its share to the others, and the selection moves to the tab before.
+    #[gpui::test]
+    fn launch_leaves_out_missing_files(cx: &mut TestAppContext) {
+        // Arrange: A saved session of three panes where the first holds only a missing file, and
+        // the second selects a missing file and holds the side preview of another.
+        let fixture = setup_with_script(cx, ECHO_SCRIPT);
+        let (_dir, root) = folder("proj");
+        let a = write_file(&root, "a.rs", "a\n");
+        let b = write_file(&root, "b.rs", "b\n");
+        let gone = root.join("gone.md");
+        let window = |root_node: Node| Window {
+            folder: Some(root.clone()),
+            root: root_node,
+            focused: 0,
+        };
+        put(
+            &fixture,
+            vec![window(columns(
+                vec![0.2, 0.3, 0.5],
+                vec![
+                    pane(vec![file(file_tab(&gone))], 0),
+                    pane(
+                        vec![
+                            file(file_tab(&a)),
+                            file(file_tab(&gone)),
+                            side_preview(&gone),
+                            file(file_tab(&b)),
+                        ],
+                        1,
+                    ),
+                    pane(vec![file(file_tab(&b))], 0),
+                ],
+            ))],
+        );
+
+        // Act: Launch.
+        launch(cx, None, true);
+        activate_first_window(cx);
+        wait_for_files_loaded(cx);
+
+        // Assert: Two panes with shares 3/8 and 5/8 hold the files that exist.
+        assert_eq!(
+            layout(cx),
+            vec![window(columns(
+                vec![0.375, 0.625],
+                vec![
+                    pane(vec![file(file_tab(&a)), file(file_tab(&b))], 0),
+                    pane(vec![file(file_tab(&b))], 0),
+                ],
+            ))]
+        );
+    }
+
+    // Summary: The layout is written within 5 seconds of opening a file, moving its cursor,
+    // scrolling it or closing it, and not while nothing changes.
+    #[gpui::test]
+    fn changes_of_file_tabs_are_written(cx: &mut TestAppContext) {
+        // Arrange: A window of a folder with a long file.
+        let fixture = setup_with_script(cx, ECHO_SCRIPT);
+        let (_dir, root) = folder("proj");
+        let code = write_file(&root, "code.rs", &numbered_lines(200));
+        launch(cx, Some(Target::Folder(root.clone())), true);
+        activate_first_window(cx);
+        started(&fixture, 1);
+        assert_eq!(writes(cx), 0);
+
+        // Act: Open the file, and let 5 seconds pass.
+        open_file_now(cx, &code, false);
+        five_seconds_pass(cx);
+
+        // Assert: The layout was written.
+        assert_eq!(writes(cx), 1);
+
+        // Act: Move the cursor, and let 5 seconds pass.
+        type_keys(cx, "right");
+        five_seconds_pass(cx);
+
+        // Assert: The layout was written again.
+        assert_eq!(writes(cx), 2);
+
+        // Act: Scroll the file, and let 5 seconds pass.
+        scroll_lines(cx, 1, 30.0);
+        five_seconds_pass(cx);
+
+        // Assert: The layout was written again.
+        assert_eq!(writes(cx), 3);
+
+        // Act: Let 5 seconds pass with no change.
+        five_seconds_pass(cx);
+
+        // Assert: Nothing was written.
+        assert_eq!(writes(cx), 3);
+
+        // Act: Close the file tab, and let 5 seconds pass.
+        type_keys(cx, "cmd-w");
+        five_seconds_pass(cx);
+
+        // Assert: The layout was written again.
+        assert_eq!(writes(cx), 4);
+    }
+
+    // Summary: Of more than 128 saved file tabs and side previews, the first 128 from the front
+    // window come back, and one warning is logged.
+    #[gpui::test]
+    fn file_tabs_beyond_the_limit_are_dropped(cx: &mut TestAppContext) {
+        // Arrange: A window of 100 file tabs, and a window behind it with 27 file tabs, a side
+        // preview and one more file tab of another file.
+        let fixture = setup_with_script(cx, ECHO_SCRIPT);
+        let (_dir, root) = folder("proj");
+        let a = write_file(&root, "a.md", "a\n");
+        let b = write_file(&root, "b.md", "b\n");
+        let window = |folder: Option<&Path>, tabs: Vec<Tab>| Window {
+            folder: folder.map(Path::to_path_buf),
+            root: pane(tabs, 0),
+            focused: 0,
+        };
+        let front = window(Some(&root), vec![file(file_tab(&a)); 100]);
+        let mut behind = vec![file(file_tab(&a)); 27];
+        behind.push(side_preview(&a));
+        let kept_behind = behind.clone();
+        behind.push(file(file_tab(&b)));
+        put(&fixture, vec![front.clone(), window(None, behind)]);
+        capture_warnings();
+
+        // Act: Launch.
+        launch(cx, None, true);
+
+        // Assert: Every tab but the last is back, and there is one warning about the session.
+        assert_eq!(layout(cx), vec![front, window(None, kept_behind)]);
+        let warnings: Vec<_> = warnings()
+            .into_iter()
+            .filter(|warning| warning.contains("saved session"))
+            .collect();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("128 file tabs"), "{warnings:?}");
     }
 }

@@ -548,6 +548,26 @@ impl Workspace {
     }
 }
 
+/// A file tab that is not in a pane yet.
+pub(super) fn new_file_tab(
+    path: PathBuf,
+    preview: bool,
+    needs_own_watch: bool,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Tab {
+    let (file, events, watch) = new_file_tab_parts(path, needs_own_watch, window, cx);
+    let markdown = new_markdown(&file, window, cx);
+    Tab {
+        id: next_tab_id(),
+        content: TabContent::File(file),
+        markdown,
+        preview,
+        _events: Some(events),
+        _watch: watch,
+    }
+}
+
 fn new_file_tab_parts(
     path: PathBuf,
     needs_own_watch: bool,
