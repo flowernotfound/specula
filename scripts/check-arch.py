@@ -42,6 +42,7 @@ LAYERS = {
     "settings": LEAF,
     "launch": LEAF,
     "update": LEAF,
+    "restore": LEAF,
     "test_wait": LEAF,
     "ui": FOUNDATION,
     "terminal_view": VIEW,

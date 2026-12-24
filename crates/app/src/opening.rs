@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use gpui::{App, Global, PathPromptOptions, PromptLevel, WindowHandle};
+use gpui::{App, Global, PathPromptOptions, PromptLevel, Task, WindowHandle};
 
 use crate::texts::dialogs;
 use launch::args::Target;
@@ -15,6 +15,8 @@ struct Opening {
     /// The folders of windows that are being opened (`None` for a window without a folder).
     folders: Vec<Option<PathBuf>>,
     files_for_empty_window: Vec<FileToOpen>,
+    /// While set, a window that fails to open does not end the process.
+    restoring: bool,
 }
 
 impl Global for Opening {}
@@ -93,10 +95,26 @@ struct FileToOpen {
 }
 
 fn open_new_window(folder: Option<PathBuf>, file: Option<FileToOpen>, cx: &mut App) {
+    start_window(folder, file, None, cx).detach();
+}
+
+/// Opens a window the way it was saved, and yields whether it opened.
+pub(crate) fn open_restored_window(saved: restore::Window, cx: &mut App) -> Task<bool> {
+    start_window(saved.folder.clone(), None, Some(saved), cx)
+}
+
+fn start_window(
+    folder: Option<PathBuf>,
+    file: Option<FileToOpen>,
+    saved: Option<restore::Window>,
+    cx: &mut App,
+) -> Task<bool> {
     cx.default_global::<Opening>().start(folder.clone());
-    let opening = workspace::open_window(folder.clone(), cx, {
+    let after_open = {
         let folder = folder.clone();
-        move |workspace, window, cx| {
+        move |workspace: &mut Workspace,
+              window: &mut gpui::Window,
+              cx: &mut gpui::Context<Workspace>| {
             if let Some(file) = file {
                 workspace.open_file(file.path, false, file.position, None, window, cx);
                 window.activate_window();
@@ -106,24 +124,50 @@ fn open_new_window(folder: Option<PathBuf>, file: Option<FileToOpen>, cx: &mut A
                 workspace.open_file(file.path, false, file.position, None, window, cx);
             }
         }
-    });
+    };
+    let opening = match saved {
+        Some(saved) => workspace::open_restored_window(saved, cx, after_open),
+        None => workspace::open_window(folder.clone(), cx, after_open),
+    };
     cx.spawn(async move |cx| {
         let error = match opening.await {
-            Ok(_) => return cx.update(notice::show_waiting_notices),
+            Ok(_) => {
+                cx.update(notice::show_waiting_notices);
+                return true;
+            }
             Err(error) => error,
         };
         eprintln!("error: cannot open the window: {error}");
-        let no_window_left = cx.update(|cx| {
-            cx.default_global::<Opening>().fail(&folder);
-            cx.windows().is_empty()
+        cx.update(|cx| {
+            let opening = cx.default_global::<Opening>();
+            opening.fail(&folder);
+            if !opening.restoring && cx.windows().is_empty() {
+                exit_with_failure();
+            }
         });
-        if no_window_left {
-            // NSApplication's terminate: exits with code 0, so cx.quit() cannot change the exit
-            // code.
-            std::process::exit(1);
-        }
+        false
     })
-    .detach();
+}
+
+fn exit_with_failure() -> ! {
+    // NSApplication's terminate: exits with code 0, so cx.quit() cannot change the exit code.
+    std::process::exit(1);
+}
+
+pub(crate) fn begin_restore(cx: &mut App) {
+    cx.default_global::<Opening>().restoring = true;
+}
+
+/// Opens `target` after the restored windows. Ends the process when no restored window opened and
+/// there is no window to show or to wait for.
+pub(crate) fn end_restore(any_opened: bool, target: Option<Target>, cx: &mut App) {
+    cx.default_global::<Opening>().restoring = false;
+    if let Some(target) = target {
+        open_target(target, cx);
+    }
+    if !any_opened && cx.windows().is_empty() && cx.default_global::<Opening>().is_empty() {
+        exit_with_failure();
+    }
 }
 
 /// When `folder` is `None`, opens a new window without a folder. When it is `Some`, brings the
@@ -158,7 +202,7 @@ fn front_to_back<T: Copy + PartialEq>(
     ordered
 }
 
-fn windows_front_to_back(cx: &App) -> Vec<WindowHandle<Workspace>> {
+pub(crate) fn windows_front_to_back(cx: &App) -> Vec<WindowHandle<Workspace>> {
     front_to_back(cx.window_stack(), cx.active_window(), &cx.windows())
         .into_iter()
         .filter_map(|window| window.downcast::<Workspace>())
@@ -892,7 +936,7 @@ mod window_tests {
         });
         assert_eq!(
             fs::read_to_string(&config).unwrap(),
-            "# Settings for Specula. Changes take effect as soon as you save.\n# Settings and their default values:\n\n# Theme: \"dusk\" or \"dawn\".\n# theme = \"dusk\"\n\n# Language: \"en\" (English) or \"ja\" (Japanese).\n# language = \"en\"\n\n# Automatic update check: true or false. When false, Specula does not check for a newer release\n# by itself. The menu item \"Check for Updates…\" still works.\n# auto_update = true\n"
+            "# Settings for Specula. Changes take effect as soon as you save.\n# Settings and their default values:\n\n# Theme: \"dusk\" or \"dawn\".\n# theme = \"dusk\"\n\n# Language: \"en\" (English) or \"ja\" (Japanese).\n# language = \"en\"\n\n# Automatic update check: true or false. When false, Specula does not check for a newer release\n# by itself. The menu item \"Check for Updates…\" still works.\n# auto_update = true\n\n# Restore the previous windows, splits and terminal directories on launch: true or false. When\n# false, Specula neither reads nor writes the saved session and starts with one window.\n# restore_session = true\n"
         );
 
         // Arrange: Rewrite the content, and open another window.

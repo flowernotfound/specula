@@ -3,6 +3,7 @@
 
 mod actions;
 mod opening;
+mod restoring;
 mod shell_command;
 mod single_instance;
 #[cfg(test)]
@@ -25,7 +26,6 @@ use launch::perf_env::{LAUNCH_NS_ENV, PERF_LOG_ENV};
 use launch::single_instance::{
     REPLY_TIMEOUT, Role, default_socket_path, hand_off, retry_may_help, role_for_launch, serve,
 };
-use opening::{open_folder, open_target};
 use single_instance::receive_requests;
 use ui::perf::{Perf, parse_launch_ns};
 use workspace::Launch;
@@ -114,6 +114,8 @@ fn main() -> ExitCode {
         }
     };
 
+    let persist = restoring::persists(perf.is_some(), exit_after.is_some());
+
     let mut incoming = None;
     let mut socket_path = None;
     match read_env("HOME").map(|home| default_socket_path(home.as_ref())) {
@@ -173,10 +175,7 @@ fn main() -> ExitCode {
         actions::register(cx);
         opening::install_notice_window_opener(cx);
         update_check::start_auto_check(cx);
-        match target {
-            Some(target) => open_target(target, cx),
-            None => open_folder(None, cx),
-        }
+        restoring::open_initial_windows(target, persist, cx);
         if let Some(incoming) = incoming {
             receive_requests(incoming, cx);
         }

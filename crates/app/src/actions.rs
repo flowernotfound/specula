@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use gpui::{Action, App, KeyBinding, Menu, MenuItem, OsAction, PromptLevel, WindowHandle, actions};
 
 use crate::texts::{dialogs, menu_for};
-use crate::{opening, shell_command, update_check, update_install};
+use crate::{opening, restoring, shell_command, update_check, update_install};
 use file_view::{Redo, Undo};
 use settings::{Language, ThemeName};
 use sidebar::{file_finder, file_tree, search_panel};
@@ -116,7 +116,10 @@ pub(crate) fn request_quit_then(finish: fn(&mut App), cx: &mut App) {
         .into_iter()
         .filter_map(|window| window.downcast::<Workspace>())
         .collect();
-    quit_after_confirming(windows, busy, finish, cx);
+    // The windows cannot be read once a confirmation is answered (the answer arrives inside an
+    // update of a window), so the layout to save is taken now.
+    let layout = restoring::snapshot(cx);
+    quit_after_confirming(windows, busy, finish, layout, cx);
 }
 
 /// Checks each of `windows` in order for unsaved files and (for windows that are `busy`) running
@@ -125,6 +128,7 @@ fn quit_after_confirming(
     mut windows: VecDeque<WindowHandle<Workspace>>,
     busy: Option<gpui::WindowId>,
     finish: fn(&mut App),
+    layout: Option<restore::Session>,
     cx: &mut App,
 ) {
     while let Some(handle) = windows.pop_front() {
@@ -136,15 +140,19 @@ fn quit_after_confirming(
             continue;
         }
         let rest = windows.clone();
+        let layout_after = layout.clone();
         let asked = handle.update(cx, move |workspace, window, cx| {
             window.activate_window();
             workspace.confirm_close(dirty, process, window, cx, move |_, _, cx| {
-                quit_after_confirming(rest, busy, finish, cx)
+                quit_after_confirming(rest, busy, finish, layout_after, cx)
             });
         });
         if asked.is_ok() {
             return;
         }
+    }
+    if let Some(layout) = layout {
+        restoring::save(layout, cx);
     }
     finish(cx);
 }
@@ -877,7 +885,7 @@ mod tests {
         // settings become Dawn.
         assert_eq!(
             fs::read_to_string(&config).unwrap(),
-            "# Settings for Specula. Changes take effect as soon as you save.\n# Settings and their default values:\n\n# Theme: \"dusk\" or \"dawn\".\ntheme = \"dawn\"\n\n# Language: \"en\" (English) or \"ja\" (Japanese).\n# language = \"en\"\n\n# Automatic update check: true or false. When false, Specula does not check for a newer release\n# by itself. The menu item \"Check for Updates…\" still works.\n# auto_update = true\n"
+            "# Settings for Specula. Changes take effect as soon as you save.\n# Settings and their default values:\n\n# Theme: \"dusk\" or \"dawn\".\ntheme = \"dawn\"\n\n# Language: \"en\" (English) or \"ja\" (Japanese).\n# language = \"en\"\n\n# Automatic update check: true or false. When false, Specula does not check for a newer release\n# by itself. The menu item \"Check for Updates…\" still works.\n# auto_update = true\n\n# Restore the previous windows, splits and terminal directories on launch: true or false. When\n# false, Specula neither reads nor writes the saved session and starts with one window.\n# restore_session = true\n"
         );
         assert_eq!(current_settings_theme(cx), ThemeName::Dawn);
     }

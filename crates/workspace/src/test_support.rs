@@ -3,12 +3,12 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyWindowHandle, AppContext, Context, Entity, EntityId, Hsla, InputEvent, Modifiers,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, TestAppContext, VisualTestContext, Window,
-    WindowHandle, WindowOptions, point, px,
+    AnyWindowHandle, App, AppContext, Context, Entity, EntityId, Global, Hsla, InputEvent,
+    Modifiers, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render, Task, TestAppContext,
+    VisualTestContext, Window, WindowHandle, WindowOptions, point, px,
 };
 use session::Command;
 use tempfile::TempDir;
@@ -1225,6 +1225,11 @@ pub const JOB_SCRIPT: &str = "set -m; echo \"$$ $(pwd -P)\" >> \"$LOG\"; sleep 6
 pub const PROMPT_ONLY_SCRIPT: &str =
     "set -m; echo \"$$ $(pwd -P)\" >> \"$LOG\"; read line; sleep 60";
 
+/// A shell that logs itself, marks a prompt (so that the terminal follows the directory the shell
+/// reports), and then repeats whatever is typed, so a test can send it escape sequences.
+pub const ECHO_SCRIPT: &str =
+    "stty raw -echo; echo \"$$ $(pwd -P)\" >> \"$LOG\"; printf '\\033]133;A\\007'; exec cat";
+
 pub const ALPHA: &str = "alpha one\nalpha two\n";
 
 pub const ALPHA_EDITED: &str = "xalpha one\nalpha two\n";
@@ -1281,4 +1286,101 @@ pub fn tab_file(workspace: &Workspace, tab: usize) -> Entity<FileView> {
         .file()
         .unwrap()
         .clone()
+}
+
+/// Drags the divider between the first two panes of the first window by `dx` pixels.
+pub fn drag_first_divider_by(cx: &mut TestAppContext, dx: f32) {
+    let first = pane_ids(cx)[0];
+    let rect = pane_rect(cx, first);
+    let divider_x = rect.x + rect.width + DIVIDER_PX / 2.0;
+    drag_divider_to_x(cx, divider_x, divider_x + dx, 200.0);
+}
+
+fn terminal_of(workspace: &Workspace, pane: usize, tab: usize) -> Entity<TerminalView> {
+    let id = workspace.panes.leaves()[pane];
+    workspace.panes[id].tabs[tab]
+        .terminal()
+        .expect("a terminal tab")
+        .clone()
+}
+
+/// Makes the shell of terminal `tab` of the `pane`-th pane (counted from the left) report `dir` as
+/// its directory. The shell must be `ECHO_SCRIPT`.
+pub fn report_dir(
+    cx: &mut TestAppContext,
+    handle: WindowHandle<Workspace>,
+    pane: usize,
+    tab: usize,
+    dir: &Path,
+) {
+    let terminal = in_window(cx, handle, |workspace, _, _| {
+        terminal_of(workspace, pane, tab)
+    });
+    let sequence = format!("\x1b]7;file://localhost{}\x07", dir.display());
+    cx.update(|cx| terminal.read(cx).write_input(sequence.as_bytes()));
+}
+
+/// The directory terminal `tab` of the `pane`-th pane is in, as the window would save it.
+pub fn terminal_dir(
+    cx: &mut TestAppContext,
+    handle: WindowHandle<Workspace>,
+    pane: usize,
+    tab: usize,
+) -> PathBuf {
+    let terminal = in_window(cx, handle, |workspace, _, _| {
+        terminal_of(workspace, pane, tab)
+    });
+    cx.update(|cx| terminal.update(cx, |terminal, cx| terminal.current_dir(cx)))
+}
+
+pub fn wait_for_dir(
+    cx: &mut TestAppContext,
+    handle: WindowHandle<Workspace>,
+    pane: usize,
+    tab: usize,
+    dir: &Path,
+) {
+    let mut now = PathBuf::new();
+    assert!(
+        test_wait::wait_until(|| {
+            cx.run_until_parked();
+            now = terminal_dir(cx, handle, pane, tab);
+            now == dir
+        }),
+        "the terminal did not report {dir:?} (it is in {now:?})"
+    );
+}
+
+/// What goes wrong when a window is opened.
+pub enum OpeningFault {
+    Fail,
+    /// The window opens only after this much time of the test clock.
+    Delay(Duration),
+}
+
+/// Chooses, by the folder of the window, the fault of each window a test opens.
+pub struct OpeningFaults(pub fn(Option<&Path>) -> Option<OpeningFault>);
+
+impl Global for OpeningFaults {}
+
+pub(crate) fn open_with_fault<V: Render>(
+    folder: Option<&Path>,
+    options: WindowOptions,
+    build: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
+    cx: &mut App,
+) -> Task<gpui::Result<WindowHandle<V>>> {
+    let fault = cx
+        .try_global::<OpeningFaults>()
+        .and_then(|faults| (faults.0)(folder));
+    match fault {
+        None => cx.open_window(options, build),
+        Some(OpeningFault::Fail) => Task::ready(Err(std::io::Error::other(
+            "the test refused the window",
+        )
+        .into())),
+        Some(OpeningFault::Delay(delay)) => cx.spawn(async move |cx| {
+            cx.background_executor().timer(delay).await;
+            cx.update(|cx| cx.open_window(options, build)).await
+        }),
+    }
 }

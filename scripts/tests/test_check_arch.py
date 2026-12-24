@@ -24,6 +24,7 @@ DEPENDENCIES = {
     "settings": [],
     "launch": [("project", None), ("session", None)],
     "update": [],
+    "restore": [],
     "ui": [
         ("gpui", None),
         ("project", None),
@@ -35,8 +36,8 @@ DEPENDENCIES = {
     "file_view": [("ui", None), ("project", None)],
     "markdown_view": [("file_view", None), ("file_view", "dev"), ("ui", None)],
     "sidebar": [("ui", None), ("project", None)],
-    "workspace": [("terminal_view", None), ("sidebar", None), ("ui", None)],
-    "app": [("workspace", None), ("ui", None), ("ui", "dev")],
+    "workspace": [("terminal_view", None), ("sidebar", None), ("ui", None), ("restore", None)],
+    "app": [("workspace", None), ("ui", None), ("ui", "dev"), ("restore", None)],
 }
 
 

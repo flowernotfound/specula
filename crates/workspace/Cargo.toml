@@ -28,6 +28,7 @@ file_view = { path = "../file_view" }
 highlight = { path = "../highlight" }
 markdown_view = { path = "../markdown_view" }
 project = { path = "../project" }
+restore = { path = "../restore" }
 session = { path = "../session" }
 settings = { path = "../settings" }
 sidebar = { path = "../sidebar" }

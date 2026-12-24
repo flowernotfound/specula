@@ -7,6 +7,7 @@ mod texts;
 
 use std::cell::Cell;
 use std::ops::Range;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -248,6 +249,13 @@ impl TerminalView {
         }
     }
 
+    /// The directory the shell reported last, used only after the shell has marked a prompt
+    /// (OSC 133). Before that it is the directory the terminal started in.
+    pub fn current_dir(&mut self, cx: &mut Context<Self>) -> PathBuf {
+        self.sync_label(cx);
+        self.label.current_dir().to_path_buf()
+    }
+
     /// Returns `true` when the command-start notification was received.
     fn apply_terminal_events(&mut self) -> bool {
         let label = &mut self.label;
@@ -349,6 +357,11 @@ impl TerminalView {
             log::warn!("failed to resize: {error}");
         }
         cx.notify();
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn write_input(&self, bytes: &[u8]) {
+        self.write(bytes);
     }
 
     fn write(&self, bytes: &[u8]) {
@@ -2688,6 +2701,60 @@ mod tests {
         let tooltip = view.read_with(cx, |view, _| view.tooltip());
         assert!(tooltip.ends_with("/a b/日本 語"), "{tooltip:?}");
         assert!(!tooltip.contains('@'), "{tooltip:?}");
+    }
+
+    // Summary: A directory that the shell reports is the current directory only after the shell has
+    // marked a prompt, and the start directory is the current directory before that.
+    #[gpui::test]
+    fn current_dir_is_the_start_directory_until_a_prompt_is_marked(cx: &mut TestAppContext) {
+        // Arrange: A shell that reports a directory other than the start directory, and marks a
+        // prompt only after a line of input.
+        let start = tempfile::tempdir().unwrap();
+        let reported = tempfile::tempdir().unwrap();
+        let script = format!(
+            "printf '\\033]7;file://localhost{}\\007'; printf REPORTED; read line; \
+             printf '\\033]133;A\\007'; printf MARKED; sleep 60",
+            reported.path().display()
+        );
+        let command = Command::new("/bin/sh").arg("-c").arg(script);
+        let (view, cx) = open_command(cx, command, start.path().to_path_buf());
+        assert_screen_shows(&view, cx, "REPORTED");
+
+        // Act: Read the current directory.
+        let before = view.update(cx, |view, cx| view.current_dir(cx));
+
+        // Assert: It is the start directory.
+        assert_eq!(before, start.path());
+
+        // Act: Let the shell mark a prompt.
+        send(&view, cx, "\n");
+        assert_screen_shows(&view, cx, "MARKED");
+        let after = view.update(cx, |view, cx| view.current_dir(cx));
+
+        // Assert: It is the reported directory.
+        assert_eq!(after, reported.path());
+    }
+
+    // Summary: The current directory follows cd in zsh.
+    #[gpui::test]
+    fn current_dir_follows_cd(cx: &mut TestAppContext) {
+        // Arrange: Open zsh with the integration and wait for the first prompt.
+        let home = tempfile::tempdir().unwrap();
+        let (view, cx) = open_zsh(cx, home.path());
+        assert_screen_shows(&view, cx, "READY>");
+
+        // Act: Create a folder whose name contains a space and Japanese characters, and cd into it.
+        send(&view, cx, "mkdir -p 'a b/日本 語' && cd 'a b/日本 語'\n");
+
+        // Assert: The directory becomes that folder.
+        let mut now = PathBuf::new();
+        assert!(
+            test_wait::wait_until(|| {
+                now = view.update(cx, |view, cx| view.current_dir(cx));
+                now.ends_with("a b/日本 語")
+            }),
+            "the directory did not follow cd (now {now:?})"
+        );
     }
 
     // Summary: While a command runs in zsh, the title that was set or the command name becomes the
