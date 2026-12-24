@@ -1621,8 +1621,8 @@ mod tests {
         );
     }
 
-    // Summary: "Open in Terminal" on a folder adds a focused terminal in that folder to the
-    // focused pane.
+    // Summary: "Open in Terminal" on a folder adds a terminal in that folder to the focused pane,
+    // and it has the focus.
     #[gpui::test]
     fn open_in_terminal_on_a_folder_adds_a_tab_to_the_focused_pane(cx: &mut TestAppContext) {
         // Arrange: Split to the right, which focuses the right pane.
@@ -1644,6 +1644,20 @@ mod tests {
         assert_eq!(active_tab(cx), 1);
         assert_eq!(started(&fixture, 3)[2].1, root.join("sub"));
         assert!(focused_terminal_has_focus(cx));
+    }
+
+    // Summary: "Open in Terminal" below the rows starts the shell in the root.
+    #[gpui::test]
+    fn open_in_terminal_on_empty_space_uses_the_root(cx: &mut TestAppContext) {
+        // Arrange: Open a window on a folder.
+        let (fixture, _dir, root) = menu_window(cx);
+
+        // Act: Choose the item below the rows.
+        right_click(cx, row_y(10));
+        choose(cx, "file-tree-menu-open-terminal");
+
+        // Assert: The shell starts in the root.
+        assert_eq!(started(&fixture, 2)[1].1, root);
     }
 
     // Summary: "Open in Terminal" on a file starts the shell in the folder of the file.

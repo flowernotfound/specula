@@ -1083,4 +1083,31 @@ mod tests {
             all_file_titles(cx) == ["config.toml"]
         });
     }
+
+    // Summary: The registered keys include the ones of the context menu.
+    #[gpui::test]
+    fn registered_keys_close_the_context_menu_with_escape(cx: &mut TestAppContext) {
+        // Arrange: Register through the app and open the menu of the file tree.
+        let _fixture = setup(cx);
+        let (_dir, root) = project_with_entries();
+        open_active_window(cx, Some(&root));
+        assert_tree_rows(cx, &["sub/", "a.txt", "b.txt"]);
+        let position = gpui::point(gpui::px(60.0), gpui::px(row_y(0)));
+        send_mouse(
+            cx,
+            gpui::MouseDownEvent {
+                position,
+                button: gpui::MouseButton::Right,
+                click_count: 1,
+                ..Default::default()
+            },
+        );
+        assert!(!focused_terminal_has_focus(cx));
+
+        // Act: Press Escape.
+        type_keys(cx, "escape");
+
+        // Assert: The menu closed and the terminal has the focus again.
+        assert!(focused_terminal_has_focus(cx));
+    }
 }

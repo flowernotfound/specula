@@ -188,7 +188,7 @@ pub struct Launch {
     pub command: Command,
     pub home: Option<PathBuf>,
     pub perf: Option<Perf>,
-    /// Shows the path in the file manager. It can block, so it runs on a background thread.
+    /// Shows the path in the file manager. It can block.
     pub reveal: fn(&Path) -> io::Result<()>,
 }
 

@@ -28,7 +28,7 @@ pub fn reveal(path: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
 
-    // Summary: Revealing passes `-R` and the path as one argument to `open`.
+    // Summary: Revealing passes `-R` and then the path as a single argument to `open`.
     #[test]
     fn reveal_command_selects_the_path_in_finder() {
         // Act: Build the command for a path with a space.

@@ -371,7 +371,6 @@ impl Workspace {
         self.new_tab_in(pane, folder.as_deref(), window, cx);
     }
 
-    /// Adds a terminal that starts in `dir` to the focused pane.
     pub(super) fn open_terminal(
         &mut self,
         dir: &Path,

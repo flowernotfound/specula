@@ -650,7 +650,6 @@ impl MarkdownView {
 
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle, cx);
-        self.menu = None;
         let Some(hit) = self.layouts.hit(event.position) else {
             return;
         };
@@ -818,6 +817,9 @@ impl MarkdownView {
 
     fn open_menu(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle, cx);
+        if self.failure.is_some() || self.rendered.is_none() {
+            return;
+        }
         let has_selection = self.selection_range().is_some();
         let texts = texts(cx);
         let item = |id, label, enabled, value| {
@@ -1757,6 +1759,38 @@ mod tests {
         assert!(failure.is_some());
         assert_eq!(shown, failure);
         assert!(blocks.is_empty());
+    }
+
+    // Summary: A right click on a preview with nothing drawn opens no menu and leaves the keys to
+    // the preview.
+    #[gpui::test]
+    fn right_click_without_a_drawn_preview_opens_no_menu(cx: &mut TestAppContext) {
+        // Arrange: Open a document.
+        let (opened, cx) = open(cx, "text\n");
+        let menu_and_focus = |cx: &mut VisualTestContext| {
+            opened.markdown.update_in(cx, |view, window, _| {
+                (view.menu.is_some(), view.focus_handle.is_focused(window))
+            })
+        };
+        let rendered = opened.markdown.update(cx, |view, _| view.rendered.clone());
+
+        for failure in [None, Some(FileFailure::Binary)] {
+            opened.markdown.update(cx, |view, cx| {
+                view.rendered = failure.as_ref().and(rendered.clone());
+                view.failure = failure.clone();
+                cx.notify();
+            });
+            draw(cx);
+
+            // Act: Right click while loading, then while failed.
+            let position = gpui::point(px(500.0), px(300.0));
+            cx.simulate_mouse_down(position, MouseButton::Right, gpui::Modifiers::default());
+            cx.simulate_mouse_up(position, MouseButton::Right, gpui::Modifiers::default());
+            draw(cx);
+
+            // Assert: No menu takes the focus from the preview.
+            assert_eq!(menu_and_focus(cx), (false, true), "{failure:?}");
+        }
     }
 
     // Summary: A document with headings, paragraphs, lists, quotes, code, tables, horizontal rules,

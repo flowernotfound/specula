@@ -3,8 +3,8 @@
 use gpui::prelude::FluentBuilder;
 use gpui::{
     App, ClickEvent, Context, EventEmitter, FocusHandle, InteractiveElement, IntoElement,
-    KeyBinding, MouseButton, ParentElement, Pixels, Point, Render, StatefulInteractiveElement,
-    Styled, Subscription, Window, actions, anchored, deferred, div, px,
+    KeyBinding, MouseButton, MouseDownEvent, NoAction, ParentElement, Pixels, Point, Render,
+    StatefulInteractiveElement, Styled, Subscription, Window, actions, anchored, deferred, div, px,
 };
 
 use crate::overlay::overlay_surface;
@@ -18,6 +18,7 @@ const FONT_SIZE_PX: f32 = 13.0;
 const SEPARATOR_HEIGHT_PX: f32 = 1.0;
 const SEPARATOR_MARGIN_PX: f32 = 4.0;
 const WINDOW_MARGIN_PX: f32 = 8.0;
+const BUTTONS: [MouseButton; 3] = [MouseButton::Left, MouseButton::Middle, MouseButton::Right];
 
 actions!(
     specula,
@@ -35,11 +36,12 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("down", SelectNextMenuItem, Some(KEY_CONTEXT)),
         KeyBinding::new("enter", ConfirmMenuItem, Some(KEY_CONTEXT)),
         KeyBinding::new("escape", CancelMenu, Some(KEY_CONTEXT)),
+        KeyBinding::new("left", NoAction, Some(KEY_CONTEXT)),
+        KeyBinding::new("right", NoAction, Some(KEY_CONTEXT)),
     ]);
 }
 
 pub struct MenuItem<T> {
-    /// Names the element of the item. The label is also found as `{id}-label:{label}`.
     pub id: &'static str,
     pub label: &'static str,
     pub enabled: bool,
@@ -63,6 +65,8 @@ pub struct ContextMenu<T> {
     position: Point<Pixels>,
     entries: Vec<MenuEntry<T>>,
     highlighted: Option<usize>,
+    /// The button of a press outside, from the press until its release.
+    pressed_outside: Option<MouseButton>,
     focus_handle: FocusHandle,
     previous_focus: Option<FocusHandle>,
     _subscriptions: [Subscription; 2],
@@ -93,6 +97,7 @@ impl<T: Copy + 'static> ContextMenu<T> {
             position,
             entries,
             highlighted: None,
+            pressed_outside: None,
             focus_handle,
             previous_focus,
             _subscriptions: [blur, release],
@@ -112,6 +117,19 @@ impl<T: Copy + 'static> ContextMenu<T> {
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.restore_focus(window, cx);
         cx.emit(ContextMenuEvent::Dismissed);
+    }
+
+    /// The menu closes on the release, so that neither half of the click reaches what is under it.
+    fn press_outside(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        self.pressed_outside = Some(event.button);
+        cx.stop_propagation();
+    }
+
+    fn release(&mut self, button: MouseButton, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pressed_outside == Some(button) {
+            cx.stop_propagation();
+            self.dismiss(window, cx);
+        }
     }
 
     fn enabled_item(&self, index: usize) -> Option<&MenuItem<T>> {
@@ -199,11 +217,7 @@ impl<T: Copy + 'static> ContextMenu<T> {
                     } else {
                         theme.text.faint
                     })
-                    .when(highlighted, |content| {
-                        content
-                            .debug_selector(move || format!("{id}-highlighted"))
-                            .bg(theme.selection.row)
-                    })
+                    .when(highlighted, |content| content.bg(theme.selection.row))
                     .child(label),
             )
             .into_any_element()
@@ -217,13 +231,26 @@ impl<T: Copy + 'static> Render for ContextMenu<T> {
         let entries: Vec<_> = (0..self.entries.len())
             .map(|index| self.render_entry(index, &theme, cx).into_any_element())
             .collect();
+        let mut surface = overlay_surface(&theme)
+            .id(id)
+            .on_mouse_down_out(cx.listener(|menu, event, _, cx| menu.press_outside(event, cx)));
+        for button in BUTTONS {
+            surface = surface
+                .on_mouse_up(
+                    button,
+                    cx.listener(move |menu, _, window, cx| menu.release(button, window, cx)),
+                )
+                .on_mouse_up_out(
+                    button,
+                    cx.listener(move |menu, _, window, cx| menu.release(button, window, cx)),
+                );
+        }
         deferred(
             anchored()
                 .position(self.position)
                 .snap_to_window_with_margin(px(WINDOW_MARGIN_PX))
                 .child(
-                    overlay_surface(&theme)
-                        .id(id)
+                    surface
                         .debug_selector(|| id.into())
                         .key_context(KEY_CONTEXT)
                         .track_focus(&self.focus_handle)
@@ -248,9 +275,6 @@ impl<T: Copy + 'static> Render for ContextMenu<T> {
                         )
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                        .on_mouse_down_out(
-                            cx.listener(|menu, _, window, cx| menu.dismiss(window, cx)),
-                        )
                         .children(entries),
                 ),
         )
@@ -271,6 +295,10 @@ mod tests {
         events: Option<Subscription>,
         chosen: Vec<u8>,
         dismissed: usize,
+        position: Point<Pixels>,
+        /// Presses and releases that reached the element under the menu.
+        presses: usize,
+        releases: usize,
     }
 
     impl Harness {
@@ -289,9 +317,7 @@ mod tests {
                 MenuEntry::Separator,
                 item("last", true, 3),
             ];
-            let menu = cx.new(|cx| {
-                ContextMenu::new("menu", point(px(200.0), px(100.0)), entries, window, cx)
-            });
+            let menu = cx.new(|cx| ContextMenu::new("menu", self.position, entries, window, cx));
             self.events = Some(cx.subscribe(&menu, |harness, _, event, cx| {
                 harness.menu = None;
                 match event {
@@ -306,10 +332,17 @@ mod tests {
     }
 
     impl Render for Harness {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            div()
-                .size_full()
-                .child(div().track_focus(&self.base).size(px(50.0)))
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let mut root = div().size_full();
+            for button in [MouseButton::Left, MouseButton::Right] {
+                root = root
+                    .on_mouse_down(button, cx.listener(|harness, _, _, _| harness.presses += 1))
+                    .on_mouse_up(
+                        button,
+                        cx.listener(|harness, _, _, _| harness.releases += 1),
+                    );
+            }
+            root.child(div().track_focus(&self.base).size(px(50.0)))
                 .child(div().track_focus(&self.other).size(px(50.0)))
                 .children(self.menu.clone())
         }
@@ -328,6 +361,9 @@ mod tests {
                 events: None,
                 chosen: Vec::new(),
                 dismissed: 0,
+                position: point(px(200.0), px(100.0)),
+                presses: 0,
+                releases: 0,
             }
         });
         cx.update(|window, _| window.activate_window());
@@ -371,8 +407,8 @@ mod tests {
         assert_eq!(visited, [Some(0), Some(3), Some(0), Some(3)]);
     }
 
-    // Summary: Up without a highlight starts at the last item, and Enter runs it and gives the
-    // focus back.
+    // Summary: Enter does nothing without a highlight, and after Up it runs the last item and
+    // gives the focus back.
     #[gpui::test]
     fn enter_runs_the_highlighted_item(cx: &mut TestAppContext) {
         // Arrange: Open the menu.
@@ -407,22 +443,36 @@ mod tests {
         // Assert: The menu closes and the focus is back.
         assert!(cx.debug_bounds("menu").is_none());
         assert_eq!(harness.read_with(cx, |h, _| h.dismissed), 1);
+        assert!(harness.read_with(cx, |h, _| h.chosen.is_empty()));
         assert!(base_has_focus(&harness, cx));
     }
 
-    // Summary: A press outside closes the menu and gives the focus back.
+    // Summary: A click outside closes the menu, gives the focus back and does not reach what is
+    // under it.
     #[gpui::test]
     fn a_press_outside_dismisses(cx: &mut TestAppContext) {
-        // Arrange: Open the menu.
+        // Arrange: Show the element under the menu, with no menu open yet.
         let (harness, cx) = open_menu(cx);
-
-        // Act: Click far from the menu.
-        cx.simulate_click(point(px(600.0), px(500.0)), Modifiers::default());
+        cx.simulate_keystrokes("escape");
         draw(cx);
 
-        // Assert: The menu closes and the focus is back.
-        assert!(cx.debug_bounds("menu").is_none());
-        assert!(base_has_focus(&harness, cx));
+        for button in [MouseButton::Left, MouseButton::Right] {
+            harness.update_in(cx, |harness, window, cx| harness.open(window, cx));
+            draw(cx);
+
+            // Act: Click far from the menu.
+            let outside = point(px(600.0), px(500.0));
+            cx.simulate_mouse_down(outside, button, Modifiers::default());
+            cx.simulate_mouse_up(outside, button, Modifiers::default());
+            draw(cx);
+
+            // Assert: The menu closes, the focus is back and the click stops at the menu.
+            assert!(cx.debug_bounds("menu").is_none(), "{button:?}");
+            assert!(base_has_focus(&harness, cx), "{button:?}");
+            harness.read_with(cx, |harness, _| {
+                assert_eq!((harness.presses, harness.releases), (0, 0), "{button:?}");
+            });
+        }
     }
 
     // Summary: A click on a disabled item keeps the menu, and a click on an enabled one runs it.
@@ -445,6 +495,27 @@ mod tests {
         assert_eq!(harness.read_with(cx, |h, _| h.chosen.clone()), [1]);
         assert!(cx.debug_bounds("menu").is_none());
         assert!(base_has_focus(&harness, cx));
+    }
+
+    // Summary: A menu opened near the bottom right corner keeps a margin to the window edges.
+    #[gpui::test]
+    fn the_menu_stays_inside_the_window(cx: &mut TestAppContext) {
+        // Arrange: Show the window.
+        let (harness, cx) = open_menu(cx);
+        let viewport = cx.update(|window, _| window.viewport_size());
+
+        // Act: Open the menu next to the bottom right corner.
+        harness.update_in(cx, |harness, window, cx| {
+            harness.position = point(viewport.width - px(2.0), viewport.height - px(2.0));
+            harness.open(window, cx);
+        });
+        draw(cx);
+
+        // Assert: The menu ends at least the margin before both edges.
+        let menu = cx.debug_bounds("menu").unwrap();
+        let margin = px(WINDOW_MARGIN_PX);
+        assert!(menu.right() <= viewport.width - margin, "{menu:?}");
+        assert!(menu.bottom() <= viewport.height - margin, "{menu:?}");
     }
 
     // Summary: When the owner drops the menu that has the focus, the focus goes back.

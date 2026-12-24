@@ -120,7 +120,7 @@ struct OpenMenu {
     _events: Subscription,
 }
 
-/// The path below `root` with `/` between the names, or `.` for `root` itself.
+/// Returns `.` for `root` itself.
 fn relative_path(root: &Path, path: &Path) -> String {
     let relative = path.strip_prefix(root).unwrap_or(path);
     if relative.as_os_str().is_empty() {
@@ -462,7 +462,6 @@ impl FileTree {
         cx.notify();
     }
 
-    /// A right click on a row selects it and targets it. Without a row it targets the root.
     fn open_menu(
         &mut self,
         index: Option<usize>,
@@ -1412,13 +1411,22 @@ mod tests {
 
         // Assert: The relative path of the root is a dot.
         assert_eq!(clipboard_text(cx).as_deref(), Some("."));
+    }
 
-        // Act: Right click there and choose the first item with the keys.
+    // Summary: A menu opened below the rows has the keys.
+    #[gpui::test]
+    fn the_menu_opened_on_empty_space_has_the_keys(cx: &mut TestAppContext) {
+        // Arrange: Draw one file and bind the keys of the menu.
+        let (_dir, root, _tree, cx) = open_tree(cx, &["a.txt"]);
+        cx.update(|_, cx| ui::context_menu::bind_keys(cx));
+        draw(cx);
+
+        // Act: Right click below the row and choose the first item with the keys.
         right_click(cx, row_position(10));
         cx.simulate_keystrokes("down enter");
         draw(cx);
 
-        // Assert: The menu had the keys, so the absolute path of the root is copied.
+        // Assert: The absolute path of the root is copied.
         assert_eq!(clipboard_text(cx), Some(root.display().to_string()));
     }
 
@@ -1489,5 +1497,107 @@ mod tests {
             cx.simulate_keystrokes("escape");
             draw(cx);
         }
+    }
+
+    // Summary: The left and right keys do not reach the tree while the menu is open.
+    #[gpui::test]
+    fn the_tree_ignores_left_and_right_under_the_menu(cx: &mut TestAppContext) {
+        // Arrange: Draw a closed folder and bind the keys of the tree and the menu.
+        let (_dir, root, tree, cx) = open_tree(cx, &["d/x.txt"]);
+        cx.update(|_, cx| {
+            ui::context_menu::bind_keys(cx);
+            bind_keys(cx);
+        });
+        draw(cx);
+
+        // Act: Open the menu on the folder and press right.
+        right_click(cx, row_position(0));
+        cx.simulate_keystrokes("right");
+        draw(cx);
+
+        // Assert: The folder stays closed.
+        tree.read_with(cx, |tree, _| {
+            assert!(!tree.expanded.contains(&root.join("d")))
+        });
+
+        // Act: Close the menu, open the folder, and press left with the menu on the file.
+        cx.simulate_keystrokes("escape");
+        expand(&tree, cx, &root.join("d"));
+        draw(cx);
+        right_click(cx, row_position(1));
+        cx.simulate_keystrokes("left");
+        draw(cx);
+
+        // Assert: The file stays selected.
+        tree.read_with(cx, |tree, _| {
+            assert_eq!(tree.selected(), Some(root.join("d/x.txt").as_path()));
+        });
+    }
+
+    // Summary: A click on a row while the menu is open only closes the menu.
+    #[gpui::test]
+    fn a_click_that_closes_the_menu_does_not_act_on_the_row(cx: &mut TestAppContext) {
+        // Arrange: Open the menu on a closed folder above a file.
+        let (_dir, root, tree, cx) = open_tree(cx, &["d/x.txt", "z.txt"]);
+        draw(cx);
+        let opened = std::rc::Rc::new(std::cell::Cell::new(0));
+        let _events = cx.update(|_, cx| {
+            let opened = opened.clone();
+            cx.subscribe(&tree, move |_, event, _| {
+                if matches!(event, FileTreeEvent::Open { .. }) {
+                    opened.set(opened.get() + 1);
+                }
+            })
+        });
+        right_click(cx, row_position(0));
+
+        // Act: Click the file, left of the menu.
+        cx.simulate_click(point(px(10.0), row_position(1).y), Modifiers::default());
+        draw(cx);
+
+        // Assert: The menu closes, and the file is neither selected nor opened.
+        assert!(cx.debug_bounds("file-tree-menu").is_none());
+        assert_eq!(opened.get(), 0);
+        tree.read_with(cx, |tree, _| {
+            assert_eq!(tree.selected(), Some(root.join("d").as_path()));
+        });
+    }
+
+    // Summary: A right click on the row of an unreadable folder targets that folder and keeps the
+    // selection.
+    #[gpui::test]
+    fn right_click_on_an_unreadable_row_targets_its_folder(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Arrange: Open a folder that cannot be read, and select the file below it.
+        let (_dir, root, tree, cx) = open_tree(cx, &["locked/x.txt", "z.txt"]);
+        let locked = root.join("locked");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        tree.update(cx, |tree, cx| tree.set_expanded(0, true, cx));
+        assert_eventually_in(&tree, cx, "the condition was not met", |tree| {
+            matches!(tree.dirs.get(&locked), Some(DirState::Failed))
+        });
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        select(&tree, cx, &root.join("z.txt"));
+        draw(cx);
+        let targets = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let _events = cx.update(|_, cx| {
+            let targets = targets.clone();
+            cx.subscribe(&tree, move |_, event, _| {
+                if let FileTreeEvent::OpenTerminal { dir } = event {
+                    targets.borrow_mut().push(dir.clone());
+                }
+            })
+        });
+
+        // Act: Choose "Open in Terminal" on the unreadable row.
+        right_click(cx, row_position(1));
+        choose(cx, "file-tree-menu-open-terminal");
+
+        // Assert: The folder itself is the target, and the selection stays.
+        assert_eq!(*targets.borrow(), [locked]);
+        tree.read_with(cx, |tree, _| {
+            assert_eq!(tree.selected(), Some(root.join("z.txt").as_path()));
+        });
     }
 }
