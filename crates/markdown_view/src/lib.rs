@@ -508,8 +508,9 @@ impl MarkdownView {
         Some(sync::line_of_point(&rendered.lines, point))
     }
 
-    /// The line to save: the one the preview has been asked to scroll to and has not reached yet,
-    /// or the one at the top now.
+    /// The source line (fractional, 0-based) to save for the top of the preview: the one of a
+    /// scroll that is still pending, or else the one at the top now. `None` when no file has been
+    /// read and no line has been asked for.
     pub fn line_to_save(&self) -> Option<f32> {
         match (&self.pending_sync, &self.rendered) {
             (Some(PendingSync::Line(line)), _) => Some(*line),

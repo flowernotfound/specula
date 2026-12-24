@@ -97,7 +97,6 @@ impl Watch {
     }
 }
 
-/// Whether the watch of the window's folder reports the changes of `path`.
 pub(super) fn watched_by_folder(folder: Option<&Path>, watch: Option<&Watch>, path: &Path) -> bool {
     match (folder, watch) {
         (Some(folder), Some(_)) => {

@@ -10,7 +10,7 @@ use highlight::Language;
 use session::{Command, Session};
 
 use crate::pane_tree::{Axis, Direction, Layout, PaneId};
-use file_view::{FileView, FileViewEvent};
+use file_view::{FileView, FileViewEvent, SavedPosition};
 use markdown_view::{MarkdownView, MarkdownViewEvent};
 use project::Position;
 use project::display::tilde_path;
@@ -243,28 +243,16 @@ impl Workspace {
             }
             None => {
                 let needs_own_watch = !self.folder_watch_covers(&path);
-                let (file, events, watch) = new_file_tab_parts(path, needs_own_watch, window, cx);
-                let markdown = new_markdown(&file, window, cx);
+                let tab = new_file_tab(path, preview, None, needs_own_watch, window, cx);
                 let pane = self.panes.get_mut(pane_id).expect("pane exists");
                 match pane.tabs.iter().position(|tab| tab.preview) {
                     Some(index) => {
-                        let tab = &mut pane.tabs[index];
-                        tab.content = TabContent::File(file);
-                        tab.markdown = markdown;
-                        tab._events = Some(events);
-                        tab._watch = watch;
-                        tab.preview = preview;
+                        let id = pane.tabs[index].id;
+                        pane.tabs[index] = Tab { id, ..tab };
                         index
                     }
                     None => {
-                        pane.tabs.push(Tab {
-                            id: next_tab_id(),
-                            content: TabContent::File(file),
-                            markdown,
-                            preview,
-                            _events: Some(events),
-                            _watch: watch,
-                        });
+                        pane.tabs.push(tab);
                         pane.tabs.len() - 1
                     }
                 }
@@ -548,15 +536,15 @@ impl Workspace {
     }
 }
 
-/// A file tab that is not in a pane yet.
 pub(super) fn new_file_tab(
     path: PathBuf,
     preview: bool,
+    position: Option<SavedPosition>,
     needs_own_watch: bool,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> Tab {
-    let (file, events, watch) = new_file_tab_parts(path, needs_own_watch, window, cx);
+    let (file, events, watch) = new_file_tab_parts(path, position, needs_own_watch, window, cx);
     let markdown = new_markdown(&file, window, cx);
     Tab {
         id: next_tab_id(),
@@ -570,11 +558,15 @@ pub(super) fn new_file_tab(
 
 fn new_file_tab_parts(
     path: PathBuf,
+    position: Option<SavedPosition>,
     needs_own_watch: bool,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> (Entity<FileView>, Subscription, Option<Watch>) {
-    let file = cx.new(|cx| FileView::new(path, window, cx));
+    let file = cx.new(|cx| match position {
+        Some(position) => FileView::restored(path, position, window, cx),
+        None => FileView::new(path, window, cx),
+    });
     let watch = if needs_own_watch {
         Watch::file(&file, cx)
     } else {
@@ -597,7 +589,7 @@ pub(super) fn new_side_preview_tab(
     cx: &mut Context<Workspace>,
 ) -> Tab {
     let view = cx.new(|cx| MarkdownView::new(file, cx));
-    let line = file.read(cx).top_line();
+    let line = file.read(cx).saved_position().top_line;
     view.update(cx, |view, cx| view.sync_to_top_line(line, cx));
     let preview = view.downgrade();
     let source = cx.subscribe(file, move |workspace, _, event: &FileViewEvent, cx| {

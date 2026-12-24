@@ -57,6 +57,29 @@ pub struct Pane {
     pub active: usize,
 }
 
+impl Pane {
+    /// Keeps the tabs that `keep` accepts. The selection stays on the selected tab, or else goes to
+    /// the nearest one before it that stays, or else to the first.
+    pub fn retain_tabs(&mut self, mut keep: impl FnMut(&Tab) -> bool) {
+        let selected = self.active.min(self.tabs.len().saturating_sub(1));
+        let mut position = 0;
+        let mut kept = 0;
+        let mut active = 0;
+        self.tabs.retain(|tab| {
+            let stays = keep(tab);
+            if stays {
+                if position <= selected {
+                    active = kept;
+                }
+                kept += 1;
+            }
+            position += 1;
+            stays
+        });
+        self.active = active;
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Tab {
@@ -73,7 +96,7 @@ pub enum Tab {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FileTab {
     pub path: PathBuf,
-    /// Whether the next file opened in the pane replaces this tab.
+    /// Whether the next file opened in the pane that has no tab yet replaces this tab.
     pub preview: bool,
     /// What a Markdown tab shows. `None` for other files.
     pub showing: Option<Showing>,
@@ -81,7 +104,7 @@ pub struct FileTab {
     /// The topmost line of the source (fractional, 0-based).
     pub top_line: f32,
     /// The source line at the top of the Markdown preview (fractional, 0-based). `None` for other
-    /// files and for a preview that has not read its file.
+    /// files, and for a preview that has neither read its file nor been asked to scroll to a line.
     pub preview_top_line: Option<f32>,
 }
 

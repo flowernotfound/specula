@@ -40,9 +40,9 @@ enum TabPlan {
 }
 
 impl Plan {
-    /// Drops the tabs of files that are gone, the side previews of files that have no tab left, and
-    /// the panes without tabs, and repairs values a file can get wrong. When no pane stays, the
-    /// plan is one pane that starts one default terminal.
+    /// Drops the tabs of files that are gone, the side previews of files that have no tab left or
+    /// are not Markdown, and the panes without tabs, and repairs values the saved session can get
+    /// wrong. When no pane stays, the plan is one pane that starts one default terminal.
     pub(super) fn of(window: &restore::Window) -> Plan {
         let mut leaves = Vec::new();
         let mut counted = 0;
@@ -81,7 +81,7 @@ impl Plan {
         }
     }
 
-    /// Starts the terminals and opens the files. `folder` is where a terminal starts when its saved
+    /// `folder` is where a terminal starts when its saved
     /// directory is gone (or when there is none).
     pub(super) fn start(
         self,
@@ -93,8 +93,7 @@ impl Plan {
     ) -> Panes {
         let tree = PaneTree::from_root(self.root);
         let layout = tree.layout(area, DIVIDER_PX);
-        // The first file tab of each path, from the left pane and the front tab.
-        let mut sources = HashMap::new();
+        let mut first_file_tab_by_path = HashMap::new();
         let mut leaves = Vec::new();
         for leaf in self.leaves {
             let size = layout
@@ -118,7 +117,7 @@ impl Plan {
                         let needs_own_watch = !watched_by_folder(folder, folder_watch, &saved.path);
                         let tab = restored_file_tab(&saved, needs_own_watch, window, cx);
                         if let Some(file) = tab.file() {
-                            sources
+                            first_file_tab_by_path
                                 .entry(saved.path)
                                 .or_insert_with(|| (tab.id, file.clone()));
                         }
@@ -135,7 +134,7 @@ impl Plan {
                 .into_iter()
                 .map(|tab| {
                     tab.unwrap_or_else(|path| {
-                        let (source_tab, file) = &sources[&path];
+                        let (source_tab, file) = &first_file_tab_by_path[&path];
                         new_side_preview_tab(*source_tab, file, window, cx)
                     })
                 })
@@ -152,21 +151,19 @@ fn restored_file_tab(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> Tab {
+    let position = SavedPosition {
+        line: saved.cursor.line,
+        byte: saved.cursor.byte,
+        top_line: saved.top_line,
+    };
     let mut tab = new_file_tab(
         saved.path.clone(),
         saved.preview,
+        Some(position),
         needs_own_watch,
         window,
         cx,
     );
-    if let Some(file) = tab.file() {
-        let position = SavedPosition {
-            line: saved.cursor.line,
-            byte: saved.cursor.byte,
-            top_line: saved.top_line,
-        };
-        file.update(cx, |file, _| file.restore_position(position));
-    }
     if let Some(markdown) = tab.markdown.as_mut() {
         if saved.showing == Some(restore::Showing::Source) {
             markdown.showing = Showing::Source;
@@ -196,15 +193,21 @@ fn existing_files<'a>(node: &'a restore::Node, files: &mut HashSet<&'a Path>) {
     }
 }
 
-fn plan_tab(tab: &restore::Tab, files: &HashSet<&Path>) -> Option<TabPlan> {
+fn stays(tab: &restore::Tab, files: &HashSet<&Path>) -> bool {
     match tab {
-        restore::Tab::Terminal { cwd } => Some(TabPlan::Terminal { cwd: cwd.clone() }),
-        restore::Tab::File(file) => files
-            .contains(file.path.as_path())
-            .then(|| TabPlan::File(file.clone())),
-        restore::Tab::SidePreview { path } => (files.contains(path.as_path())
-            && Language::from_path(path) == Some(Language::Markdown))
-        .then(|| TabPlan::SidePreview { path: path.clone() }),
+        restore::Tab::Terminal { .. } => true,
+        restore::Tab::File(file) => files.contains(file.path.as_path()),
+        restore::Tab::SidePreview { path } => {
+            files.contains(path.as_path()) && Language::from_path(path) == Some(Language::Markdown)
+        }
+    }
+}
+
+fn planned_tab(tab: restore::Tab) -> TabPlan {
+    match tab {
+        restore::Tab::Terminal { cwd } => TabPlan::Terminal { cwd },
+        restore::Tab::File(file) => TabPlan::File(file),
+        restore::Tab::SidePreview { path } => TabPlan::SidePreview { path },
     }
 }
 
@@ -220,18 +223,10 @@ fn plan_node(
         restore::Node::Pane(pane) => {
             let index = *counted;
             *counted += 1;
-            let selected = pane.active.min(pane.tabs.len().saturating_sub(1));
-            let mut tabs = Vec::new();
-            let mut active = 0;
-            for (position, tab) in pane.tabs.iter().enumerate() {
-                if let Some(tab) = plan_tab(tab, files) {
-                    // The selected tab, or else the nearest one before it that stays.
-                    if position <= selected {
-                        active = tabs.len();
-                    }
-                    tabs.push(tab);
-                }
-            }
+            let mut kept = pane.clone();
+            kept.retain_tabs(|tab| stays(tab, files));
+            let active = kept.active;
+            let tabs: Vec<_> = kept.tabs.into_iter().map(planned_tab).collect();
             if tabs.is_empty() {
                 return None;
             }
@@ -585,7 +580,7 @@ mod tests {
 
     // Summary: A file tab whose file is gone is left out, a pane left without tabs is left out with
     // the shares of the others scaled, and a selected tab that is gone gives the selection to the
-    // nearest tab before it that stays.
+    // nearest tab before it that stays, or to the first one when none before it stays.
     #[test]
     fn plan_drops_the_tabs_of_missing_files() {
         // Arrange: A pane with only a missing file, a pane whose selected third tab is missing

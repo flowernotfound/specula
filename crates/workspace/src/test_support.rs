@@ -636,7 +636,7 @@ pub fn wait_for_files_loaded(cx: &mut TestAppContext) {
     draw_frame(cx);
 }
 
-/// The views of the file tabs of the first window, from the left pane and the front tab.
+/// The views of the file tabs of the first window, in pane order, then tab order.
 pub fn file_views(cx: &mut TestAppContext) -> Vec<Entity<FileView>> {
     with_workspace(cx, |workspace, _, _| {
         workspace
@@ -650,8 +650,7 @@ pub fn file_views(cx: &mut TestAppContext) -> Vec<Entity<FileView>> {
     })
 }
 
-/// The previews that the Markdown file tabs of the first window hold, in the same order.
-pub fn markdown_views(cx: &mut TestAppContext) -> Vec<Entity<MarkdownView>> {
+pub fn file_tab_preview_views(cx: &mut TestAppContext) -> Vec<Entity<MarkdownView>> {
     with_workspace(cx, |workspace, _, _| {
         workspace
             .panes
@@ -664,7 +663,6 @@ pub fn markdown_views(cx: &mut TestAppContext) -> Vec<Entity<MarkdownView>> {
     })
 }
 
-/// The views of the side previews of the first window.
 pub fn side_preview_views(cx: &mut TestAppContext) -> Vec<Entity<MarkdownView>> {
     with_workspace(cx, |workspace, _, _| {
         workspace

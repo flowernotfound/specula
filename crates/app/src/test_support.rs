@@ -94,8 +94,7 @@ impl log::Log for WarningLog {
     fn flush(&self) {}
 }
 
-/// Starts keeping the warnings that the current thread logs.
-pub(crate) fn capture_warnings() {
+pub(crate) fn capture_warnings_of_this_thread() {
     static INSTALL: std::sync::Once = std::sync::Once::new();
     INSTALL.call_once(|| {
         log::set_logger(&WarningLog).expect("no other logger is installed in tests");

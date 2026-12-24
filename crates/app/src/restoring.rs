@@ -134,24 +134,24 @@ fn saved_windows(cx: &mut App) -> Vec<restore::Window> {
     windows
 }
 
-/// How many more tabs of each kind can be restored.
 struct Room {
     terminals: usize,
-    /// File tabs and side previews.
-    files: usize,
+    file_tabs_and_side_previews: usize,
 }
 
-/// Keeps the frontmost windows and the earlier tabs within the limits, and returns whether anything
-/// was dropped. A window without tabs counts as one terminal, the one it starts with. A window that
-/// loses all its tabs is dropped.
+/// Keeps the frontmost windows and the earlier tabs within the limits, and returns whether the
+/// limits dropped anything. Tabs of files that are gone are removed first and do not count. A
+/// window without tabs counts as one terminal, the one it starts with. A window that loses all its
+/// tabs to the limits is dropped.
 fn drop_beyond_limits(windows: &mut Vec<restore::Window>) -> bool {
     let mut dropped = windows.len() > MAX_WINDOWS;
     windows.truncate(MAX_WINDOWS);
     let mut room = Room {
         terminals: MAX_TERMINALS,
-        files: MAX_FILE_TABS,
+        file_tabs_and_side_previews: MAX_FILE_TABS,
     };
     windows.retain_mut(|window| {
+        drop_missing_files(&mut window.root);
         if tab_count(&window.root) == 0 {
             let fits = room.terminals > 0;
             room.terminals = room.terminals.saturating_sub(1);
@@ -171,32 +171,35 @@ fn tab_count(node: &restore::Node) -> usize {
     }
 }
 
+fn drop_missing_files(node: &mut restore::Node) {
+    match node {
+        restore::Node::Pane(pane) => pane.retain_tabs(|tab| match tab {
+            restore::Tab::Terminal { .. } => true,
+            restore::Tab::File(file) => file.path.is_file(),
+            restore::Tab::SidePreview { path } => path.is_file(),
+        }),
+        restore::Node::Split(split) => split.children.iter_mut().for_each(drop_missing_files),
+    }
+}
+
 fn drop_tabs_beyond(node: &mut restore::Node, room: &mut Room) -> bool {
     match node {
         restore::Node::Pane(pane) => {
             let before = pane.tabs.len();
-            let selected = pane.active.min(before.saturating_sub(1));
-            let mut position = 0;
-            let mut kept = 0;
-            let mut active = 0;
-            pane.tabs.retain(|tab| {
+            pane.retain_tabs(|tab| {
                 let left = match tab {
                     restore::Tab::Terminal { .. } => &mut room.terminals,
-                    restore::Tab::File(_) | restore::Tab::SidePreview { .. } => &mut room.files,
+                    restore::Tab::File(_) | restore::Tab::SidePreview { .. } => {
+                        &mut room.file_tabs_and_side_previews
+                    }
                 };
                 let fits = *left > 0;
                 if fits {
                     *left -= 1;
-                    if position <= selected {
-                        active = kept;
-                    }
-                    kept += 1;
                 }
-                position += 1;
                 fits
             });
-            pane.active = active;
-            kept < before
+            pane.tabs.len() < before
         }
         restore::Node::Split(split) => {
             let mut dropped = false;
@@ -1063,13 +1066,13 @@ mod tests {
         activate_first_window(cx);
         started(&fixture, 1);
         open_file_now(cx, &note, false);
-        let note_view = markdown_views(cx)[0].clone();
+        let note_view = file_tab_preview_views(cx)[0].clone();
         assert_preview_reaches(cx, &note_view, 0.0);
         type_keys(cx, "pagedown");
         let note_line = top_line_of(cx, &note_view).unwrap();
         assert!(note_line > 1.0, "{note_line}");
         open_file_now(cx, &source, false);
-        let source_view = markdown_views(cx)[1].clone();
+        let source_view = file_tab_preview_views(cx)[1].clone();
         assert_preview_reaches(cx, &source_view, 0.0);
         type_keys(cx, "cmd-shift-v down down right");
         type_keys(cx, "cmd-k v");
@@ -1188,7 +1191,7 @@ mod tests {
             positions(cx),
             vec![((4, 3), 2.0), ((150, 6), 10.0), ((2, 9), 60.0)]
         );
-        let note_view = markdown_views(cx)[0].clone();
+        let note_view = file_tab_preview_views(cx)[0].clone();
         assert_preview_reaches(cx, &note_view, 41.0);
     }
 
@@ -1220,6 +1223,31 @@ mod tests {
         assert_eventually(cx, "the file was not read again", |cx| {
             cx.update(|cx| view.read(cx).text().as_deref() == Some("after\n"))
         });
+    }
+
+    // Summary: A restored file inside the folder of its window gets no watch of its own.
+    #[gpui::test]
+    fn launch_leaves_a_restored_file_inside_the_folder_to_its_watch(cx: &mut TestAppContext) {
+        // Arrange: A saved session whose window has a file tab of a file inside its folder.
+        let fixture = setup_with_script(cx, ECHO_SCRIPT);
+        let (_dir, root) = folder("proj");
+        let code = write_file(&root, "code.rs", "a\n");
+        put(
+            &fixture,
+            vec![Window {
+                folder: Some(root),
+                root: pane(vec![file(file_tab(&code))], 0),
+                focused: 0,
+            }],
+        );
+
+        // Act: Launch.
+        launch(cx, None, true);
+
+        // Assert: No tab has a watch.
+        assert!(with_workspace(cx, |workspace, _, _| no_tab_is_watched(
+            workspace
+        )));
     }
 
     // Summary: A restored side preview follows the file tab of its path: it is at the restored
@@ -1268,16 +1296,60 @@ mod tests {
         // Act: Scroll the source by 6 lines.
         scroll_lines(cx, 0, 6.0);
 
-        // Assert: The preview follows.
+        // Assert: The preview reaches line 46 (0-based).
         assert_preview_reaches(cx, &preview, 46.0);
+    }
+
+    // Summary: A restored side preview of a file tab that shows its Markdown preview is at the
+    // restored scroll of the source after loading.
+    #[gpui::test]
+    fn launch_puts_the_side_preview_of_a_previewing_tab_at_its_source_scroll(
+        cx: &mut TestAppContext,
+    ) {
+        // Arrange: A saved session with a file tab that shows its preview and whose source is
+        // scrolled to line 40 (0-based), and the side preview of its file.
+        let fixture = setup_with_script(cx, ECHO_SCRIPT);
+        let (_dir, root) = folder("proj");
+        let source = write_file(&root, "source.md", &paragraphs(200));
+        put(
+            &fixture,
+            vec![Window {
+                folder: Some(root.clone()),
+                root: columns(
+                    vec![0.5, 0.5],
+                    vec![
+                        pane(
+                            vec![file(FileTab {
+                                showing: Some(Showing::Preview),
+                                top_line: 40.0,
+                                ..file_tab(&source)
+                            })],
+                            0,
+                        ),
+                        pane(vec![side_preview(&source)], 0),
+                    ],
+                ),
+                focused: 0,
+            }],
+        );
+
+        // Act: Launch, and wait for the files.
+        launch(cx, None, true);
+        activate_first_window(cx);
+        wait_for_files_loaded(cx);
+        let preview = side_preview_views(cx)[0].clone();
+
+        // Assert: The side preview reaches line 40 (0-based).
+        assert_preview_reaches(cx, &preview, 40.0);
     }
 
     // Summary: Tabs and side previews of files that are gone do not come back, a pane left without
     // tabs gives its share to the others, and the selection moves to the tab before.
     #[gpui::test]
     fn launch_leaves_out_missing_files(cx: &mut TestAppContext) {
-        // Arrange: A saved session of three panes where the first holds only a missing file, and
-        // the second selects a missing file and holds the side preview of another.
+        // Arrange: A saved session of three panes where the first holds only a missing file, the
+        // second selects that file after two files that exist and holds its side preview, and the
+        // third holds a file that exists.
         let fixture = setup_with_script(cx, ECHO_SCRIPT);
         let (_dir, root) = folder("proj");
         let a = write_file(&root, "a.rs", "a\n");
@@ -1297,11 +1369,11 @@ mod tests {
                     pane(
                         vec![
                             file(file_tab(&a)),
+                            file(file_tab(&b)),
                             file(file_tab(&gone)),
                             side_preview(&gone),
-                            file(file_tab(&b)),
                         ],
-                        1,
+                        2,
                     ),
                     pane(vec![file(file_tab(&b))], 0),
                 ],
@@ -1319,7 +1391,7 @@ mod tests {
             vec![window(columns(
                 vec![0.375, 0.625],
                 vec![
-                    pane(vec![file(file_tab(&a)), file(file_tab(&b))], 0),
+                    pane(vec![file(file_tab(&a)), file(file_tab(&b))], 1),
                     pane(vec![file(file_tab(&b))], 0),
                 ],
             ))]
@@ -1395,7 +1467,7 @@ mod tests {
         let kept_behind = behind.clone();
         behind.push(file(file_tab(&b)));
         put(&fixture, vec![front.clone(), window(None, behind)]);
-        capture_warnings();
+        capture_warnings_of_this_thread();
 
         // Act: Launch.
         launch(cx, None, true);
@@ -1408,5 +1480,86 @@ mod tests {
             .collect();
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("128 file tabs"), "{warnings:?}");
+    }
+
+    // Summary: Saved tabs of files that are gone do not count toward the limit of file tabs, so
+    // they push out no tab of a file that exists, and no warning is logged.
+    #[gpui::test]
+    fn missing_file_tabs_do_not_count_toward_the_limit(cx: &mut TestAppContext) {
+        // Arrange: A window of 128 tabs of a missing file and one of a file that exists, and a
+        // window behind it with a tab of that file.
+        let fixture = setup_with_script(cx, ECHO_SCRIPT);
+        let (_dir, root) = folder("proj");
+        let a = write_file(&root, "a.rs", "a\n");
+        let window = |folder: Option<&Path>, tabs: Vec<Tab>, active: usize| Window {
+            folder: folder.map(Path::to_path_buf),
+            root: pane(tabs, active),
+            focused: 0,
+        };
+        let mut front = vec![file(file_tab(&root.join("gone.rs"))); 128];
+        front.push(file(file_tab(&a)));
+        put(
+            &fixture,
+            vec![
+                window(Some(&root), front, 128),
+                window(None, vec![file(file_tab(&a))], 0),
+            ],
+        );
+        capture_warnings_of_this_thread();
+
+        // Act: Launch.
+        launch(cx, None, true);
+
+        // Assert: Both windows hold the tab of the existing file, and nothing is warned about the
+        // session.
+        assert_eq!(
+            layout(cx),
+            vec![
+                window(Some(&root), vec![file(file_tab(&a))], 0),
+                window(None, vec![file(file_tab(&a))], 0),
+            ]
+        );
+        assert!(
+            !warnings()
+                .iter()
+                .any(|warning| warning.contains("saved session")),
+            "{:?}",
+            warnings()
+        );
+    }
+
+    // Summary: When the limit drops tabs before the selected one, the selection stays on the same
+    // tab.
+    #[test]
+    fn the_selection_stays_on_its_tab_when_the_limit_drops_an_earlier_one() {
+        // Arrange: A pane of a file tab and two terminals with the first terminal selected, and no
+        // room for file tabs.
+        let mut node = pane(
+            vec![
+                file(file_tab(Path::new("/p/a.rs"))),
+                terminal(Path::new("/p/first")),
+                terminal(Path::new("/p/second")),
+            ],
+            1,
+        );
+        let mut room = Room {
+            terminals: MAX_TERMINALS,
+            file_tabs_and_side_previews: 0,
+        };
+
+        // Act: Drop the tabs beyond the room.
+        drop_tabs_beyond(&mut node, &mut room);
+
+        // Assert: The terminals are left with the first one selected.
+        assert_eq!(
+            node,
+            pane(
+                vec![
+                    terminal(Path::new("/p/first")),
+                    terminal(Path::new("/p/second"))
+                ],
+                0
+            )
+        );
     }
 }
