@@ -237,7 +237,7 @@ pub(crate) fn snapshot(cx: &mut App) -> Option<restore::Session> {
         .iter()
         .filter_map(|handle| {
             handle
-                .update(cx, |workspace, _, cx| workspace.snapshot(cx))
+                .update(cx, |workspace, window, cx| workspace.snapshot(window, cx))
                 .ok()
         })
         .collect();
@@ -274,7 +274,10 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
-    use gpui::{Entity, TestAppContext};
+    use gpui::{
+        AnyWindowHandle, AppContext as _, DisplayId, Entity, Pixels, TestAppContext, WindowBounds,
+        point, px, size,
+    };
 
     use super::*;
     use crate::actions::request_quit;
@@ -282,7 +285,7 @@ mod tests {
     use markdown_view::MarkdownView;
     use restore::{Axis, Cursor, FileTab, Node, Pane, Session, Showing, Tab, Window};
     use ui::test_support::{assert_eventually, draw_frame};
-    use workspace::test_support::{OpeningFault, OpeningFaults};
+    use workspace::test_support::{OPENED_WINDOW_PLACEMENTS, OpeningFault, OpeningFaults};
     use workspace::{NewTab, SelectTab, SplitRight};
 
     fn session_file_of(fixture: &Fixture) -> PathBuf {
@@ -306,8 +309,13 @@ mod tests {
         cx.run_until_parked();
     }
 
+    fn without_bounds(mut windows: Vec<Window>) -> Vec<Window> {
+        windows.iter_mut().for_each(|window| window.bounds = None);
+        windows
+    }
+
     fn layout(cx: &mut TestAppContext) -> Vec<Window> {
-        cx.update(snapshot).expect("a layout").windows
+        without_bounds(cx.update(snapshot).expect("a layout").windows)
     }
 
     fn five_seconds_pass(cx: &mut TestAppContext) {
@@ -405,11 +413,12 @@ mod tests {
         assert!(ratios[0] < 0.45, "{ratios:?}");
         assert!((ratios[0] + ratios[1] - 1.0).abs() < 1e-4, "{ratios:?}");
         assert_eq!(
-            saved,
+            without_bounds(saved.windows),
             Session {
                 windows: vec![
                     Window {
                         folder: Some(a),
+                        bounds: None,
                         root: Node::Split(restore::Split {
                             axis: Axis::Horizontal,
                             ratios,
@@ -422,11 +431,13 @@ mod tests {
                     },
                     Window {
                         folder: Some(b),
+                        bounds: None,
                         root: pane(vec![terminal(&d[3])], 0),
                         focused: 0,
                     },
                 ],
             }
+            .windows
         );
     }
 
@@ -481,6 +492,7 @@ mod tests {
         let windows = vec![
             Window {
                 folder: Some(a),
+                bounds: None,
                 root: Node::Split(restore::Split {
                     axis: Axis::Vertical,
                     ratios: vec![0.3, 0.7],
@@ -493,6 +505,7 @@ mod tests {
             },
             Window {
                 folder: None,
+                bounds: None,
                 root: pane(vec![terminal(&d[3])], 0),
                 focused: 0,
             },
@@ -520,6 +533,7 @@ mod tests {
         let (_dirs, d) = dirs(&["w", "x"]);
         let window = |folder: &Path, cwd: &Path| Window {
             folder: Some(folder.into()),
+            bounds: None,
             root: pane(vec![terminal(cwd)], 0),
             focused: 0,
         };
@@ -545,6 +559,7 @@ mod tests {
             &fixture,
             vec![Window {
                 folder: Some(a.clone()),
+                bounds: None,
                 root: pane(vec![terminal(&d[0])], 0),
                 focused: 0,
             }],
@@ -573,6 +588,7 @@ mod tests {
         assert!(!gone_dir_path.exists());
         let window = |folder: Option<&Path>| Window {
             folder: folder.map(Path::to_path_buf),
+            bounds: None,
             root: pane(vec![terminal(&gone.join("cwd"))], 0),
             focused: 0,
         };
@@ -692,6 +708,7 @@ mod tests {
             &fixture,
             vec![Window {
                 folder: Some(a),
+                bounds: None,
                 root: pane(vec![terminal(&d[0])], 0),
                 focused: 0,
             }],
@@ -726,6 +743,7 @@ mod tests {
             &fixture,
             vec![Window {
                 folder: Some(a),
+                bounds: None,
                 root: pane(vec![terminal(&d[0])], 0),
                 focused: 0,
             }],
@@ -750,6 +768,7 @@ mod tests {
     fn shell_window(folder: Option<&Path>, cwd: &Path) -> Window {
         Window {
             folder: folder.map(Path::to_path_buf),
+            bounds: None,
             root: pane(vec![terminal(cwd)], 0),
             focused: 0,
         }
@@ -927,6 +946,7 @@ mod tests {
         let tabs = |count: usize| pane(vec![terminal(&d[0]); count], 0);
         let split = |second: usize| Window {
             folder: None,
+            bounds: None,
             root: Node::Split(restore::Split {
                 axis: Axis::Horizontal,
                 ratios: vec![0.5, 0.5],
@@ -1141,6 +1161,7 @@ mod tests {
         let code = write_file(&outside, "code.rs", &numbered_lines(200));
         let windows = vec![Window {
             folder: Some(root.clone()),
+            bounds: None,
             root: columns(
                 vec![0.5, 0.5],
                 vec![
@@ -1207,6 +1228,7 @@ mod tests {
             &fixture,
             vec![Window {
                 folder: Some(root),
+                bounds: None,
                 root: pane(vec![file(file_tab(&code))], 0),
                 focused: 0,
             }],
@@ -1236,6 +1258,7 @@ mod tests {
             &fixture,
             vec![Window {
                 folder: Some(root),
+                bounds: None,
                 root: pane(vec![file(file_tab(&code))], 0),
                 focused: 0,
             }],
@@ -1264,6 +1287,7 @@ mod tests {
             &fixture,
             vec![Window {
                 folder: Some(root.clone()),
+                bounds: None,
                 root: columns(
                     vec![0.5, 0.5],
                     vec![
@@ -1320,6 +1344,7 @@ mod tests {
             &fixture,
             vec![Window {
                 folder: Some(root.clone()),
+                bounds: None,
                 root: columns(
                     vec![0.4, 0.3, 0.3],
                     vec![
@@ -1363,6 +1388,7 @@ mod tests {
             &fixture,
             vec![Window {
                 folder: Some(root.clone()),
+                bounds: None,
                 root: columns(
                     vec![0.5, 0.5],
                     vec![
@@ -1405,6 +1431,7 @@ mod tests {
         let gone = root.join("gone.md");
         let window = |root_node: Node| Window {
             folder: Some(root.clone()),
+            bounds: None,
             root: root_node,
             focused: 0,
         };
@@ -1527,6 +1554,7 @@ mod tests {
         let b = write_file(&root, "b.md", "b\n");
         let window = |folder: Option<&Path>, tabs: Vec<Tab>| Window {
             folder: folder.map(Path::to_path_buf),
+            bounds: None,
             root: pane(tabs, 0),
             focused: 0,
         };
@@ -1562,6 +1590,7 @@ mod tests {
         let a = write_file(&root, "a.rs", "a\n");
         let window = |folder: Option<&Path>, tabs: Vec<Tab>, active: usize| Window {
             folder: folder.map(Path::to_path_buf),
+            bounds: None,
             root: pane(tabs, active),
             focused: 0,
         };
@@ -1629,6 +1658,260 @@ mod tests {
                 ],
                 0
             )
+        );
+    }
+
+    fn test_display(cx: &mut TestAppContext) -> (String, DisplayId) {
+        cx.update(|cx| {
+            let display = cx.displays()[0].clone();
+            (display.uuid().unwrap().to_string(), display.id())
+        })
+    }
+
+    fn frame(x: f32, y: f32, width: f32, height: f32) -> gpui::Bounds<Pixels> {
+        gpui::Bounds::new(point(px(x), px(y)), size(px(width), px(height)))
+    }
+
+    fn saved_at(display: &str, frame: [f32; 4], fullscreen: bool) -> restore::Bounds {
+        let [x, y, width, height] = frame;
+        restore::Bounds {
+            display: display.to_owned(),
+            x,
+            y,
+            width,
+            height,
+            fullscreen,
+        }
+    }
+
+    fn placements() -> Vec<(Option<WindowBounds>, Option<DisplayId>)> {
+        OPENED_WINDOW_PLACEMENTS.with(|opened| opened.borrow().clone())
+    }
+
+    fn frame_and_fullscreen(cx: &mut TestAppContext) -> (gpui::Bounds<Pixels>, bool) {
+        with_workspace(cx, |_, window, _| (window.bounds(), window.is_fullscreen()))
+    }
+
+    fn resize(cx: &mut TestAppContext, window: AnyWindowHandle, width: f32, height: f32) {
+        cx.simulate_window_resize(window, size(px(width), px(height)));
+        cx.run_until_parked();
+    }
+
+    fn toggle_fullscreen(cx: &mut TestAppContext, window: AnyWindowHandle) {
+        cx.update_window(window, |_, window, _| window.toggle_fullscreen())
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    // Summary: A quit writes, for every window, the UUID of its display, its position and size, and
+    // whether it is fullscreen.
+    #[gpui::test]
+    fn quit_writes_the_bounds_of_every_window(cx: &mut TestAppContext) {
+        // Arrange: Two windows with folders, the first resized and the second made fullscreen.
+        let fixture = setup_with_script(cx, ECHO_SCRIPT);
+        let (_a_dir, a) = folder("a");
+        let (_b_dir, b) = folder("b");
+        open(cx, Some(&a));
+        open(cx, Some(&b));
+        let window_a: AnyWindowHandle = window_with_folder(cx, Some(&a)).into();
+        let window_b: AnyWindowHandle = window_with_folder(cx, Some(&b)).into();
+        resize(cx, window_a, 900.0, 600.0);
+        resize(cx, window_b, 700.0, 500.0);
+        toggle_fullscreen(cx, window_b);
+        let [origin_a, origin_b] = [window_a, window_b].map(|window| {
+            cx.update_window(window, |_, window, _| window.bounds().origin)
+                .unwrap()
+        });
+        let (display, _) = test_display(cx);
+        launch_saving(cx);
+
+        // Act: Quit.
+        cx.update(request_quit);
+        cx.run_until_parked();
+
+        // Assert: Each window has its bounds in the file.
+        let saved = restore::read(&session_file_of(&fixture)).unwrap();
+        let bounds_of = |folder: &Path| {
+            saved
+                .windows
+                .iter()
+                .find(|window| window.folder.as_deref() == Some(folder))
+                .and_then(|window| window.bounds.clone())
+        };
+        assert_eq!(
+            bounds_of(&a),
+            Some(saved_at(
+                &display,
+                [f32::from(origin_a.x), f32::from(origin_a.y), 900.0, 600.0],
+                false
+            ))
+        );
+        assert_eq!(
+            bounds_of(&b),
+            Some(saved_at(
+                &display,
+                [f32::from(origin_b.x), f32::from(origin_b.y), 700.0, 500.0],
+                true
+            ))
+        );
+    }
+
+    // Summary: A launch opens a saved window on its display with the saved position and size.
+    #[gpui::test]
+    fn launch_restores_the_bounds(cx: &mut TestAppContext) {
+        // Arrange: A saved window whose frame lies in the test display.
+        let fixture = setup_with_script(cx, ECHO_SCRIPT);
+        let (_dirs, d) = dirs(&["w"]);
+        let (display, display_id) = test_display(cx);
+        let mut window = shell_window(None, &d[0]);
+        window.bounds = Some(saved_at(&display, [120.0, 64.0, 1280.0, 820.0], false));
+        put(&fixture, vec![window]);
+
+        // Act: Launch.
+        launch(cx, None, true);
+
+        // Assert: The window was asked for and opened at that frame on the display.
+        let expected = frame(120.0, 64.0, 1280.0, 820.0);
+        assert_eq!(
+            placements(),
+            [(Some(WindowBounds::Windowed(expected)), Some(display_id))]
+        );
+        assert_eq!(frame_and_fullscreen(cx), (expected, false));
+    }
+
+    // Summary: A launch opens a window that was fullscreen in fullscreen, with its saved frame.
+    #[gpui::test]
+    fn launch_restores_a_fullscreen_window(cx: &mut TestAppContext) {
+        // Arrange: A saved fullscreen window.
+        let fixture = setup_with_script(cx, ECHO_SCRIPT);
+        let (_dirs, d) = dirs(&["w"]);
+        let (display, display_id) = test_display(cx);
+        let mut window = shell_window(None, &d[0]);
+        window.bounds = Some(saved_at(&display, [120.0, 64.0, 1280.0, 820.0], true));
+        put(&fixture, vec![window]);
+
+        // Act: Launch.
+        launch(cx, None, true);
+
+        // Assert: The window was asked for as fullscreen and is fullscreen.
+        let expected = frame(120.0, 64.0, 1280.0, 820.0);
+        assert_eq!(
+            placements(),
+            [(Some(WindowBounds::Fullscreen(expected)), Some(display_id))]
+        );
+        assert!(frame_and_fullscreen(cx).1);
+    }
+
+    // Summary: A saved frame that reaches past the display is moved and shrunk into it.
+    #[gpui::test]
+    fn launch_fits_a_frame_into_the_display(cx: &mut TestAppContext) {
+        // Arrange: A saved window that is too wide and reaches past the bottom.
+        let fixture = setup_with_script(cx, ECHO_SCRIPT);
+        let (_dirs, d) = dirs(&["w"]);
+        let (display, display_id) = test_display(cx);
+        let mut window = shell_window(None, &d[0]);
+        window.bounds = Some(saved_at(&display, [300.0, 900.0, 2400.0, 600.0], false));
+        put(&fixture, vec![window]);
+
+        // Act: Launch.
+        launch(cx, None, true);
+
+        // Assert: The window opened inside the display of 1920 by 1080.
+        let expected = frame(0.0, 480.0, 1920.0, 600.0);
+        assert_eq!(
+            placements(),
+            [(Some(WindowBounds::Windowed(expected)), Some(display_id))]
+        );
+        assert_eq!(frame_and_fullscreen(cx), (expected, false));
+    }
+
+    // Summary: A window with an unknown display, without bounds, or with an empty frame opens at the
+    // default place, and its tabs still come back.
+    #[gpui::test]
+    fn unusable_bounds_open_at_the_default_place(cx: &mut TestAppContext) {
+        // Arrange: A saved session of four such windows.
+        let fixture = setup_with_script(cx, ECHO_SCRIPT);
+        let (_dirs, d) = dirs(&["w", "x", "y", "z"]);
+        let (display, _) = test_display(cx);
+        let bounds = [
+            Some(saved_at(
+                "6F1A0C52-2B7E-4D0C-9E8A-3B1D2C4E5F60",
+                [120.0, 64.0, 800.0, 600.0],
+                true,
+            )),
+            None,
+            Some(saved_at(&display, [120.0, 64.0, 0.0, 600.0], false)),
+            Some(saved_at(&display, [120.0, 64.0, 800.0, -1.0], false)),
+        ];
+        let windows: Vec<_> = bounds
+            .into_iter()
+            .zip(&d)
+            .map(|(bounds, dir)| Window {
+                bounds,
+                ..shell_window(None, dir)
+            })
+            .collect();
+        put(&fixture, windows.clone());
+
+        // Act: Launch.
+        launch(cx, None, true);
+
+        // Assert: No window was given a place, and every window holds its tab.
+        assert_eq!(placements(), [(None, None); 4]);
+        assert_eq!(layout(cx), without_bounds(windows));
+    }
+
+    // Summary: After a restore, the session is written within 5 seconds of a resize or of entering
+    // fullscreen, and not while nothing changes.
+    #[gpui::test]
+    fn changes_of_the_bounds_are_written(cx: &mut TestAppContext) {
+        // Arrange: A restored window.
+        let fixture = setup_with_script(cx, ECHO_SCRIPT);
+        let (_dirs, d) = dirs(&["w"]);
+        let (display, _) = test_display(cx);
+        let mut window = shell_window(None, &d[0]);
+        window.bounds = Some(saved_at(&display, [120.0, 64.0, 1280.0, 820.0], false));
+        put(&fixture, vec![window]);
+        launch(cx, None, true);
+        let handle: AnyWindowHandle = workspace_handle(cx).into();
+        let written = |fixture: &Fixture| {
+            restore::read(&session_file_of(fixture)).unwrap().windows[0]
+                .bounds
+                .clone()
+        };
+
+        // Act: Let 5 seconds pass with no change.
+        five_seconds_pass(cx);
+
+        // Assert: Nothing was written.
+        assert_eq!(writes(cx), 0);
+
+        // Act: Resize the window, and let 5 seconds pass.
+        resize(cx, handle, 900.0, 600.0);
+        five_seconds_pass(cx);
+
+        // Assert: The new size was written once.
+        assert_eq!(writes(cx), 1);
+        assert_eq!(
+            written(&fixture),
+            Some(saved_at(&display, [120.0, 64.0, 900.0, 600.0], false))
+        );
+
+        // Act: Let 5 seconds pass with no change.
+        five_seconds_pass(cx);
+
+        // Assert: Nothing was written.
+        assert_eq!(writes(cx), 1);
+
+        // Act: Enter fullscreen, and let 5 seconds pass.
+        toggle_fullscreen(cx, handle);
+        five_seconds_pass(cx);
+
+        // Assert: The fullscreen state was written.
+        assert_eq!(writes(cx), 2);
+        assert_eq!(
+            written(&fixture),
+            Some(saved_at(&display, [120.0, 64.0, 900.0, 600.0], true))
         );
     }
 }

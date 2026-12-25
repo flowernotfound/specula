@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use file_view::SavedPosition;
-use gpui::{App, Context, Window};
+use gpui::{App, Bounds, Context, Pixels, Window, WindowBounds, WindowOptions, point, px, size};
 use highlight::Language;
 
 use crate::pane_tree::{Axis, Node, PaneId, PaneTree, Rect, Split};
@@ -283,15 +283,81 @@ fn sane_ratios(ratios: &[f32], children: usize) -> (Vec<f32>, bool) {
     }
 }
 
+/// Makes `options` open the window where `saved` says, moved and shrunk into the visible area of
+/// its display. Leaves `options` as they are when that display is not connected or `saved` holds no
+/// usable frame.
+pub(super) fn place_window(options: &mut WindowOptions, saved: &restore::Bounds, cx: &App) {
+    let Some(display) = cx.displays().into_iter().find(|display| {
+        display
+            .uuid()
+            .is_ok_and(|uuid| uuid.to_string() == saved.display)
+    }) else {
+        return;
+    };
+    let Some(frame) = saved_frame(saved) else {
+        return;
+    };
+    let frame = fit(frame, display.visible_bounds());
+    options.display_id = Some(display.id());
+    options.window_bounds = Some(if saved.fullscreen {
+        WindowBounds::Fullscreen(frame)
+    } else {
+        WindowBounds::Windowed(frame)
+    });
+}
+
+fn saved_frame(saved: &restore::Bounds) -> Option<Bounds<Pixels>> {
+    let placed = saved.x.is_finite() && saved.y.is_finite();
+    let sized = [saved.width, saved.height]
+        .iter()
+        .all(|side| side.is_finite() && *side > 0.0);
+    (placed && sized).then(|| {
+        Bounds::new(
+            point(px(saved.x), px(saved.y)),
+            size(px(saved.width), px(saved.height)),
+        )
+    })
+}
+
+fn fit(saved: Bounds<Pixels>, visible: Bounds<Pixels>) -> Bounds<Pixels> {
+    let width = saved.size.width.min(visible.size.width);
+    let height = saved.size.height.min(visible.size.height);
+    let x = saved
+        .origin
+        .x
+        .min(visible.right() - width)
+        .max(visible.left());
+    let y = saved
+        .origin
+        .y
+        .min(visible.bottom() - height)
+        .max(visible.top());
+    Bounds::new(point(x, y), size(width, height))
+}
+
+fn saved_bounds(window: &Window, cx: &App) -> Option<restore::Bounds> {
+    let display = window.display(cx)?.uuid().ok()?.to_string();
+    let frame = window.window_bounds().get_bounds();
+    Some(restore::Bounds {
+        display,
+        x: f32::from(frame.origin.x),
+        y: f32::from(frame.origin.y),
+        width: f32::from(frame.size.width),
+        height: f32::from(frame.size.height),
+        fullscreen: window.is_fullscreen(),
+    })
+}
+
 impl Workspace {
     /// The layout to save, with the directory each shell is in now and the position of each file.
     /// Tabs of terminals that failed to start are left out, and so are panes with no tab left.
-    pub fn snapshot(&self, cx: &mut App) -> restore::Window {
+    pub fn snapshot(&self, window: &Window, cx: &mut App) -> restore::Window {
         let mut counted = 0;
         let mut focused = None;
         let root = self.snapshot_node(self.panes.tree().root(), &mut counted, &mut focused, cx);
         restore::Window {
             folder: self.folder.clone(),
+            bounds: saved_bounds(window, cx),
             root: root.unwrap_or(restore::Node::Pane(restore::Pane {
                 tabs: Vec::new(),
                 active: 0,
@@ -429,6 +495,7 @@ mod tests {
     fn window(root: restore::Node, focused: usize) -> restore::Window {
         restore::Window {
             folder: None,
+            bounds: None,
             root,
             focused,
         }
@@ -680,6 +747,102 @@ mod tests {
         );
     }
 
+    fn frame(x: f32, y: f32, width: f32, height: f32) -> Bounds<Pixels> {
+        Bounds::new(point(px(x), px(y)), size(px(width), px(height)))
+    }
+
+    // Summary: A frame is moved and shrunk only as far as it takes to lie in the visible area.
+    #[test]
+    fn fit_keeps_a_frame_in_the_visible_area() {
+        let screen = frame(0.0, 0.0, 1920.0, 1080.0);
+        let below_menu_bar = frame(0.0, 25.0, 1920.0, 1000.0);
+        let cases = [
+            (
+                "inside",
+                screen,
+                frame(100.0, 50.0, 800.0, 600.0),
+                frame(100.0, 50.0, 800.0, 600.0),
+            ),
+            (
+                "past the bottom right",
+                screen,
+                frame(1500.0, 900.0, 800.0, 600.0),
+                frame(1120.0, 480.0, 800.0, 600.0),
+            ),
+            (
+                "past the top left",
+                screen,
+                frame(-300.0, -40.0, 800.0, 600.0),
+                frame(0.0, 0.0, 800.0, 600.0),
+            ),
+            (
+                "larger than the area",
+                screen,
+                frame(100.0, 50.0, 2500.0, 1400.0),
+                frame(0.0, 0.0, 1920.0, 1080.0),
+            ),
+            (
+                "above an area that does not start at 0",
+                below_menu_bar,
+                frame(100.0, 0.0, 800.0, 600.0),
+                frame(100.0, 25.0, 800.0, 600.0),
+            ),
+            (
+                "below an area that does not start at 0",
+                below_menu_bar,
+                frame(100.0, 900.0, 800.0, 600.0),
+                frame(100.0, 425.0, 800.0, 600.0),
+            ),
+            (
+                "taller than an area that does not start at 0",
+                below_menu_bar,
+                frame(100.0, 0.0, 800.0, 1080.0),
+                frame(100.0, 25.0, 800.0, 1000.0),
+            ),
+        ];
+
+        for (name, visible, saved, expected) in cases {
+            // Act: Fit the frame.
+            let fitted = fit(saved, visible);
+
+            // Assert: It is the expected frame.
+            assert_eq!(fitted, expected, "{name}");
+        }
+    }
+
+    // Summary: Saved values give no frame when a side is not a positive finite number or the
+    // position is not finite.
+    #[test]
+    fn saved_values_that_are_no_frame_are_refused() {
+        let cases = [
+            ("zero width", [10.0, 10.0, 0.0, 600.0]),
+            ("zero height", [10.0, 10.0, 800.0, 0.0]),
+            ("negative width", [10.0, 10.0, -800.0, 600.0]),
+            ("infinite height", [10.0, 10.0, 800.0, f32::INFINITY]),
+            ("width that is no number", [10.0, 10.0, f32::NAN, 600.0]),
+            ("infinite x", [f32::INFINITY, 10.0, 800.0, 600.0]),
+            ("y that is no number", [10.0, f32::NAN, 800.0, 600.0]),
+        ];
+
+        for (name, [x, y, width, height]) in cases {
+            // Arrange: Saved bounds with those values.
+            let saved = restore::Bounds {
+                display: String::new(),
+                x,
+                y,
+                width,
+                height,
+                fullscreen: false,
+            };
+
+            // Act: Take their frame.
+            let taken = saved_frame(&saved);
+
+            // Assert: There is none.
+            assert_eq!(taken, None, "{name}");
+        }
+    }
+
     fn fail_the_tabs_of(cx: &mut TestAppContext, pane: PaneId) {
         with_workspace(cx, |workspace, _, _| {
             for tab in &mut workspace.panes.get_mut(pane).unwrap().tabs {
@@ -707,7 +870,7 @@ mod tests {
         fail_the_tabs_of(cx, side_pane);
 
         // Act: Take the snapshot.
-        let saved = with_workspace(cx, |workspace, _, cx| workspace.snapshot(cx));
+        let saved = with_workspace(cx, |workspace, window, cx| workspace.snapshot(window, cx));
 
         // Assert: Three panes remain with shares 1/2, 1/4 and 1/4.
         let restore::Node::Split(split) = &saved.root else {
