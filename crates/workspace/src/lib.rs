@@ -52,6 +52,7 @@ use watching::Watch;
 
 pub const DEFAULT_TITLE: &str = "Specula";
 pub use closing::RunningProcess;
+pub use title_bar::restart_to_update_label;
 
 const TITLE_BAR_HEIGHT_PX: f32 = 34.0;
 

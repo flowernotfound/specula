@@ -7,6 +7,8 @@ use settings::{Language, Setting};
 
 pub struct Texts {
     pub close_notice: &'static str,
+    /// The name of the button that closes a toast.
+    pub close_toast: &'static str,
 
     pub find_placeholder: &'static str,
     pub find_no_result: &'static str,
@@ -55,6 +57,7 @@ impl Texts {
 
 const EN: Texts = Texts {
     close_notice: "Close",
+    close_toast: "Close",
 
     find_placeholder: "Find",
     find_no_result: "No results",
@@ -89,6 +92,7 @@ const EN: Texts = Texts {
 
 const JA: Texts = Texts {
     close_notice: "閉じる",
+    close_toast: "閉じる",
 
     find_placeholder: "検索",
     find_no_result: "結果なし",

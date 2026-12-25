@@ -187,6 +187,30 @@ pub(crate) const DIALOGS_JA: DialogTexts = DialogTexts {
     restart_failed: |reason| format!("再起動できませんでした：{reason}"),
 };
 
+/// The sentences of the toasts that the application shows.
+pub(crate) struct ToastTexts {
+    /// Takes the version that is ready.
+    pub update_ready: fn(&str) -> String,
+    pub release_notes: &'static str,
+}
+
+pub(crate) fn toasts(cx: &App) -> &'static ToastTexts {
+    match ui::settings::language(cx) {
+        Language::En => &TOASTS_EN,
+        Language::Ja => &TOASTS_JA,
+    }
+}
+
+const TOASTS_EN: ToastTexts = ToastTexts {
+    update_ready: |version| format!("Specula {version} is ready to install"),
+    release_notes: "Release notes",
+};
+
+const TOASTS_JA: ToastTexts = ToastTexts {
+    update_ready: |version| format!("Specula {version} の準備ができました"),
+    release_notes: "リリースノート",
+};
+
 pub fn menu_for(language: Language) -> &'static MenuTexts {
     match language {
         Language::En => &EN,

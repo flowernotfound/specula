@@ -62,6 +62,11 @@ pub(crate) fn window_options(folder: Option<&Path>) -> WindowOptions {
     }
 }
 
+/// The label of the button that restarts into an installed update.
+pub fn restart_to_update_label(cx: &App) -> &'static str {
+    texts(cx).update_restart
+}
+
 enum UpdateClick {
     OpenNotes(String),
     Restart,
@@ -427,6 +432,7 @@ mod tests {
             ui::update::set_state(
                 UpdateState::Ready {
                     version: "0.1.0".to_owned(),
+                    notes_url: "https://example.test/notes/0.1.0".to_owned(),
                 },
                 cx,
             )
@@ -456,6 +462,7 @@ mod tests {
             (
                 UpdateState::Ready {
                     version: "0.1.0".to_owned(),
+                    notes_url: "https://example.test/notes/0.1.0".to_owned(),
                 },
                 true,
             ),

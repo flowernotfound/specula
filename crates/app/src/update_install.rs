@@ -18,14 +18,16 @@ use specula_http::MaxBodyBytes;
 use update::{Release, Version};
 
 use crate::actions::request_quit_then;
-use crate::texts::dialogs;
+use crate::texts::{dialogs, toasts};
 use ui::notice::show_notice;
+use ui::toast::{Toast, ToastButton, ToastId};
 use ui::update::{UpdateState, set_state, state};
-use workspace::DEFAULT_TITLE;
+use workspace::{DEFAULT_TITLE, RestartToUpdate, restart_to_update_label};
 
 const MAX_DMG_BYTES: u64 = 200 * 1024 * 1024;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const DMG_NAME: &str = "Specula.dmg";
+const READY_TOAST: ToastId = ToastId("update-ready");
 const RESTARTER_SCRIPT: &str =
     r#"while kill -0 "$1" 2>/dev/null; do sleep 0.1; done; exec open "$2""#;
 
@@ -139,7 +141,10 @@ pub(crate) fn offer(release: Release, cx: &mut App) {
     cx.spawn(async move |cx| {
         let result = fetch_and_install(client, hooks, release, target, executor).await;
         cx.update(|cx| match result {
-            Ok(()) => set_state(UpdateState::Ready { version }, cx),
+            Ok(()) => {
+                show_ready_toast(&version, notes_url.clone(), cx);
+                set_state(UpdateState::Ready { version, notes_url }, cx);
+            }
             Err(error) => {
                 log::warn!("could not install the update {version}: {error}");
                 cx.default_global::<FailedInstall>().0 = Some(failed_version);
@@ -148,6 +153,22 @@ pub(crate) fn offer(release: Release, cx: &mut App) {
         });
     })
     .detach();
+}
+
+fn show_ready_toast(version: &str, notes_url: String, cx: &mut App) {
+    let texts = toasts(cx);
+    let restart = ToastButton::primary(restart_to_update_label(cx), |window, cx| {
+        window.dispatch_action(Box::new(RestartToUpdate), cx)
+    });
+    let release_notes = ToastButton::new(texts.release_notes, move |_, cx| cx.open_url(&notes_url));
+    ui::toast::show(
+        Toast {
+            id: READY_TOAST,
+            message: (texts.update_ready)(version).into(),
+            buttons: vec![restart, release_notes],
+        },
+        cx,
+    );
 }
 
 async fn fetch_and_install(
@@ -230,14 +251,18 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    use gpui::TestAppContext;
     use gpui::http_client::{FakeHttpClient, RequestTimeout, Response};
+    use gpui::{Modifiers, TestAppContext, VisualTestContext};
+    use ui::settings::Language;
+    use ui::test_support::{assert_eventually, draw, draw_frame, is_drawn, use_language};
 
     use super::*;
     use crate::actions::request_quit;
-    use crate::test_support::{dispatch, open_active_window, open_viewer_window, setup};
+    use crate::test_support::{
+        Fixture, dispatch, focused_terminal_has_focus, open, open_active_window,
+        open_viewer_window, setup, setup_with_script, type_keys,
+    };
     use crate::update_check::{check_from_menu_with, start_auto_check_with};
-    use workspace::RestartToUpdate;
     use workspace::test_support::edit_file_tab;
 
     const THIS_VERSION: &str = "0.0.9";
@@ -432,6 +457,7 @@ mod tests {
     fn ready(version: &str) -> UpdateState {
         UpdateState::Ready {
             version: version.to_owned(),
+            notes_url: format!("https://example.test/notes/{version}"),
         }
     }
 
@@ -954,5 +980,271 @@ mod tests {
         std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o755))
             .unwrap();
+    }
+
+    const TOAST: &str = "toast-update-ready";
+    const RESTART_BUTTON: &str = "toast-update-ready-button:Restart to update";
+    const NOTES_BUTTON: &str = "toast-update-ready-button:Release notes";
+    const CLOSE_BUTTON: &str = "toast-update-ready-close";
+    const RECORD_INPUT_SCRIPT: &str = r#"stty raw -echo; echo ready >> "$LOG"; exec cat >> "$LOG""#;
+
+    fn visual(cx: &mut TestAppContext, window: usize) -> &mut VisualTestContext {
+        let handle = cx.windows()[window];
+        let visual = VisualTestContext::from_window(handle, cx).into_mut();
+        draw(visual);
+        visual
+    }
+
+    fn drawn_in(cx: &mut TestAppContext, window: usize, selector: &str) -> bool {
+        is_drawn(visual(cx, window), selector.to_owned())
+    }
+
+    fn click_in(cx: &mut TestAppContext, window: usize, selector: &'static str) {
+        let visual = visual(cx, window);
+        let center = visual.debug_bounds(selector).unwrap().center();
+        visual.simulate_click(center, Modifiers::none());
+        visual.run_until_parked();
+    }
+
+    fn open_two_windows_with_an_update_ready(cx: &mut TestAppContext) -> (Fixture, Arc<Fake>) {
+        let fixture = setup(cx);
+        open(cx, None);
+        open_active_window(cx, None);
+        let fake = Fake::new();
+        install_fake(cx, &fake, Some(TARGET));
+        start_auto(cx);
+        assert_eq!(update_state(cx), ready("0.1.0"));
+        (fixture, fake)
+    }
+
+    fn assert_every_window_draws_the_ready_toast(
+        cx: &mut TestAppContext,
+        language: Language,
+        labels: [&str; 3],
+    ) {
+        let _fixture = setup(cx);
+        open(cx, None);
+        open_active_window(cx, None);
+        cx.update(|cx| use_language(cx, language));
+        let fake = Fake::new();
+        install_fake(cx, &fake, Some(TARGET));
+
+        start_auto(cx);
+
+        let [message, restart, notes] = labels;
+        for window in 0..2 {
+            for selector in [
+                format!("{TOAST}-message:{message}"),
+                format!("{TOAST}-button:{restart}"),
+                format!("{TOAST}-button:{notes}"),
+                CLOSE_BUTTON.to_owned(),
+            ] {
+                assert!(drawn_in(cx, window, &selector), "{window}: {selector}");
+            }
+        }
+    }
+
+    // Summary: Once the update is installed, every window draws a toast with the version, the two
+    // buttons and the close button.
+    #[gpui::test]
+    fn a_ready_update_shows_a_toast_in_every_window(cx: &mut TestAppContext) {
+        // Act & Assert: The English toast.
+        assert_every_window_draws_the_ready_toast(
+            cx,
+            Language::En,
+            [
+                "Specula 0.1.0 is ready to install",
+                "Restart to update",
+                "Release notes",
+            ],
+        );
+    }
+
+    // Summary: The message and the buttons of the toast are Japanese when the language is Japanese.
+    #[gpui::test]
+    fn the_ready_toast_follows_the_language(cx: &mut TestAppContext) {
+        // Act & Assert: The Japanese toast.
+        assert_every_window_draws_the_ready_toast(
+            cx,
+            Language::Ja,
+            [
+                "Specula 0.1.0 の準備ができました",
+                "再起動して更新",
+                "リリースノート",
+            ],
+        );
+    }
+
+    // Summary: The restart button of the toast starts the helper, quits, and removes the toast from
+    // every window.
+    #[gpui::test]
+    fn the_restart_button_of_the_toast_restarts(cx: &mut TestAppContext) {
+        // Arrange: Two windows showing the toast.
+        let (_fixture, fake) = open_two_windows_with_an_update_ready(cx);
+
+        // Act: Press the button in the second window.
+        click_in(cx, 1, RESTART_BUTTON);
+
+        // Assert: One helper was started, the app quit once, and no URL was opened.
+        assert_eq!(
+            *fake.restarts.lock().unwrap(),
+            [(std::process::id(), PathBuf::from(TARGET))]
+        );
+        assert_eq!(fake.quits.load(Ordering::SeqCst), 1);
+        assert_eq!(cx.opened_url(), None);
+
+        // Assert: Neither window draws the toast.
+        assert!(!drawn_in(cx, 0, TOAST));
+        assert!(!drawn_in(cx, 1, TOAST));
+    }
+
+    // Summary: The release-notes button opens the notes of the installed release and removes the
+    // toast from every window, without restarting.
+    #[gpui::test]
+    fn the_release_notes_button_of_the_toast_opens_the_notes(cx: &mut TestAppContext) {
+        // Arrange: Two windows showing the toast.
+        let (_fixture, fake) = open_two_windows_with_an_update_ready(cx);
+        assert_eq!(cx.opened_url(), None);
+
+        // Act: Press the button.
+        click_in(cx, 0, NOTES_BUTTON);
+
+        // Assert: The notes URL was opened, and no helper was started.
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("https://example.test/notes/0.1.0")
+        );
+        assert!(fake.restarts.lock().unwrap().is_empty());
+
+        // Assert: Neither window draws the toast.
+        assert!(!drawn_in(cx, 0, TOAST));
+        assert!(!drawn_in(cx, 1, TOAST));
+    }
+
+    // Summary: A window opened later draws the toast, and closing it in one window removes it from
+    // all of them while the title-bar button stays.
+    #[gpui::test]
+    fn closing_the_toast_removes_it_from_every_window(cx: &mut TestAppContext) {
+        // Arrange: Two windows showing the toast.
+        let (_fixture, fake) = open_two_windows_with_an_update_ready(cx);
+
+        // Act: Open a third window.
+        open(cx, None);
+
+        // Assert: All three windows draw the toast.
+        for window in 0..3 {
+            assert!(drawn_in(cx, window, TOAST), "{window}");
+        }
+
+        // Act: Press the close button in the second window.
+        click_in(cx, 1, CLOSE_BUTTON);
+
+        // Assert: No window draws the toast, and every window keeps the title-bar button.
+        for window in 0..3 {
+            assert!(!drawn_in(cx, window, TOAST), "{window}");
+            assert!(drawn_in(cx, window, "title-bar-update"), "{window}");
+        }
+
+        // Assert: Nothing was restarted or opened, and the state is still ready.
+        assert!(fake.restarts.lock().unwrap().is_empty());
+        assert_eq!(cx.opened_url(), None);
+        assert_eq!(update_state(cx), ready("0.1.0"));
+    }
+
+    // Summary: The toast takes no focus, so keys reach the focused terminal while it is up, after a
+    // click on its message and after it is closed.
+    #[gpui::test]
+    fn the_toast_leaves_focus_and_key_input_to_the_terminal(cx: &mut TestAppContext) {
+        // Arrange: A terminal that records its input, and a download that is held back.
+        let fixture = setup_with_script(cx, RECORD_INPUT_SCRIPT);
+        open_active_window(cx, None);
+        let log = || std::fs::read_to_string(&fixture.log).unwrap_or_default();
+        assert_eventually(cx, "the shell did not start", |_| log() == "ready\n");
+        draw_frame(cx);
+        assert!(focused_terminal_has_focus(cx));
+        let fake = Fake::new();
+        install_fake(cx, &fake, Some(TARGET));
+        let release_download = fake.hold_the_download();
+        start_auto(cx);
+
+        // Act: Finish the download, and type.
+        release_download.try_send(()).unwrap();
+        cx.run_until_parked();
+        assert!(drawn_in(cx, 0, TOAST));
+        type_keys(cx, "a");
+
+        // Assert: The terminal keeps the focus and receives the key.
+        assert!(focused_terminal_has_focus(cx));
+        assert_eventually(cx, "the key did not arrive", |_| log() == "ready\na");
+
+        // Act: Click the message of the toast, and type.
+        click_in(
+            cx,
+            0,
+            "toast-update-ready-message:Specula 0.1.0 is ready to install",
+        );
+        type_keys(cx, "b");
+
+        // Assert: The terminal keeps the focus and receives the key.
+        assert!(focused_terminal_has_focus(cx));
+        assert_eventually(cx, "the key did not arrive", |_| log() == "ready\nab");
+
+        // Act: Close the toast, and type.
+        click_in(cx, 0, CLOSE_BUTTON);
+        type_keys(cx, "c");
+
+        // Assert: The terminal keeps the focus and receives the key.
+        assert!(!drawn_in(cx, 0, TOAST));
+        assert!(focused_terminal_has_focus(cx));
+        assert_eventually(cx, "the key did not arrive", |_| log() == "ready\nabc");
+    }
+
+    // Summary: No toast is drawn while nothing was checked, while the release downloads, or after
+    // its install failed and it is only available.
+    #[gpui::test]
+    fn no_toast_before_the_update_is_ready(cx: &mut TestAppContext) {
+        // Arrange: A window, a download that is held back, and an install that fails.
+        let _fixture = setup(cx);
+        open_active_window(cx, None);
+        let fake = Fake::new();
+        install_fake(cx, &fake, Some(TARGET));
+        fake.install_ok.store(false, Ordering::SeqCst);
+        let release_download = fake.hold_the_download();
+
+        // Act & Assert: Idle.
+        assert_eq!(update_state(cx), UpdateState::Idle);
+        assert!(!drawn_in(cx, 0, TOAST));
+
+        // Act: Start the automatic check.
+        start_auto(cx);
+
+        // Assert: Downloading draws no toast.
+        assert_eq!(update_state(cx), downloading("0.1.0"));
+        assert!(!drawn_in(cx, 0, TOAST));
+
+        // Act: Let the download finish and the install fail.
+        release_download.try_send(()).unwrap();
+        cx.run_until_parked();
+
+        // Assert: Available draws no toast.
+        assert_eq!(update_state(cx), available("0.1.0"));
+        assert!(!drawn_in(cx, 0, TOAST));
+    }
+
+    // Summary: A build that cannot install the release draws no toast.
+    #[gpui::test]
+    fn no_toast_when_the_release_cannot_be_installed(cx: &mut TestAppContext) {
+        // Arrange: A window of a build that is not an .app.
+        let _fixture = setup(cx);
+        open_active_window(cx, None);
+        let fake = Fake::new();
+        install_fake(cx, &fake, None);
+
+        // Act: Check.
+        start_auto(cx);
+
+        // Assert: The release is available and no toast is drawn.
+        assert_eq!(update_state(cx), available("0.1.0"));
+        assert!(!drawn_in(cx, 0, TOAST));
     }
 }
