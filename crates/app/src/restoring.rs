@@ -12,6 +12,7 @@ use crate::opening::{
     begin_restore, end_restore, open_folder, open_restored_window, open_target,
     windows_front_to_back,
 };
+use crate::update_install::announce_update;
 use launch::args::Target;
 use workspace::Launch;
 
@@ -82,6 +83,9 @@ pub(crate) fn open_initial_windows(target: Option<Target>, persist: bool, cx: &m
             });
         })
         .detach();
+    }
+    if persist {
+        announce_update(cx);
     }
 }
 

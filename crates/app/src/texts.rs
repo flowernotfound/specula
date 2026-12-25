@@ -190,6 +190,8 @@ pub(crate) const DIALOGS_JA: DialogTexts = DialogTexts {
 pub(crate) struct ToastTexts {
     /// Takes the version that is ready.
     pub update_ready: fn(&str) -> String,
+    /// Takes the version that this launch was updated to.
+    pub updated: fn(&str) -> String,
     pub release_notes: &'static str,
 }
 
@@ -202,11 +204,13 @@ pub(crate) fn toasts(cx: &App) -> &'static ToastTexts {
 
 const TOASTS_EN: ToastTexts = ToastTexts {
     update_ready: |version| format!("Specula {version} is ready"),
+    updated: |version| format!("Updated to Specula {version}"),
     release_notes: "Release notes",
 };
 
 const TOASTS_JA: ToastTexts = ToastTexts {
     update_ready: |version| format!("Specula {version} の準備ができました"),
+    updated: |version| format!("Specula {version} に更新しました"),
     release_notes: "リリースノート",
 };
 

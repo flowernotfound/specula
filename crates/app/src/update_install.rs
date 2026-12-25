@@ -1,5 +1,5 @@
-//! Downloads a newer release, verifies its signature, swaps it in over the running .app, and
-//! restarts into it when the user asks.
+//! Downloads a newer release, verifies its signature, swaps it in over the running .app, restarts
+//! into it when the user asks, and tells the user about it on the next launch.
 
 use std::io;
 use std::os::unix::process::CommandExt as _;
@@ -15,19 +15,21 @@ use gpui::http_client::{
 use gpui::{App, BackgroundExecutor, Global, PromptLevel};
 use launch::app_bundle::current_executable;
 use specula_http::MaxBodyBytes;
-use update::{Release, Version};
+use update::{Release, Updated, Version};
 
 use crate::actions::request_quit_then;
 use crate::texts::{dialogs, toasts};
 use ui::notice::show_notice;
 use ui::toast::{Toast, ToastButton, ToastId};
 use ui::update::{UpdateState, set_state, state};
-use workspace::{DEFAULT_TITLE, RestartToUpdate, restart_to_update_label};
+use workspace::{DEFAULT_TITLE, Launch, RestartToUpdate, restart_to_update_label};
 
 const MAX_DMG_BYTES: u64 = 200 * 1024 * 1024;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const DMG_NAME: &str = "Specula.dmg";
 const READY_TOAST: ToastId = ToastId("update-ready");
+const UPDATED_TOAST: ToastId = ToastId("updated");
+const THIS_BUILD: &str = env!("CARGO_PKG_VERSION");
 const RESTARTER_SCRIPT: &str =
     r#"while kill -0 "$1" 2>/dev/null; do sleep 0.1; done; exec open "$2""#;
 
@@ -142,6 +144,7 @@ pub(crate) fn offer(release: Release, cx: &mut App) {
         let result = fetch_and_install(client, hooks, release, target, executor).await;
         cx.update(|cx| match result {
             Ok(()) => {
+                leave_marker(&version, &notes_url, cx);
                 show_ready_toast(&version, notes_url.clone(), cx);
                 set_state(UpdateState::Ready { version, notes_url }, cx);
             }
@@ -155,15 +158,73 @@ pub(crate) fn offer(release: Release, cx: &mut App) {
     .detach();
 }
 
+fn marker_path(cx: &App) -> Option<PathBuf> {
+    let home = cx.try_global::<Launch>()?.home.as_deref()?;
+    Some(update::updated_marker_path(home))
+}
+
+/// Records the installed version for the next launch. A failure is only logged.
+fn leave_marker(version: &str, notes_url: &str, cx: &App) {
+    let Some(path) = marker_path(cx) else {
+        return;
+    };
+    let updated = Updated {
+        version: version.to_owned(),
+        notes_url: notes_url.to_owned(),
+    };
+    if let Err(error) = update::write_updated_marker(&path, &updated) {
+        log::warn!("cannot write {}: {error}", path.display());
+    }
+}
+
+/// Removes the marker that an install left, and shows the toast about the update when the marker
+/// names the version of this build.
+pub(crate) fn announce_update(cx: &mut App) {
+    let Some(path) = marker_path(cx) else {
+        return;
+    };
+    let marker = update::read_updated_marker(&path);
+    if let Err(error) = &marker {
+        if error.kind() == io::ErrorKind::NotFound {
+            return;
+        }
+        log::warn!("ignoring {}: {error}", path.display());
+    }
+    if let Err(error) = std::fs::remove_file(&path) {
+        log::warn!("cannot remove {}: {error}", path.display());
+    }
+    if let Ok(updated) = marker
+        && updated.version == THIS_BUILD
+    {
+        show_updated_toast(updated, cx);
+    }
+}
+
+fn release_notes_button(notes_url: String) -> ToastButton {
+    ToastButton::new(
+        |cx| toasts(cx).release_notes,
+        move |_, cx| cx.open_url(&notes_url),
+    )
+}
+
+fn show_updated_toast(updated: Updated, cx: &mut App) {
+    let Updated { version, notes_url } = updated;
+    ui::toast::show(
+        Toast {
+            id: UPDATED_TOAST,
+            message: Box::new(move |cx| (toasts(cx).updated)(&version).into()),
+            buttons: vec![release_notes_button(notes_url)],
+        },
+        cx,
+    );
+}
+
 fn show_ready_toast(version: &str, notes_url: String, cx: &mut App) {
     let version = version.to_owned();
     let restart = ToastButton::primary(restart_to_update_label, |window, cx| {
         window.dispatch_action(Box::new(RestartToUpdate), cx)
     });
-    let release_notes = ToastButton::new(
-        |cx| toasts(cx).release_notes,
-        move |_, cx| cx.open_url(&notes_url),
-    );
+    let release_notes = release_notes_button(notes_url);
     ui::toast::show(
         Toast {
             id: READY_TOAST,
@@ -257,13 +318,16 @@ mod tests {
     use gpui::http_client::{FakeHttpClient, RequestTimeout, Response};
     use gpui::{Modifiers, TestAppContext, VisualTestContext};
     use ui::settings::Language;
-    use ui::test_support::{assert_eventually, draw, draw_frame, is_drawn, use_language};
+    use ui::test_support::{
+        assert_eventually, draw, draw_frame, is_drawn, use_language, use_restore_session,
+    };
 
     use super::*;
     use crate::actions::request_quit;
+    use crate::restoring::open_initial_windows;
     use crate::test_support::{
-        Fixture, dispatch, focused_terminal_has_focus, open, open_active_window,
-        open_viewer_window, setup, setup_with_script, type_keys,
+        Fixture, capture_warnings_of_this_thread, dispatch, focused_terminal_has_focus, open,
+        open_active_window, open_viewer_window, setup, setup_with_script, type_keys, warnings,
     };
     use crate::update_check::{check_from_menu_with, start_auto_check_with};
     use workspace::test_support::edit_file_tab;
@@ -1301,5 +1365,301 @@ mod tests {
         // Assert: The release is available and no toast is drawn.
         assert_eq!(update_state(cx), available("0.1.0"));
         assert!(!drawn_in(cx, 0, TOAST));
+    }
+
+    const UPDATED: &str = "toast-updated";
+    const UPDATED_NOTES_BUTTON: &str = "toast-updated-button:Release notes";
+    const MARKER_NOTES_URL: &str = "https://example.test/notes/marker";
+
+    fn marker_file(fixture: &Fixture) -> PathBuf {
+        fixture
+            .home
+            .path()
+            .join("Library/Application Support/specula/updated.json")
+    }
+
+    fn put_marker(fixture: &Fixture, content: &str) {
+        let path = marker_file(fixture);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+
+    fn marker_for(version: &str) -> String {
+        format!(r#"{{"version":"{version}","notes_url":"{MARKER_NOTES_URL}"}}"#)
+    }
+
+    fn launch(cx: &mut TestAppContext, persist: bool) {
+        cx.update(|cx| open_initial_windows(None, persist, cx));
+        cx.run_until_parked();
+    }
+
+    fn launch_two_windows_after_an_update(cx: &mut TestAppContext) -> Fixture {
+        let fixture = setup(cx);
+        put_marker(&fixture, &marker_for(env!("CARGO_PKG_VERSION")));
+        launch(cx, true);
+        open(cx, None);
+        fixture
+    }
+
+    // Summary: An installed update leaves the new version and its release notes in the marker.
+    #[gpui::test]
+    fn an_installed_update_leaves_a_marker(cx: &mut TestAppContext) {
+        // Arrange: Run from a writable .app.
+        let fixture = setup(cx);
+        open_active_window(cx, None);
+        let fake = Fake::new();
+        install_fake(cx, &fake, Some(TARGET));
+
+        // Act: Check.
+        start_auto(cx);
+
+        // Assert: The update is ready, and the marker holds its version and notes.
+        assert_eq!(update_state(cx), ready("0.1.0"));
+        assert_eq!(
+            std::fs::read_to_string(marker_file(&fixture)).unwrap(),
+            r#"{"version":"0.1.0","notes_url":"https://example.test/notes/0.1.0"}"#
+        );
+    }
+
+    // Summary: An install that fails leaves no marker.
+    #[gpui::test]
+    fn a_failed_install_leaves_no_marker(cx: &mut TestAppContext) {
+        // Arrange: An install that fails.
+        let fixture = setup(cx);
+        open_active_window(cx, None);
+        let fake = Fake::new();
+        install_fake(cx, &fake, Some(TARGET));
+        fake.install_ok.store(false, Ordering::SeqCst);
+
+        // Act: Check.
+        start_auto(cx);
+
+        // Assert: The install was tried, and there is no marker.
+        assert_eq!(fake.installs.lock().unwrap().len(), 1);
+        assert!(!marker_file(&fixture).exists());
+    }
+
+    // Summary: A marker that cannot be written is logged, and the update still gets ready with its
+    // toast.
+    #[gpui::test]
+    fn a_marker_that_cannot_be_written_does_not_stop_the_update(cx: &mut TestAppContext) {
+        // Arrange: A file where the directory of the marker would be.
+        let fixture = setup(cx);
+        open_active_window(cx, None);
+        let directory = marker_file(&fixture).parent().unwrap().to_owned();
+        std::fs::create_dir_all(directory.parent().unwrap()).unwrap();
+        std::fs::write(&directory, "in the way").unwrap();
+        let fake = Fake::new();
+        install_fake(cx, &fake, Some(TARGET));
+        capture_warnings_of_this_thread();
+
+        // Act: Check.
+        start_auto(cx);
+
+        // Assert: The update is ready with its toast, and the failed write was logged.
+        assert_eq!(update_state(cx), ready("0.1.0"));
+        assert!(drawn_in(cx, 0, TOAST));
+        assert_eq!(
+            warnings()
+                .iter()
+                .filter(|warning| warning.contains("updated.json"))
+                .count(),
+            1
+        );
+    }
+
+    fn assert_every_window_draws_the_updated_toast(
+        cx: &mut TestAppContext,
+        language: Language,
+        message: &str,
+        notes: &str,
+    ) {
+        let fixture = setup(cx);
+        cx.update(|cx| use_language(cx, language));
+        put_marker(&fixture, &marker_for(env!("CARGO_PKG_VERSION")));
+
+        launch(cx, true);
+        open(cx, None);
+
+        let version = env!("CARGO_PKG_VERSION");
+        for window in 0..2 {
+            for selector in [
+                format!("{UPDATED}-message:{}", message.replace("VERSION", version)),
+                format!("{UPDATED}-button:{notes}"),
+                format!("{UPDATED}-close"),
+            ] {
+                assert!(drawn_in(cx, window, &selector), "{window}: {selector}");
+            }
+        }
+        assert!(!marker_file(&fixture).exists());
+    }
+
+    // Summary: A launch of the version in the marker draws a toast with the version, the
+    // release-notes button and the close button in every window, and removes the marker.
+    #[gpui::test]
+    fn a_launch_after_an_update_shows_a_toast_in_every_window(cx: &mut TestAppContext) {
+        // Act & Assert: The English toast.
+        assert_every_window_draws_the_updated_toast(
+            cx,
+            Language::En,
+            "Updated to Specula VERSION",
+            "Release notes",
+        );
+    }
+
+    // Summary: The toast after an update is Japanese when the language is Japanese.
+    #[gpui::test]
+    fn the_updated_toast_follows_the_language(cx: &mut TestAppContext) {
+        // Act & Assert: The Japanese toast.
+        assert_every_window_draws_the_updated_toast(
+            cx,
+            Language::Ja,
+            "Specula VERSION に更新しました",
+            "リリースノート",
+        );
+    }
+
+    // Summary: With `restore_session` off, a launch after an update still shows the toast.
+    #[gpui::test]
+    fn the_updated_toast_does_not_depend_on_restoring_the_session(cx: &mut TestAppContext) {
+        // Arrange: A marker, and restoring switched off.
+        let fixture = setup(cx);
+        cx.update(|cx| use_restore_session(cx, false));
+        put_marker(&fixture, &marker_for(env!("CARGO_PKG_VERSION")));
+
+        // Act: Launch.
+        launch(cx, true);
+
+        // Assert: The toast is drawn.
+        assert!(drawn_in(cx, 0, UPDATED));
+    }
+
+    // Summary: A launch that restores saved windows draws the toast in each of them.
+    #[gpui::test]
+    fn the_updated_toast_is_in_every_restored_window(cx: &mut TestAppContext) {
+        // Arrange: A marker, and a session of two windows without folders.
+        let fixture = setup(cx);
+        let window = || restore::Window {
+            folder: None,
+            bounds: None,
+            root: restore::Node::Pane(restore::Pane {
+                tabs: Vec::new(),
+                active: 0,
+            }),
+            focused: 0,
+        };
+        let session = restore::Session {
+            windows: vec![window(), window()],
+        };
+        let home = fixture.home.path().canonicalize().unwrap();
+        restore::write(&restore::session_path(&home), &session).unwrap();
+        put_marker(&fixture, &marker_for(env!("CARGO_PKG_VERSION")));
+
+        // Act: Launch.
+        launch(cx, true);
+
+        // Assert: Both windows draw the toast.
+        assert_eq!(cx.windows().len(), 2);
+        for window in 0..2 {
+            assert!(drawn_in(cx, window, UPDATED), "{window}");
+        }
+    }
+
+    // Summary: The release-notes button of the toast after an update opens the URL of the marker
+    // and removes the toast from every window.
+    #[gpui::test]
+    fn the_release_notes_button_after_an_update_opens_the_notes(cx: &mut TestAppContext) {
+        // Arrange: Two windows showing the toast.
+        let _fixture = launch_two_windows_after_an_update(cx);
+        assert!(drawn_in(cx, 1, UPDATED));
+        assert_eq!(cx.opened_url(), None);
+
+        // Act: Press the button.
+        click_in(cx, 0, UPDATED_NOTES_BUTTON);
+
+        // Assert: The URL of the marker was opened, and neither window draws the toast.
+        assert_eq!(cx.opened_url().as_deref(), Some(MARKER_NOTES_URL));
+        assert!(!drawn_in(cx, 0, UPDATED));
+        assert!(!drawn_in(cx, 1, UPDATED));
+    }
+
+    fn assert_a_launch_removes_without_a_toast(
+        cx: &mut TestAppContext,
+        content: &str,
+        logged: usize,
+    ) {
+        let fixture = setup(cx);
+        put_marker(&fixture, content);
+        capture_warnings_of_this_thread();
+
+        launch(cx, true);
+
+        assert!(!drawn_in(cx, 0, UPDATED), "{content}");
+        assert!(!marker_file(&fixture).exists(), "{content}");
+        let about_the_marker = warnings()
+            .iter()
+            .filter(|warning| warning.contains("updated.json"))
+            .count();
+        assert_eq!(about_the_marker, logged, "{content}");
+    }
+
+    // Summary: A marker of an older version is removed without a toast.
+    #[gpui::test]
+    fn a_marker_of_an_older_version_shows_nothing(cx: &mut TestAppContext) {
+        // Act & Assert: A version below this build.
+        assert_a_launch_removes_without_a_toast(cx, &marker_for("0.0.1"), 0);
+    }
+
+    // Summary: A marker of a newer version is removed without a toast.
+    #[gpui::test]
+    fn a_marker_of_a_newer_version_shows_nothing(cx: &mut TestAppContext) {
+        // Act & Assert: A version above this build.
+        assert_a_launch_removes_without_a_toast(cx, &marker_for("999.0.0"), 0);
+    }
+
+    // Summary: A broken marker is logged and removed without a toast.
+    #[gpui::test]
+    fn a_broken_marker_shows_nothing(cx: &mut TestAppContext) {
+        // Act & Assert: A marker that is cut off.
+        assert_a_launch_removes_without_a_toast(cx, r#"{"version":"#, 1);
+    }
+
+    // Summary: Without a marker, a launch draws no toast and logs nothing about it.
+    #[gpui::test]
+    fn a_launch_without_a_marker_shows_nothing(cx: &mut TestAppContext) {
+        // Arrange: No marker.
+        let fixture = setup(cx);
+        capture_warnings_of_this_thread();
+
+        // Act: Launch.
+        launch(cx, true);
+
+        // Assert: No toast, no marker, and no warning about it.
+        assert!(!drawn_in(cx, 0, UPDATED));
+        assert!(!marker_file(&fixture).exists());
+        assert!(
+            !warnings()
+                .iter()
+                .any(|warning| warning.contains("updated.json"))
+        );
+    }
+
+    // Summary: A launch that does not persist leaves the marker as it is and draws no toast.
+    #[gpui::test]
+    fn a_launch_that_does_not_persist_leaves_the_marker(cx: &mut TestAppContext) {
+        // Arrange: A marker of this version.
+        let fixture = setup(cx);
+        let content = marker_for(env!("CARGO_PKG_VERSION"));
+        put_marker(&fixture, &content);
+
+        // Act: Launch without persisting.
+        launch(cx, false);
+
+        // Assert: No toast, and the marker is unchanged.
+        assert!(!drawn_in(cx, 0, UPDATED));
+        assert_eq!(
+            std::fs::read_to_string(marker_file(&fixture)).unwrap(),
+            content
+        );
     }
 }
