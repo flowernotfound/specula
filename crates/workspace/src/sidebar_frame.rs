@@ -13,7 +13,7 @@ use ui::theme::{Color, Theme};
 use ui::tooltip::TextTooltip;
 
 use super::texts::{Texts, texts};
-use super::{DIVIDER_GRAB_PX, DIVIDER_PX, MIN_PANE_WIDTH_PX, Workspace};
+use super::{DIVIDER_GRAB_PX, DIVIDER_PX, Launch, MIN_PANE_WIDTH_PX, Workspace};
 
 pub(super) const SIDEBAR_DEFAULT_WIDTH_PX: f32 = 240.0;
 const SIDEBAR_MIN_WIDTH_PX: f32 = 120.0;
@@ -103,6 +103,8 @@ impl Sidebar {
                 FileTreeEvent::Open { path, preview } => {
                     workspace.open_file(path.clone(), *preview, None, None, window, cx)
                 }
+                FileTreeEvent::Reveal { path } => workspace.reveal(path.clone(), cx),
+                FileTreeEvent::OpenTerminal { dir } => workspace.open_terminal(dir, window, cx),
             },
         );
         let search = cx.new(|cx| SearchPanel::new(folder, cx));
@@ -185,6 +187,17 @@ impl Workspace {
         sidebar.visible = true;
         sidebar.mode = SidebarMode::Files;
         self.focus_visible_tree(select_first, window, cx);
+    }
+
+    fn reveal(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let reveal = cx.global::<Launch>().reveal;
+        cx.background_executor()
+            .spawn(async move {
+                if let Err(error) = reveal(&path) {
+                    log::warn!("cannot show {} in Finder: {error}", path.display());
+                }
+            })
+            .detach();
     }
 
     pub(super) fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -354,7 +367,11 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
 
-    use gpui::{AppContext, Hsla, InputHandler, TestAppContext, VisualTestContext};
+    use gpui::{
+        AppContext, Hsla, InputHandler, Modifiers, MouseDownEvent, MouseUpEvent, TestAppContext,
+        VisualTestContext, point,
+    };
+    use tempfile::TempDir;
 
     use sidebar::search_panel::{Row, SearchState};
     use ui::test_support::{assert_eventually, draw_frame};
@@ -1547,5 +1564,134 @@ mod tests {
 
         // Assert: The results of searching for the confirmed Japanese word appear.
         assert_eq!(result_lines(cx, "jp.txt"), [1]);
+    }
+
+    fn right_click(cx: &mut TestAppContext, y: f32) {
+        let position = point(px(60.0), px(y));
+        send_mouse(
+            cx,
+            MouseDownEvent {
+                position,
+                modifiers: Modifiers::none(),
+                button: MouseButton::Right,
+                click_count: 1,
+                first_mouse: false,
+            },
+        );
+        send_mouse(
+            cx,
+            MouseUpEvent {
+                position,
+                modifiers: Modifiers::none(),
+                button: MouseButton::Right,
+                click_count: 1,
+            },
+        );
+    }
+
+    fn choose(cx: &mut TestAppContext, item: &'static str) {
+        let center = debug_bounds_of(cx, item).center();
+        click(cx, f32::from(center.x), f32::from(center.y), 1);
+    }
+
+    fn menu_window(cx: &mut TestAppContext) -> (Fixture, TempDir, PathBuf) {
+        let fixture = setup(cx);
+        let (dir, root) = project_with_entries();
+        open_active_window(cx, Some(&root));
+        assert_tree_rows(cx, &["sub/", "a.txt", "b.txt"]);
+        started(&fixture, 1);
+        (fixture, dir, root)
+    }
+
+    // Summary: "Reveal in Finder" passes the absolute path of the clicked entry.
+    #[gpui::test]
+    fn reveal_passes_the_path_of_the_entry(cx: &mut TestAppContext) {
+        // Arrange: Open a window on a folder.
+        let (_fixture, _dir, root) = menu_window(cx);
+
+        // Act: Choose the item on `a.txt`.
+        let row = row_of(cx, "a.txt");
+        right_click(cx, row_y(row));
+        choose(cx, "file-tree-menu-reveal");
+
+        // Assert: Only the path of `a.txt` is revealed.
+        assert_eq!(
+            REVEALED.with(|revealed| revealed.borrow().clone()),
+            [root.join("a.txt")]
+        );
+    }
+
+    // Summary: "Open in Terminal" on a folder adds a terminal in that folder to the focused pane,
+    // and it has the focus.
+    #[gpui::test]
+    fn open_in_terminal_on_a_folder_adds_a_tab_to_the_focused_pane(cx: &mut TestAppContext) {
+        // Arrange: Split to the right, which focuses the right pane.
+        let (fixture, _dir, root) = menu_window(cx);
+        let left = focused_pane_id(cx);
+        dispatch(cx, SplitRight);
+        let right = focused_pane_id(cx);
+        started(&fixture, 2);
+
+        // Act: Choose the item on `sub/`.
+        let row = row_of(cx, "sub/");
+        right_click(cx, row_y(row));
+        choose(cx, "file-tree-menu-open-terminal");
+
+        // Assert: The right pane gains the selected tab, its shell starts in `sub/` and it has the
+        // focus.
+        assert_eq!(tab_count(cx, left), 1);
+        assert_eq!(tab_count(cx, right), 2);
+        assert_eq!(active_tab(cx), 1);
+        assert_eq!(started(&fixture, 3)[2].1, root.join("sub"));
+        assert!(focused_terminal_has_focus(cx));
+    }
+
+    // Summary: "Open in Terminal" below the rows starts the shell in the root.
+    #[gpui::test]
+    fn open_in_terminal_on_empty_space_uses_the_root(cx: &mut TestAppContext) {
+        // Arrange: Open a window on a folder.
+        let (fixture, _dir, root) = menu_window(cx);
+
+        // Act: Choose the item below the rows.
+        right_click(cx, row_y(10));
+        choose(cx, "file-tree-menu-open-terminal");
+
+        // Assert: The shell starts in the root.
+        assert_eq!(started(&fixture, 2)[1].1, root);
+    }
+
+    // Summary: "Open in Terminal" on a file starts the shell in the folder of the file.
+    #[gpui::test]
+    fn open_in_terminal_on_a_file_uses_its_folder(cx: &mut TestAppContext) {
+        // Arrange: Open `sub/`.
+        let (fixture, _dir, root) = menu_window(cx);
+        let row = row_of(cx, "sub/");
+        click_tree_row(cx, row);
+        assert_tree_rows(cx, &["sub/", "  deep/", "  inner.txt", "a.txt", "b.txt"]);
+
+        // Act: Choose the item on `sub/inner.txt`.
+        let row = row_of(cx, "  inner.txt");
+        right_click(cx, row_y(row));
+        choose(cx, "file-tree-menu-open-terminal");
+
+        // Assert: The shell starts in `sub/`.
+        assert_eq!(started(&fixture, 2)[1].1, root.join("sub"));
+        assert!(focused_terminal_has_focus(cx));
+    }
+
+    // Summary: Closing the menu with Escape gives the focus back to the terminal.
+    #[gpui::test]
+    fn escape_from_the_tree_menu_returns_to_the_terminal(cx: &mut TestAppContext) {
+        // Arrange: Open the menu while the terminal has the focus.
+        let (_fixture, _dir, _root) = menu_window(cx);
+        assert!(focused_terminal_has_focus(cx));
+        right_click(cx, row_y(0));
+        assert!(!focused_terminal_has_focus(cx));
+
+        // Act: Press Escape.
+        type_keys(cx, "escape");
+
+        // Assert: The terminal has the focus again.
+        assert!(focused_terminal_has_focus(cx));
     }
 }

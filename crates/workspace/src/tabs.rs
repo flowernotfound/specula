@@ -367,12 +367,32 @@ impl Workspace {
     }
 
     pub(super) fn new_tab(&mut self, pane: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        let folder = self.folder.clone();
+        self.new_tab_in(pane, folder.as_deref(), window, cx);
+    }
+
+    pub(super) fn open_terminal(
+        &mut self,
+        dir: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.new_tab_in(self.panes.focused(), Some(dir), window, cx);
+    }
+
+    fn new_tab_in(
+        &mut self,
+        pane: PaneId,
+        dir: Option<&Path>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(rect) = self.layout(window, cx).pane(pane) else {
             return;
         };
         self.focus_pane(pane, window, cx);
         self.cancel_selection_drag_in(pane, cx);
-        let tab = start_tab_or_failure(self.folder.as_deref(), terminal_area(&rect), window, cx);
+        let tab = start_tab_or_failure(dir, terminal_area(&rect), window, cx);
         if let Some(pane) = self.panes.get_mut(pane) {
             pane.push_tab(tab);
         }

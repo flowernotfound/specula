@@ -11,7 +11,7 @@ use settings::{Language, ThemeName};
 use sidebar::{file_finder, file_tree, search_panel};
 use ui::settings::SettingsGlobal;
 use ui::shared_actions::{Copy, Cut, FindInFile, FindNext, FindPrevious, Paste, Save, SelectAll};
-use ui::{find_bar, notice, shared_actions, text_input};
+use ui::{context_menu, find_bar, notice, shared_actions, text_input};
 use workspace::{
     CloseTab, CloseWindow, DEFAULT_TITLE, FocusFileTree, FocusSearch, Minimize, NewTab, NextTab,
     OpenPreviewToSide, OpenSettings, PreviousTab, RestartToUpdate, RunningProcess, SplitDown,
@@ -43,6 +43,7 @@ pub struct SetLanguage(pub Language);
 
 pub fn register(cx: &mut App) {
     shared_actions::bind_keys(cx);
+    context_menu::bind_keys(cx);
     workspace::bind_keys(cx);
     search_panel::bind_keys(cx);
     file_finder::bind_keys(cx);
@@ -1081,5 +1082,32 @@ mod tests {
         assert_eventually(cx, "the condition was not met", |cx| {
             all_file_titles(cx) == ["config.toml"]
         });
+    }
+
+    // Summary: The registered keys include the ones of the context menu.
+    #[gpui::test]
+    fn registered_keys_close_the_context_menu_with_escape(cx: &mut TestAppContext) {
+        // Arrange: Register through the app and open the menu of the file tree.
+        let _fixture = setup(cx);
+        let (_dir, root) = project_with_entries();
+        open_active_window(cx, Some(&root));
+        assert_tree_rows(cx, &["sub/", "a.txt", "b.txt"]);
+        let position = gpui::point(gpui::px(60.0), gpui::px(row_y(0)));
+        send_mouse(
+            cx,
+            gpui::MouseDownEvent {
+                position,
+                button: gpui::MouseButton::Right,
+                click_count: 1,
+                ..Default::default()
+            },
+        );
+        assert!(!focused_terminal_has_focus(cx));
+
+        // Act: Press Escape.
+        type_keys(cx, "escape");
+
+        // Assert: The menu closed and the terminal has the focus again.
+        assert!(focused_terminal_has_focus(cx));
     }
 }

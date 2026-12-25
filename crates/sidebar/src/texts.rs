@@ -11,6 +11,10 @@ pub struct Texts {
 
     /// Shown in place of the entries of a folder that could not be read.
     pub tree_unreadable: &'static str,
+    pub tree_copy_path: &'static str,
+    pub tree_copy_relative_path: &'static str,
+    pub tree_reveal_in_finder: &'static str,
+    pub tree_open_in_terminal: &'static str,
 
     pub search_placeholder: &'static str,
     pub search_searching: &'static str,
@@ -44,6 +48,10 @@ pub(crate) const EN: Texts = Texts {
     finder_loading: "Loading the file list…",
 
     tree_unreadable: "Can't read",
+    tree_copy_path: "Copy Path",
+    tree_copy_relative_path: "Copy Relative Path",
+    tree_reveal_in_finder: "Reveal in Finder",
+    tree_open_in_terminal: "Open in Terminal",
 
     search_placeholder: "Search",
     search_searching: "Searching…",
@@ -66,6 +74,10 @@ pub(crate) const JA: Texts = Texts {
     finder_loading: "ファイルの一覧を読み込み中…",
 
     tree_unreadable: "読めません",
+    tree_copy_path: "パスをコピー",
+    tree_copy_relative_path: "相対パスをコピー",
+    tree_reveal_in_finder: "Finder で表示",
+    tree_open_in_terminal: "ターミナルで開く",
 
     search_placeholder: "検索",
     search_searching: "検索中…",

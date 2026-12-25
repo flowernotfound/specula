@@ -1,7 +1,8 @@
 //! Work of a single window (folder, panes, tabs, sidebar, and the confirmation when closing the
 //! window).
 
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use gpui::{
@@ -187,6 +188,8 @@ pub struct Launch {
     pub command: Command,
     pub home: Option<PathBuf>,
     pub perf: Option<Perf>,
+    /// Shows the path in the file manager. It can block.
+    pub reveal: fn(&Path) -> io::Result<()>,
 }
 
 impl Global for Launch {}

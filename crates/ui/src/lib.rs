@@ -2,6 +2,7 @@
 //! notices, and performance measurement.
 
 pub mod assets;
+pub mod context_menu;
 pub mod find_bar;
 pub mod input_frame;
 pub mod mono_font;
