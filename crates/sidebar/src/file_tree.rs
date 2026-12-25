@@ -121,10 +121,7 @@ impl Row {
     }
 
     pub fn name(&self) -> String {
-        self.path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default()
+        entry_name(&self.path)
     }
 
     /// The text drawn for the row: the name, or the notice that stands for an unreadable folder.
@@ -134,6 +131,13 @@ impl Row {
             _ => self.name(),
         }
     }
+}
+
+/// Returns an empty string when `path` has no file name.
+pub fn entry_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 pub enum FileTreeEvent {
@@ -153,7 +157,7 @@ pub enum FileTreeEvent {
         from: PathBuf,
         to: PathBuf,
     },
-    /// Asks to move the entry to the Trash. The tree keeps its row until `show_trashed`.
+    /// Asks to move the entry to the Trash. Call `show_trashed` after the move.
     Trash {
         path: PathBuf,
         skip_prompt: bool,
@@ -756,7 +760,7 @@ impl FileTree {
     }
 
     /// The row to select once `path` and what is under it are gone: the next one, or else the
-    /// previous one. `None` when `path` has no row or no other row is left.
+    /// previous one. `None` when `path` has no row or no other selectable row is left.
     pub fn neighbor_of(&self, path: &Path) -> Option<PathBuf> {
         let index = self.rows.iter().position(|row| row.path == path)?;
         let stays = |row: &&Row| row.is_selectable() && !row.path.starts_with(path);
@@ -781,13 +785,22 @@ impl FileTree {
         let Some(parent) = path.parent() else {
             return;
         };
-        let targets = vec![(parent.to_path_buf(), self.dir_ignored(parent))];
-        let stamp = self.stamp_read(&targets);
-        let reads = read_dirs(&self.root, targets);
-        self.finish_read(stamp, reads, cx);
+        self.read_at_once(parent, cx);
         if let Some(index) = self.selected_index() {
             self.scroll.scroll_to_item(index, ScrollStrategy::Nearest);
         }
+    }
+
+    fn read_at_once(&mut self, dir: &Path, cx: &mut Context<Self>) {
+        let targets = vec![(dir.to_path_buf(), self.dir_ignored(dir))];
+        let stamp = self.stamp_read(&targets);
+        let reads = read_dirs(&self.root, targets);
+        self.finish_read(stamp, reads, cx);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn reread_at_once(&mut self, dir: &Path, cx: &mut Context<Self>) {
+        self.read_at_once(dir, cx);
     }
 
     fn move_caret_or_propagate(
@@ -2441,8 +2454,8 @@ mod tests {
     // the selection, and a selection that has gone to another entry stays.
     #[gpui::test]
     fn show_trashed_selects_the_neighbor_unless_the_selection_moved(cx: &mut TestAppContext) {
-        // Arrange: Select the first of three files and note its neighbor.
-        let (_dir, root, tree, cx) = open_tree(cx, &["a.txt", "b.txt", "c.txt"]);
+        // Arrange: Select the first of four files and note its neighbor.
+        let (_dir, root, tree, cx) = open_tree(cx, &["a.txt", "b.txt", "c.txt", "d.txt"]);
         let a = root.join("a.txt");
         select(&tree, cx, &a);
         let neighbor = tree.read_with(cx, |tree, _| tree.neighbor_of(&a));
@@ -2450,7 +2463,7 @@ mod tests {
         // Act: Remove the file, let the tree reread it, and then report the move.
         fs::remove_file(&a).unwrap();
         refresh(&tree, cx, std::slice::from_ref(&a));
-        wait_for_rows(cx, &tree, &["b.txt", "c.txt"]);
+        wait_for_rows(cx, &tree, &["b.txt", "c.txt", "d.txt"]);
         tree.update(cx, |tree, cx| tree.show_trashed(&a, neighbor, cx));
 
         // Assert: The neighbor is selected.
@@ -2459,13 +2472,13 @@ mod tests {
         // Act: Note the neighbor of the selection, select another file, and report the move.
         let b = root.join("b.txt");
         let neighbor = tree.read_with(cx, |tree, _| tree.neighbor_of(&b));
-        select(&tree, cx, &root.join("c.txt"));
+        select(&tree, cx, &root.join("d.txt"));
         fs::remove_file(&b).unwrap();
         tree.update(cx, |tree, cx| tree.show_trashed(&b, neighbor, cx));
 
         // Assert: The other file stays selected and the row is gone.
-        assert_eq!(selection(&tree, cx), Some(root.join("c.txt")));
-        assert_eq!(rows_of(&tree, cx), ["c.txt"]);
+        assert_eq!(selection(&tree, cx), Some(root.join("d.txt")));
+        assert_eq!(rows_of(&tree, cx), ["c.txt", "d.txt"]);
     }
 
     // Summary: A click on a row while the menu is open only closes the menu.

@@ -24,8 +24,7 @@ pub fn reveal(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Moves `path` to the Trash. It can block. Fails with the message of the OS, and never removes the
-/// entry another way.
+/// Moves `path` to the Trash. It can block.
 #[cfg(target_os = "macos")]
 pub fn trash(path: &Path) -> io::Result<()> {
     use objc2_foundation::{NSFileManager, NSURL};
@@ -57,16 +56,18 @@ mod tests {
         assert_eq!(command.get_args().collect::<Vec<_>>(), ["-R", "/a b/c.txt"]);
     }
 
-    // Summary: Moving a path that does not exist to the Trash fails with a message.
+    // Summary: Moving a path that does not exist to the Trash fails with a message that names it.
     #[cfg(target_os = "macos")]
     #[test]
     fn trashing_a_missing_path_fails_with_a_message() {
+        // Arrange: Create an empty temporary folder.
         let dir = tempfile::tempdir().unwrap();
 
-        // Act: Trash a path under an empty temporary folder, where nothing can be moved.
-        let error = trash(&dir.path().join("missing")).unwrap_err();
+        // Act: Trash a path that does not exist.
+        let error = trash(&dir.path().join("no-such-entry.txt")).unwrap_err();
 
-        // Assert: The message of the OS is kept.
-        assert!(!error.to_string().is_empty());
+        // Assert: The error is not of the path, and its message names the entry.
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert!(error.to_string().contains("no-such-entry.txt"), "{error}");
     }
 }

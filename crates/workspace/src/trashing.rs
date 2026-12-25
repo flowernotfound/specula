@@ -1,9 +1,10 @@
-//! Moves a file or folder of the tree to the Trash, asking first.
+//! Moves a file or folder of the tree to the Trash.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use gpui::{Context, PromptLevel, Window};
+use sidebar::file_tree::entry_name;
 use ui::notice::show_notice;
 
 use super::texts::texts;
@@ -17,7 +18,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.prompt_open {
+        if self.prompt_open || self.trashing.iter().any(|moving| path.starts_with(moving)) {
             return;
         }
         if skip_prompt {
@@ -26,7 +27,7 @@ impl Workspace {
         }
         let unsaved = self.unsaved_files_under(&path, window, cx);
         let texts = texts(cx);
-        let message = (texts.trash_prompt)(&name_of(&path));
+        let message = (texts.trash_prompt)(&entry_name(&path));
         let detail = (unsaved > 0).then(|| (texts.trash_prompt_unsaved)(unsaved));
         self.prompt_open = true;
         let answer = window.prompt(
@@ -48,7 +49,6 @@ impl Workspace {
         .detach();
     }
 
-    /// Counts a file once however many windows have it open.
     fn unsaved_files_under(&self, path: &Path, window: &Window, cx: &Context<Self>) -> usize {
         let current = window.window_handle().window_id();
         let others = cx
@@ -79,21 +79,22 @@ impl Workspace {
         let tree = sidebar.tree.downgrade();
         let neighbor = sidebar.tree.read(cx).neighbor_of(&path);
         let trash = cx.global::<Launch>().trash;
-        cx.spawn(async move |_, cx| {
+        self.trashing.insert(path.clone());
+        cx.spawn(async move |this, cx| {
             let target = path.clone();
             let moved = cx
                 .background_executor()
                 .spawn(async move { trash(&target) })
                 .await;
+            let _ = this.update(cx, |workspace, _| workspace.trashing.remove(&path));
             match moved {
                 Ok(()) => {
-                    // The window can have closed or changed folders during the move.
                     let _ = tree.update(cx, |tree, cx| tree.show_trashed(&path, neighbor, cx));
                 }
                 Err(error) => {
                     log::warn!("cannot move {} to the Trash: {error}", path.display());
                     cx.update(|cx| {
-                        let message = (texts(cx).trash_failure)(&name_of(&path));
+                        let message = (texts(cx).trash_failure)(&entry_name(&path));
                         show_notice(PromptLevel::Warning, &message, &error.to_string(), cx);
                     });
                 }
@@ -103,18 +104,12 @@ impl Workspace {
     }
 }
 
-fn name_of(path: &Path) -> String {
-    path.file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default()
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
 
-    use gpui::{Entity, TestAppContext};
+    use gpui::{Entity, Keystroke, TestAppContext};
     use settings::Language;
     use tempfile::TempDir;
     use watch::Changes;
@@ -122,6 +117,7 @@ mod tests {
     use file_view::FileView;
     use ui::test_support::{assert_eventually, draw_frame, use_language};
 
+    use super::super::Launch;
     use super::super::tabs::Tab;
     use super::super::test_support::*;
 
@@ -278,22 +274,29 @@ mod tests {
     // to the one before, else nowhere.
     #[gpui::test]
     fn the_selection_goes_to_the_next_or_previous_row(cx: &mut TestAppContext) {
-        // Arrange: An open folder between files.
-        let (_fixture, _root, _dir) = open_folder(cx, &["d/x.txt", "a.txt", "b.txt"]);
-        assert_tree_rows(cx, &["d/", "a.txt", "b.txt"]);
+        // Arrange: A folder above three files.
+        let (_fixture, _root, _dir) = open_folder(cx, &["d/x.txt", "a.txt", "b.txt", "c.txt"]);
+        assert_tree_rows(cx, &["d/", "a.txt", "b.txt", "c.txt"]);
         click_file(cx, "d/", 1);
-        assert_tree_rows(cx, &["d/", "  x.txt", "a.txt", "b.txt"]);
+        assert_tree_rows(cx, &["d/", "  x.txt", "a.txt", "b.txt", "c.txt"]);
 
         // Act: Trash the folder.
         select_row(cx, "d/");
         type_keys(cx, "cmd-backspace");
 
         // Assert: The row after its contents is selected.
-        assert_tree_rows(cx, &["a.txt", "b.txt"]);
+        assert_tree_rows(cx, &["a.txt", "b.txt", "c.txt"]);
         assert_eq!(selected_name(cx).as_deref(), Some("a.txt"));
 
-        // Act: Trash the last row.
+        // Act: Trash a row between two others.
         select_row(cx, "b.txt");
+        type_keys(cx, "cmd-backspace");
+
+        // Assert: The one after is selected.
+        assert_tree_rows(cx, &["a.txt", "c.txt"]);
+        assert_eq!(selected_name(cx).as_deref(), Some("c.txt"));
+
+        // Act: Trash the last row.
         type_keys(cx, "cmd-backspace");
 
         // Assert: The one before is selected.
@@ -306,6 +309,67 @@ mod tests {
         // Assert: Nothing is selected.
         assert_tree_rows(cx, &[]);
         assert_eq!(selected_name(cx), None);
+    }
+
+    // Summary: Asking again for an entry that is being moved, or for one under it, moves it once.
+    #[gpui::test]
+    fn an_entry_being_moved_is_not_moved_again(cx: &mut TestAppContext) {
+        // Arrange: An open folder above a file.
+        let (_fixture, root, _dir) = open_folder(cx, &["d/x.txt", "a.txt"]);
+        assert_tree_rows(cx, &["d/", "a.txt"]);
+        click_file(cx, "d/", 1);
+        assert_tree_rows(cx, &["d/", "  x.txt", "a.txt"]);
+
+        // Act: Press Cmd+Backspace on the folder, again, and on a file in it, before the move runs.
+        select_row(cx, "d/");
+        type_keys(cx, "cmd-backspace cmd-backspace down cmd-backspace");
+
+        // Assert: The folder moved once, and no failure is shown.
+        assert_eq!(trashed(), [root.join("d")]);
+        assert_eq!(cx.pending_prompt(), None);
+    }
+
+    // Summary: A key of the Trash while the confirmation is open asks and moves nothing more.
+    #[gpui::test]
+    fn an_open_confirmation_is_the_only_one(cx: &mut TestAppContext) {
+        // Arrange: Open the confirmation for a file.
+        let (_fixture, _root, _dir) = open_folder(cx, &["a.txt"]);
+        assert_tree_rows(cx, &["a.txt"]);
+        select_row(cx, "a.txt");
+        type_keys(cx, "backspace");
+
+        // Act: Press the keys again and cancel.
+        type_keys(cx, "delete cmd-backspace");
+        answer(cx, "Cancel");
+
+        // Assert: No other confirmation is left, and nothing moved.
+        assert_eq!(cx.pending_prompt(), None);
+        assert!(trashed().is_empty());
+    }
+
+    // Summary: The row after the entry is selected also when the tree drops the entry before the
+    // move ends.
+    #[gpui::test]
+    fn a_reread_during_the_move_keeps_the_next_row(cx: &mut TestAppContext) {
+        // Arrange: Select the first of two files, with a Trash that leaves the disk alone.
+        let (_fixture, root, _dir) = open_folder(cx, &["a.txt", "b.txt"]);
+        assert_tree_rows(cx, &["a.txt", "b.txt"]);
+        select_row(cx, "a.txt");
+        cx.update(|cx| cx.global_mut::<Launch>().trash = |_| Ok(()));
+
+        // Act: Press Cmd+Backspace, and reread the folder without the file before the move runs.
+        let window = cx.windows()[0];
+        cx.dispatch_keystroke(window, Keystroke::parse("cmd-backspace").unwrap());
+        fs::remove_file(root.join("a.txt")).unwrap();
+        with_workspace(cx, |workspace, _, cx| {
+            let tree = workspace.sidebar.as_ref().unwrap().tree.clone();
+            tree.update(cx, |tree, cx| tree.reread_at_once(&root, cx));
+        });
+        assert_eq!(selected_name(cx), None);
+        cx.run_until_parked();
+
+        // Assert: The next file is selected.
+        assert_eq!(selected_name(cx).as_deref(), Some("b.txt"));
     }
 
     // Summary: Without a selection the keys do nothing to the folder of the window.
@@ -331,7 +395,7 @@ mod tests {
     // Summary: In the name field the keys edit the name and trash nothing.
     #[gpui::test]
     fn the_name_field_keeps_the_keys(cx: &mut TestAppContext) {
-        // Arrange: Start to rename a file, with the caret at the end of the selected stem.
+        // Arrange: Start to rename a file, with the caret at the end of the name.
         let (_fixture, root, _dir) = open_folder(cx, &["abc.txt"]);
         assert_tree_rows(cx, &["abc.txt"]);
         select_row(cx, "abc.txt");
@@ -431,7 +495,7 @@ mod tests {
         // Arrange: A Trash that fails.
         let (_fixture, root, _dir) = open_folder(cx, &["a.txt", "b.txt"]);
         assert_tree_rows(cx, &["a.txt", "b.txt"]);
-        TRASH_FAILURE.set(Some("the volume has no Trash"));
+        FAKE_TRASH_FAILURE.set(Some("the volume has no Trash"));
 
         // Act: Trash a file.
         select_row(cx, "a.txt");
@@ -449,6 +513,13 @@ mod tests {
         assert!(root.join("a.txt").is_file());
         assert_tree_rows(cx, &["a.txt", "b.txt"]);
         assert_eq!(selected_name(cx).as_deref(), Some("a.txt"));
+
+        // Act: Trash it again with a Trash that works.
+        FAKE_TRASH_FAILURE.set(None);
+        type_keys(cx, "cmd-backspace");
+
+        // Assert: It moved.
+        assert_eq!(trashed(), [root.join("a.txt")]);
     }
 
     // Summary: The confirmation, its buttons and the failure follow the language.
@@ -476,7 +547,7 @@ mod tests {
 
         // Act: Cancel, and ask again with a Trash that fails, confirming.
         answer(cx, "キャンセル");
-        TRASH_FAILURE.set(Some("reason"));
+        FAKE_TRASH_FAILURE.set(Some("reason"));
         type_keys(cx, "backspace");
         answer(cx, "ゴミ箱に入れる");
 
@@ -486,6 +557,6 @@ mod tests {
             prompt("a.txt をゴミ箱に入れられませんでした", "reason")
         );
         answer(cx, "閉じる");
-        assert!(Path::new(&root.join("a.txt")).is_file());
+        assert!(root.join("a.txt").is_file());
     }
 }

@@ -49,10 +49,8 @@ thread_local! {
     pub static TITLE_BAR_OPERATIONS: std::cell::RefCell<Vec<TitleBarPress>> = const { std::cell::RefCell::new(Vec::new()) };
     pub static REVEALED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
     pub static TRASHED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
-    /// Where the fake of the Trash moves entries to.
-    pub static TRASH_DIR: std::cell::RefCell<PathBuf> = const { std::cell::RefCell::new(PathBuf::new()) };
-    /// The message with which the fake of the Trash fails, moving nothing.
-    pub static TRASH_FAILURE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+    pub static FAKE_TRASH_DIR: std::cell::RefCell<PathBuf> = const { std::cell::RefCell::new(PathBuf::new()) };
+    pub static FAKE_TRASH_FAILURE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
     pub static FILE_WATCH_CHANGES: std::cell::RefCell<Vec<(PathBuf, watch::Changes)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -79,14 +77,14 @@ fn record_reveal(path: &Path) -> std::io::Result<()> {
 }
 
 fn fake_trash(path: &Path) -> std::io::Result<()> {
-    if let Some(message) = TRASH_FAILURE.get() {
+    if let Some(message) = FAKE_TRASH_FAILURE.get() {
         return Err(std::io::Error::other(message));
     }
     let count = TRASHED.with(|trashed| {
         trashed.borrow_mut().push(path.to_path_buf());
         trashed.borrow().len()
     });
-    TRASH_DIR.with(|dir| fs::rename(path, dir.borrow().join(count.to_string())))
+    FAKE_TRASH_DIR.with(|dir| fs::rename(path, dir.borrow().join(count.to_string())))
 }
 
 fn record_title_bar_press(press: TitleBarPress) {
@@ -135,10 +133,10 @@ pub fn setup_without_keys(cx: &mut TestAppContext, script: &str) -> Fixture {
     FILE_WATCH_CHANGES.with(|recorded| recorded.borrow_mut().clear());
     REVEALED.with(|revealed| revealed.borrow_mut().clear());
     TRASHED.with(|trashed| trashed.borrow_mut().clear());
-    TRASH_FAILURE.set(None);
+    FAKE_TRASH_FAILURE.set(None);
     let trash_dir = dir.path().join("trash");
     fs::create_dir(&trash_dir).unwrap();
-    TRASH_DIR.with(|path| *path.borrow_mut() = trash_dir);
+    FAKE_TRASH_DIR.with(|path| *path.borrow_mut() = trash_dir);
     Fixture {
         log,
         home,
