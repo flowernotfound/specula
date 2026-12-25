@@ -1,5 +1,4 @@
-//! The marker (`updated.json`) that an install leaves for the next launch, which reads it to tell
-//! the user which version they were updated to.
+//! The marker that an install leaves for the next launch.
 
 use std::fs;
 use std::io::{self, Write as _};
@@ -10,7 +9,6 @@ use serde_json::Value;
 const MARKER_FILE: &str = "Library/Application Support/specula/updated.json";
 const TEMP_SUFFIX: &str = ".tmp";
 
-/// What was installed.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Updated {
     pub version: String,
@@ -21,8 +19,8 @@ pub fn updated_marker_path(home: &Path) -> PathBuf {
     home.join(MARKER_FILE)
 }
 
-/// Writes `updated` to `path`, making its directory: the content goes to a temporary file next to
-/// it first, and then replaces `path`, so a reader never sees half of it.
+/// Replaces the file at `path` with the marker, creating its parent directory. With a single
+/// writer, a reader never sees half of it.
 pub fn write_updated_marker(path: &Path, updated: &Updated) -> io::Result<()> {
     let text = format!(
         r#"{{"version":{},"notes_url":{}}}"#,
@@ -47,7 +45,7 @@ pub fn write_updated_marker(path: &Path, updated: &Updated) -> io::Result<()> {
     written
 }
 
-/// Reads the marker at `path`. Content that is not a marker is an error of the kind `InvalidData`.
+/// Returns `NotFound` when there is no file, and another kind when the content is not a marker.
 pub fn read_updated_marker(path: &Path) -> io::Result<Updated> {
     let value: Value = serde_json::from_str(&fs::read_to_string(path)?)?;
     let field = |name: &str| {
@@ -122,5 +120,38 @@ mod tests {
             let error = read_updated_marker(&path).unwrap_err();
             assert_ne!(error.kind(), io::ErrorKind::NotFound, "{text}");
         }
+    }
+
+    // Summary: A new marker takes the place of the old file instead of rewriting it.
+    #[test]
+    fn a_marker_is_replaced_not_rewritten_in_place() {
+        // Arrange: A marker with a second name for the same file.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("updated.json");
+        fs::write(&path, "old").unwrap();
+        let old = dir.path().join("old");
+        fs::hard_link(&path, &old).unwrap();
+
+        // Act: Write the marker.
+        write_updated_marker(&path, &sample()).unwrap();
+
+        // Assert: The old file is untouched.
+        assert_eq!(fs::read_to_string(&old).unwrap(), "old");
+    }
+
+    // Summary: A write that fails leaves no temporary file.
+    #[test]
+    fn a_failed_write_leaves_no_temporary_file() {
+        // Arrange: A directory where the marker would be.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("updated.json");
+        fs::create_dir(&path).unwrap();
+
+        // Act: Write the marker.
+        let result = write_updated_marker(&path, &sample());
+
+        // Assert: It failed, and only the directory is there.
+        assert!(result.is_err());
+        assert!(!dir.path().join("updated.json.tmp").exists());
     }
 }

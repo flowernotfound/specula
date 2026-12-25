@@ -1,4 +1,5 @@
-//! Reads the release manifest `latest.json` and compares versions (independent of GPUI).
+//! Reads the release manifest `latest.json`, compares versions, and keeps the marker of an
+//! installed update (independent of GPUI).
 
 use std::fmt;
 

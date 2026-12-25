@@ -1,6 +1,6 @@
 [package]
 name = "update"
-description = "Reads the release manifest latest.json and compares versions (independent of GPUI)"
+description = "Reads the release manifest latest.json, compares versions, and keeps the marker of an installed update (independent of GPUI)"
 edition.workspace = true
 version.workspace = true
 publish.workspace = true

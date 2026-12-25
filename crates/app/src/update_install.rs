@@ -163,7 +163,6 @@ fn marker_path(cx: &App) -> Option<PathBuf> {
     Some(update::updated_marker_path(home))
 }
 
-/// Records the installed version for the next launch. A failure is only logged.
 fn leave_marker(version: &str, notes_url: &str, cx: &App) {
     let Some(path) = marker_path(cx) else {
         return;
@@ -177,8 +176,6 @@ fn leave_marker(version: &str, notes_url: &str, cx: &App) {
     }
 }
 
-/// Removes the marker that an install left, and shows the toast about the update when the marker
-/// names the version of this build.
 pub(crate) fn announce_update(cx: &mut App) {
     let Some(path) = marker_path(cx) else {
         return;
@@ -353,7 +350,7 @@ mod tests {
         work_dir: PathBuf,
     }
 
-    /// Everything the flow did outside the process, and the answers the hooks give.
+    /// The calls made through the HTTP client and the hooks, and the answers they give.
     struct Fake {
         requests: Mutex<Vec<Seen>>,
         verifies: Mutex<Vec<(Vec<u8>, String, Version)>>,
@@ -1401,7 +1398,8 @@ mod tests {
         fixture
     }
 
-    // Summary: An installed update leaves the new version and its release notes in the marker.
+    // Summary: An installed update leaves the new version and the URL of its release notes in the
+    // marker.
     #[gpui::test]
     fn an_installed_update_leaves_a_marker(cx: &mut TestAppContext) {
         // Arrange: Run from a writable .app.
@@ -1413,7 +1411,7 @@ mod tests {
         // Act: Check.
         start_auto(cx);
 
-        // Assert: The update is ready, and the marker holds its version and notes.
+        // Assert: The update is ready, and the marker holds its version and notes URL.
         assert_eq!(update_state(cx), ready("0.1.0"));
         assert_eq!(
             std::fs::read_to_string(marker_file(&fixture)).unwrap(),
@@ -1661,5 +1659,66 @@ mod tests {
             std::fs::read_to_string(marker_file(&fixture)).unwrap(),
             content
         );
+    }
+
+    // Summary: A release that this app cannot install leaves no marker.
+    #[gpui::test]
+    fn an_update_that_is_only_available_leaves_no_marker(cx: &mut TestAppContext) {
+        // Arrange: Not run from a .app that can be written.
+        let fixture = setup(cx);
+        open_active_window(cx, None);
+        let fake = Fake::new();
+        install_fake(cx, &fake, None);
+
+        // Act: Check.
+        start_auto(cx);
+
+        // Assert: The release is only available, and there is no marker.
+        assert_eq!(update_state(cx), available("0.1.0"));
+        assert!(!marker_file(&fixture).exists());
+    }
+
+    // Summary: A marker that cannot be removed is logged, and the toast is still drawn.
+    #[gpui::test]
+    fn a_marker_that_cannot_be_removed_still_shows_the_toast(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // Arrange: A marker in a directory that cannot be written.
+        let fixture = setup(cx);
+        put_marker(&fixture, &marker_for(env!("CARGO_PKG_VERSION")));
+        let directory = marker_file(&fixture).parent().unwrap().to_owned();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o555)).unwrap();
+        capture_warnings_of_this_thread();
+
+        // Act: Launch.
+        launch(cx, true);
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Assert: The toast is drawn, and the failed removal was logged.
+        assert!(drawn_in(cx, 0, UPDATED));
+        let about_the_marker = warnings()
+            .iter()
+            .filter(|warning| warning.contains("updated.json"))
+            .count();
+        assert_eq!(about_the_marker, 1);
+    }
+
+    // Summary: The toast after an update that is up follows a switch of the language.
+    #[gpui::test]
+    fn the_updated_toast_follows_a_language_switch(cx: &mut TestAppContext) {
+        // Arrange: The English toast.
+        let _fixture = launch_two_windows_after_an_update(cx);
+        assert!(drawn_in(cx, 0, UPDATED_NOTES_BUTTON));
+
+        // Act: Switch to Japanese.
+        cx.update(|cx| use_language(cx, Language::Ja));
+
+        // Assert: The message and the button are Japanese.
+        let message = format!(
+            "{UPDATED}-message:Specula {} に更新しました",
+            env!("CARGO_PKG_VERSION")
+        );
+        assert!(drawn_in(cx, 0, &message));
+        assert!(drawn_in(cx, 0, "toast-updated-button:リリースノート"));
     }
 }
