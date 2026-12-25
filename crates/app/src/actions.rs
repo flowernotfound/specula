@@ -1156,7 +1156,7 @@ mod tests {
         );
         let window = cx.windows()[0];
         let visual = VisualTestContext::from_window(window, cx).into_mut();
-        assert!(visual.debug_bounds("new-entry-row").is_none());
+        assert!(visual.debug_bounds("name-entry-row").is_none());
 
         // Act: Press Cmd+N.
         type_keys(cx, "cmd-n");

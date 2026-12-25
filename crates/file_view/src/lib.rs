@@ -501,6 +501,8 @@ pub struct FileView {
     history: History,
     highlight_running: bool,
     highlight_requested: Option<Instant>,
+    /// Set when the language changed while a parse was running, so that its result is dropped.
+    highlight_outdated: bool,
     /// Holds the parse tree. `None` during parsing because it is handed to a background task.
     document: Option<Document>,
     highlighted_content: Option<u64>,
@@ -578,6 +580,7 @@ impl FileView {
             history: History::default(),
             highlight_running: false,
             highlight_requested: None,
+            highlight_outdated: false,
             document: None,
             highlighted_content: None,
             marked: None,
@@ -751,6 +754,25 @@ impl FileView {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Follows the file to `path` after it was moved there. The document, the unsaved edits, the
+    /// cursor, the scroll position and the history stay as they are.
+    pub fn set_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let language_changed = Language::from_path(&path) != Language::from_path(&self.path);
+        self.path = path;
+        self.deleted = false;
+        if language_changed {
+            self.highlight_outdated = self.highlight_running;
+            self.document = None;
+            self.highlighted_content = None;
+            if let FileState::Loaded { highlight, .. } = &mut self.state {
+                *highlight = None;
+            }
+            self.schedule_highlight(cx);
+        }
+        self.reload(cx);
+        cx.notify();
     }
 
     pub fn focus_handle(&self) -> &FocusHandle {
@@ -939,6 +961,10 @@ impl FileView {
         cx: &mut Context<Self>,
     ) {
         self.highlight_running = false;
+        if std::mem::take(&mut self.highlight_outdated) {
+            self.schedule_highlight(cx);
+            return;
+        }
         self.document = Some(document);
         if content == self.content
             && let FileState::Loaded { file, highlight } = &mut self.state
@@ -7194,5 +7220,47 @@ mod tests {
         // Assert: Both the saved-state record and the conflict are gone.
         assert!(view.read_with(cx, |view, _| view.saved_disk.is_none()));
         assert!(!has_conflict(&view, cx));
+    }
+
+    // Summary: Moving a view to a name of another language drops a parse that was running for the
+    // old one, and colors by the new name.
+    #[gpui::test]
+    fn set_path_recolors_by_the_new_name(cx: &mut TestAppContext) {
+        // Arrange: Open a Rust file and move it to a name without a language.
+        let (dir, view, cx) = open_named(cx, "a.rs", b"fn main() {}\n");
+        wait_for_spans(&view, cx);
+        let renamed = dir.path().canonicalize().unwrap().join("a.txt");
+        std::fs::rename(dir.path().join("a.rs"), &renamed).unwrap();
+
+        // Act: Follow the file, with a parse for the old language still to finish.
+        view.update(cx, |view, cx| {
+            view.highlight_running = true;
+            view.set_path(renamed.clone(), cx);
+            view.finish_highlight(
+                view.content,
+                Document::new(Language::Rust),
+                Highlighted {
+                    range: 0..3,
+                    spans: vec![span(0..2, Style::Keyword)],
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        // Assert: There are no colors.
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.path(), renamed);
+            assert_eq!(view.highlight_spans(), None);
+        });
+
+        // Act: Move it back to the Rust name.
+        let back = renamed.with_extension("rs");
+        std::fs::rename(&renamed, &back).unwrap();
+        view.update(cx, |view, cx| view.set_path(back, cx));
+
+        // Assert: It is colored again.
+        wait_for_spans(&view, cx);
+        view.read_with(cx, |view, _| assert!(view.highlight_spans().is_some()));
     }
 }

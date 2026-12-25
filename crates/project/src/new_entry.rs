@@ -1,4 +1,4 @@
-//! Checks the name typed for a new file or folder, and creates it.
+//! Checks the name typed for a new or renamed file or folder, and creates or renames it.
 
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
@@ -17,6 +17,8 @@ pub enum NameCheck {
         warning: Option<NameWarning>,
     },
     Empty,
+    /// The name is the one the renamed entry already has.
+    Unchanged,
     Error(NameError),
 }
 
@@ -37,6 +39,35 @@ pub enum NameWarning {
 /// the kind `Dir` whatever `requested` is. Surrounding whitespace stays in the path and only adds
 /// a warning.
 pub fn check_name(dir: &Path, name: &str, requested: EntryKind) -> NameCheck {
+    check(dir, name, requested, None)
+}
+
+/// Checks `name` as typed for the entry at `from`, relative to the folder that holds it, in the
+/// same way as `check_name`. A trailing `/` and a place inside `from` itself are invalid. A name
+/// that only changes the letter case of `from` is not taken as existing.
+pub fn check_rename(from: &Path, name: &str) -> NameCheck {
+    let Some(dir) = from.parent() else {
+        return NameCheck::Error(NameError::Invalid);
+    };
+    if from.file_name().is_some_and(|old| old == name) {
+        return NameCheck::Unchanged;
+    }
+    let kind = if from.is_dir() {
+        EntryKind::Dir
+    } else {
+        EntryKind::File
+    };
+    match check(dir, name, kind, Some(from)) {
+        NameCheck::Ok { .. } if name.ends_with('/') => NameCheck::Error(NameError::Invalid),
+        NameCheck::Ok { path, .. } if path == from => NameCheck::Unchanged,
+        NameCheck::Ok { path, .. } if path.starts_with(from) => {
+            NameCheck::Error(NameError::Invalid)
+        }
+        check => check,
+    }
+}
+
+fn check(dir: &Path, name: &str, requested: EntryKind, from: Option<&Path>) -> NameCheck {
     if name.is_empty() {
         return NameCheck::Empty;
     }
@@ -58,7 +89,9 @@ pub fn check_name(dir: &Path, name: &str, requested: EntryKind) -> NameCheck {
     for (index, part) in parts.iter().enumerate() {
         path.push(part);
         let is_last = index + 1 == parts.len();
-        if path.symlink_metadata().is_ok() && (is_last || !path.is_dir()) {
+        let taken = path.symlink_metadata().is_ok()
+            && !(is_last && from.is_some_and(|from| from == path || is_same_entry(from, &path)));
+        if taken && (is_last || !path.is_dir()) {
             return NameCheck::Error(NameError::Exists);
         }
         if !is_last && let Some(spelled) = spelling_on_disk(&path) {
@@ -94,6 +127,48 @@ fn spelling_on_disk(path: &Path) -> Option<OsString> {
         }
     }
     same_file
+}
+
+/// Whether `to` spells the directory entry `from` in another way, as a change of letter case does
+/// on a volume that ignores it. A hard link to `from` is another entry.
+fn is_same_entry(from: &Path, to: &Path) -> bool {
+    let id = |path: &Path| {
+        let found = path.symlink_metadata().ok()?;
+        Some((found.dev(), found.ino()))
+    };
+    let (Some(typed), Some(dir)) = (to.file_name(), to.parent()) else {
+        return false;
+    };
+    id(from).is_some()
+        && id(from) == id(to)
+        && from.parent().and_then(id) == id(dir)
+        && fs::read_dir(dir)
+            .is_ok_and(|entries| entries.flatten().all(|entry| entry.file_name() != typed))
+}
+
+/// Creates the missing parent folders, then moves the entry at `from` to `to`. Returns
+/// `AlreadyExists` when something else is at `to`, and leaves both as they are. Something put at
+/// `to` by another process between that check and the move is overwritten.
+pub fn rename_entry(from: &Path, to: &Path) -> io::Result<()> {
+    from.symlink_metadata()?;
+    if let Some(parent) = to.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if to.symlink_metadata().is_ok() && !is_same_entry(from, to) {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    fs::rename(from, to)
+}
+
+/// Where `path` is after the entry at `from` moved to `to`, or `None` when `path` is neither
+/// `from` nor under it.
+pub fn moved_path(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
+    let below = path.strip_prefix(from).ok()?;
+    Some(if below.as_os_str().is_empty() {
+        to.to_path_buf()
+    } else {
+        to.join(below)
+    })
 }
 
 /// Creates the missing parent folders, then an empty file or a folder at `path`. Returns
@@ -301,5 +376,142 @@ mod tests {
         assert_eq!(file.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(dir.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read_to_string(&path).unwrap(), "someone else's");
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    // Summary: The name the entry already has is `Unchanged`, also with a leading slash.
+    #[test]
+    fn the_same_name_is_unchanged() {
+        // Arrange: Make a folder.
+        let (_temp, root) = folder();
+
+        for (from, name) in [("a.txt", "a.txt"), ("a.txt", "/a.txt"), ("sub", "sub")] {
+            // Act: Check the name for that entry.
+            let check = check_rename(&root.join(from), name);
+
+            // Assert: Nothing is to be done.
+            assert_eq!(check, NameCheck::Unchanged, "{name:?}");
+        }
+    }
+
+    // Summary: A new name is checked in the folder that holds the entry, and gets its kind.
+    #[test]
+    fn a_new_name_is_checked_beside_the_entry() {
+        // Arrange: Make a folder with a file in a sub folder.
+        let (_temp, root) = folder();
+        fs::write(root.join("sub/in.txt"), "").unwrap();
+
+        // Act & Assert: A free name is fine for a file and for a folder.
+        assert_eq!(
+            check_rename(&root.join("sub/in.txt"), "out.txt"),
+            ok(root.join("sub/out.txt"), EntryKind::File, None)
+        );
+        assert_eq!(
+            check_rename(&root.join("sub"), "new/dir"),
+            ok(root.join("new/dir"), EntryKind::Dir, None)
+        );
+
+        // Assert: A taken name is an error.
+        assert_eq!(
+            check_rename(&root.join("sub"), "a.txt"),
+            NameCheck::Error(NameError::Exists)
+        );
+    }
+
+    // Summary: A trailing slash and a place inside the renamed folder are invalid.
+    #[test]
+    fn a_trailing_slash_and_the_inside_of_itself_are_invalid() {
+        // Arrange: Make a folder.
+        let (_temp, root) = folder();
+
+        for (from, name) in [("a.txt", "b/"), ("sub", "sub/"), ("sub", "sub/in")] {
+            // Act: Check the name for that entry.
+            let check = check_rename(&root.join(from), name);
+
+            // Assert: The name can't be used.
+            assert_eq!(check, NameCheck::Error(NameError::Invalid), "{name:?}");
+        }
+    }
+
+    // Summary: A change of letter case only is allowed and renames the entry.
+    #[test]
+    fn a_change_of_case_only_renames() {
+        // Arrange: Make a folder.
+        let (_temp, root) = folder();
+
+        // Act: Check the name in other letter case, then rename.
+        let check = check_rename(&root.join("a.txt"), "A.txt");
+        rename_entry(&root.join("a.txt"), &root.join("A.txt")).unwrap();
+
+        // Assert: The name is fine, and the entry now has it.
+        assert_eq!(check, ok(root.join("A.txt"), EntryKind::File, None));
+        assert_eq!(names_in(&root), ["A.txt", "sub"]);
+    }
+
+    // Summary: A hard link to the renamed file is another entry, so its name is taken.
+    #[test]
+    fn a_hard_link_to_the_file_is_taken() {
+        // Arrange: Link `b.txt` to `a.txt`.
+        let (_temp, root) = folder();
+        fs::hard_link(root.join("a.txt"), root.join("b.txt")).unwrap();
+
+        // Act: Check the link's name, and rename onto it.
+        let check = check_rename(&root.join("a.txt"), "b.txt");
+        let renamed = rename_entry(&root.join("a.txt"), &root.join("b.txt"));
+
+        // Assert: Both refuse.
+        assert_eq!(check, NameCheck::Error(NameError::Exists));
+        assert_eq!(renamed.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+    }
+
+    // Summary: Renaming moves the entry and makes the missing folders.
+    #[test]
+    fn renaming_makes_the_missing_folders() {
+        // Arrange: Make a folder.
+        let (_temp, root) = folder();
+
+        // Act: Rename into folders that are not there.
+        rename_entry(&root.join("a.txt"), &root.join("x/y/b.txt")).unwrap();
+
+        // Assert: The contents moved there.
+        assert_eq!(fs::read_to_string(root.join("x/y/b.txt")).unwrap(), "kept");
+        assert_eq!(names_in(&root), ["sub", "x"]);
+    }
+
+    // Summary: A file put at the new name after the check is not overwritten.
+    #[test]
+    fn renaming_does_not_overwrite_what_appeared_after_the_check() {
+        // Arrange: Check a free name, then put a file there.
+        let (_temp, root) = folder();
+        let check = check_rename(&root.join("a.txt"), "b.txt");
+        fs::write(root.join("b.txt"), "theirs").unwrap();
+
+        // Act: Rename to the checked name.
+        let renamed = rename_entry(&root.join("a.txt"), &root.join("b.txt"));
+
+        // Assert: It fails, and both files are as they were.
+        assert_eq!(check, ok(root.join("b.txt"), EntryKind::File, None));
+        assert_eq!(renamed.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "kept");
+        assert_eq!(fs::read_to_string(root.join("b.txt")).unwrap(), "theirs");
+    }
+
+    // Summary: Only the moved entry and what is under it get a new path.
+    #[test]
+    fn moved_paths_follow_the_entry() {
+        // Act & Assert: Move a folder and ask where paths are.
+        let moved = |path| moved_path(Path::new(path), Path::new("/r/a"), Path::new("/r/b"));
+        assert_eq!(moved("/r/a"), Some(PathBuf::from("/r/b")));
+        assert_eq!(moved("/r/a/c"), Some(PathBuf::from("/r/b/c")));
+        assert_eq!(moved("/r/ab"), None);
+        assert_eq!(moved("/r/a").unwrap().as_os_str(), "/r/b");
     }
 }

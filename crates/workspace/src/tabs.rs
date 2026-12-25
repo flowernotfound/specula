@@ -100,7 +100,7 @@ pub(super) struct SidePreview {
     pub(super) view: Entity<MarkdownView>,
     pub(super) source_tab: u64,
     /// The name of the file that the preview shows.
-    name: String,
+    pub(super) name: String,
     _sync: ScrollSync,
 }
 
@@ -661,12 +661,16 @@ pub(super) fn new_side_preview_tab(
             workspace.sync_preview_to_source(source_tab, &preview, cx);
         }
     });
-    let path = file.read(cx).path().to_path_buf();
+    let shown = file.downgrade();
     let preview = cx.subscribe_in(
         &view,
         window,
         move |workspace, view, event: &MarkdownViewEvent, window, cx| match event {
             MarkdownViewEvent::OpenLink(link) => {
+                let Some(file) = shown.upgrade() else {
+                    return;
+                };
+                let path = file.read(cx).path().to_path_buf();
                 workspace.open_link_from_side_preview(view, &path, link.clone(), window, cx)
             }
             MarkdownViewEvent::Scrolled => workspace.sync_source_to_preview(source_tab, view, cx),
@@ -695,7 +699,7 @@ pub(super) fn new_side_preview_tab(
     }
 }
 
-fn new_markdown(
+pub(super) fn new_markdown(
     file: &Entity<FileView>,
     window: &mut Window,
     cx: &mut Context<Workspace>,

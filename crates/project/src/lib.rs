@@ -15,7 +15,10 @@ mod new_entry;
 mod position;
 mod search;
 mod text;
-pub use new_entry::{NameCheck, NameError, NameWarning, check_name, create_entry};
+pub use new_entry::{
+    NameCheck, NameError, NameWarning, check_name, check_rename, create_entry, moved_path,
+    rename_entry,
+};
 pub use position::{Position, position_candidates, position_from, split_position};
 pub use search::{
     FileMatches, LineMatch, Matcher, SearchError, SearchQuery, clip_line, compile, find_all, search,

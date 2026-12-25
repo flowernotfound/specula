@@ -23,6 +23,7 @@ mod finder;
 mod pane_tree;
 mod panes;
 mod preview;
+mod renaming;
 mod render;
 mod restoring;
 mod sidebar_frame;
