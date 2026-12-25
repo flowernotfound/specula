@@ -152,7 +152,7 @@ impl Mount {
     fn attach(dmg: &Path, mount_point: &Path) -> Result<Self, InstallError> {
         fs::create_dir_all(mount_point).map_err(|error| InstallError::Mount(error.to_string()))?;
         let output = Command::new("hdiutil")
-            .args(["attach", "-nobrowse", "-readonly", "-quiet", "-mountpoint"])
+            .args(["attach", "-nobrowse", "-readonly", "-mountpoint"])
             .arg(mount_point)
             .arg(dmg)
             .stdin(Stdio::null())
@@ -231,10 +231,12 @@ mod tests {
             write(&source.join(relative), content);
         }
         let dmg = root.join(format!("{name}.dmg"));
+        // On macOS 15, parallel `hdiutil create` runs sometimes leave an APFS image attached, and
+        // attaching it then fails.
         let status = Command::new("hdiutil")
             .args(["create", "-quiet", "-volname", "Specula", "-srcfolder"])
             .arg(&source)
-            .args(["-format", "UDZO"])
+            .args(["-fs", "HFS+", "-format", "UDZO"])
             .arg(&dmg)
             .status()
             .unwrap();
@@ -332,12 +334,26 @@ mod tests {
         let result = install(&bogus, &s.target, &s.work_dir);
         let missing = install(&s.work_dir.join("missing.dmg"), &s.target, &s.work_dir);
 
-        // Assert: Both fail with `Mount` and leave the old app.
-        assert!(matches!(result, Err(InstallError::Mount(_))), "{result:?}");
+        // Assert: Both fail with `Mount` carrying hdiutil's reason, which differs per failure, and
+        // leave the old app.
         assert!(
-            matches!(missing, Err(InstallError::Mount(_))),
+            matches!(&result, Err(InstallError::Mount(message)) if message.contains("attach failed")),
+            "{result:?}"
+        );
+        assert!(
+            matches!(&missing, Err(InstallError::Mount(message)) if message.contains("attach failed")),
             "{missing:?}"
         );
+        let (Err(InstallError::Mount(bogus_reason)), Err(InstallError::Mount(missing_reason))) =
+            (&result, &missing)
+        else {
+            panic!("{result:?} {missing:?}");
+        };
+        assert!(
+            bogus_reason.contains("hdiutil: attach failed - "),
+            "{bogus_reason}"
+        );
+        assert_ne!(bogus_reason, missing_reason);
         assert_eq!(marker(&s.target), OLD_MARKER);
         assert_eq!(entries(&s.install_dir), [APP_NAME]);
     }
