@@ -48,6 +48,7 @@ mod tests {
                 home: Some(home.path().canonicalize().unwrap()),
                 perf: None,
                 reveal: |_| Ok(()),
+                trash: |_| Ok(()),
             });
             receive_requests(receiver, cx);
         });
@@ -85,6 +86,7 @@ mod tests {
                 home: Some(home.path().canonicalize().unwrap()),
                 perf: None,
                 reveal: |_| Ok(()),
+                trash: |_| Ok(()),
             });
             receive_requests(receiver, cx);
         });
@@ -123,6 +125,7 @@ mod tests {
                 home: Some(home.path().canonicalize().unwrap()),
                 perf: None,
                 reveal: |_| Ok(()),
+                trash: |_| Ok(()),
             });
             receive_requests(receiver, cx);
         });

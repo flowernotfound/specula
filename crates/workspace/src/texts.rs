@@ -62,6 +62,14 @@ pub struct Texts {
     pub save: &'static str,
     pub save_all: &'static str,
     pub discard: &'static str,
+
+    /// Takes the name of the file or folder.
+    pub trash_prompt: fn(&str) -> String,
+    /// Takes the number of files with unsaved changes.
+    pub trash_prompt_unsaved: fn(usize) -> String,
+    pub trash_prompt_confirm: &'static str,
+    /// Takes the name of the file or folder.
+    pub trash_failure: fn(&str) -> String,
 }
 
 pub fn texts_for(language: Language) -> &'static Texts {
@@ -151,6 +159,14 @@ pub(crate) const EN: Texts = Texts {
     save: "Save",
     save_all: "Save All",
     discard: "Don't Save",
+
+    trash_prompt: |name| format!("Do you want to move “{name}” to the Trash?"),
+    trash_prompt_unsaved: |count| match count {
+        1 => "1 file with unsaved changes is included.".to_owned(),
+        count => format!("{count} files with unsaved changes are included."),
+    },
+    trash_prompt_confirm: "Move to Trash",
+    trash_failure: |name| format!("Couldn't move “{name}” to the Trash"),
 };
 
 pub(crate) const JA: Texts = Texts {
@@ -198,4 +214,9 @@ pub(crate) const JA: Texts = Texts {
     save: "保存",
     save_all: "すべて保存",
     discard: "保存しない",
+
+    trash_prompt: |name| format!("{name} をゴミ箱に入れますか？"),
+    trash_prompt_unsaved: |count| format!("未保存の変更があるファイルが {count} 件含まれます。"),
+    trash_prompt_confirm: "ゴミ箱に入れる",
+    trash_failure: |name| format!("{name} をゴミ箱に入れられませんでした"),
 };

@@ -1,6 +1,7 @@
 //! Work of a single window (folder, panes, tabs, sidebar, and the confirmation when closing the
 //! window).
 
+use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -35,6 +36,7 @@ pub mod test_support;
 mod tests;
 mod texts;
 mod title_bar;
+mod trashing;
 mod watching;
 
 use drag::DividerDrag;
@@ -194,6 +196,8 @@ pub struct Launch {
     pub perf: Option<Perf>,
     /// Shows the path in the file manager. It can block.
     pub reveal: fn(&Path) -> io::Result<()>,
+    /// Moves the path to the Trash. It can block.
+    pub trash: fn(&Path) -> io::Result<()>,
 }
 
 impl Global for Launch {}
@@ -208,6 +212,7 @@ pub struct Workspace {
     drop_target: Option<DropTarget>,
     focus_handle: FocusHandle,
     prompt_open: bool,
+    trashing: HashSet<PathBuf>,
     hovered_tab: Option<u64>,
     perf: Option<Perf>,
     file_list: FileList,
@@ -291,6 +296,7 @@ impl Workspace {
             drop_target: None,
             focus_handle: cx.focus_handle(),
             prompt_open: false,
+            trashing: HashSet::new(),
             hovered_tab: None,
             perf,
             file_list: FileList::default(),

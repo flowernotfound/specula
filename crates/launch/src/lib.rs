@@ -1,5 +1,5 @@
 //! Launch arguments, environment variables, `.app` detection, the second-launch handoff, command
-//! installation, and showing files in Finder (independent of GPUI).
+//! installation, showing files in Finder, and moving them to the Trash (independent of GPUI).
 
 pub mod app_bundle;
 pub mod args;
