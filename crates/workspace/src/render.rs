@@ -554,6 +554,7 @@ impl Render for Workspace {
         if self.banner_visible(cx) {
             root = root.child(self.render_settings_banner(cx));
         }
+        root = root.children(ui::toast::render_toasts(window, cx));
         if let Some(open) = &self.finder {
             root = root.child(
                 div()
@@ -1673,5 +1674,54 @@ mod tests {
 
         // Assert: The top of the sidebar returns to 34px.
         assert_eq!(f32::from(debug_bounds_of(cx, "sidebar").origin.y), 34.0);
+    }
+
+    // Summary: A toast takes the clicks on it from the pane below, and the file finder above it
+    // takes the click at the place of a toast button.
+    #[gpui::test]
+    fn toast_is_layered_above_panes_and_below_the_finder(cx: &mut TestAppContext) {
+        // Arrange: Open a window with a folder, and make a toast that counts its button.
+        let (_fixture, _dir, _path) = open_finder_window(cx);
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let show = |cx: &mut TestAppContext| {
+            let counted = calls.clone();
+            let button =
+                ui::toast::ToastButton::new(|_| "Go", move |_, _| counted.set(counted.get() + 1));
+            let toast = ui::toast::Toast {
+                id: ui::toast::ToastId("layer"),
+                message: Box::new(|_| "message".into()),
+                buttons: vec![button],
+            };
+            cx.update(|cx| ui::toast::show(toast, cx));
+            draw_frame(cx);
+        };
+        show(cx);
+        let button = debug_bounds_of(cx, "toast-layer-button:Go").center();
+        let (x, y) = (f32::from(button.x), f32::from(button.y));
+        let message = debug_bounds_of(cx, "toast-layer-message:message").center();
+        dispatch(cx, FocusFileTree);
+        assert!(tree_has_focus_now(cx));
+
+        // Act: Click the message, which is over the terminal pane.
+        click(cx, f32::from(message.x), f32::from(message.y), 1);
+
+        // Assert: The focus did not move to the pane.
+        assert!(tree_has_focus_now(cx));
+
+        // Act: Click the button over the pane.
+        click(cx, x, y, 1);
+
+        // Assert: The button was called.
+        assert_eq!(calls.get(), 1);
+
+        // Act: Show the toast again, open the finder, and click at the same place.
+        show(cx);
+        open_finder_now(cx);
+        draw_frame(cx);
+        click(cx, x, y, 1);
+
+        // Assert: The finder closed, and the button was not called again.
+        assert!(!finder_is_open(cx));
+        assert_eq!(calls.get(), 1);
     }
 }

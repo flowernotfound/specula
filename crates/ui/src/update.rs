@@ -17,6 +17,7 @@ pub enum UpdateState {
     /// The new version has replaced the running app.
     Ready {
         version: String,
+        notes_url: String,
     },
 }
 
@@ -98,7 +99,8 @@ mod tests {
         );
         assert!(
             UpdateState::Ready {
-                version: "1.2.3".to_owned()
+                version: "1.2.3".to_owned(),
+                notes_url: "https://example.test/1.2.3".to_owned()
             }
             .is_installing_or_ready()
         );

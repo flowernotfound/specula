@@ -139,7 +139,7 @@ pub(crate) fn check_from_menu_with(current: &'static str, cx: &mut App) {
         UpdateState::Downloading { version } => {
             Some((dialogs(cx).update_downloading, version.clone()))
         }
-        UpdateState::Ready { version } => Some((dialogs(cx).update_ready, version.clone())),
+        UpdateState::Ready { version, .. } => Some((dialogs(cx).update_ready, version.clone())),
         _ => None,
     };
     if let Some((wording, version)) = pending {

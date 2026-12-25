@@ -1,5 +1,5 @@
 //! Infrastructure shared by the screens: theme, assets, input components, the settings Global,
-//! notices, and performance measurement.
+//! notices, toasts, and performance measurement.
 
 pub mod assets;
 pub mod context_menu;
@@ -17,5 +17,6 @@ pub mod test_support;
 pub mod text_input;
 pub mod texts;
 pub mod theme;
+pub mod toast;
 pub mod tooltip;
 pub mod update;
