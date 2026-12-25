@@ -6,19 +6,25 @@ use std::path::{Path, PathBuf};
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, AppContext, ClickEvent, ClipboardItem, Context, Div, Entity, EventEmitter, FocusHandle,
-    InteractiveElement, IntoElement, KeyBinding, MouseButton, MouseDownEvent, ParentElement,
-    Pixels, Point, Render, ScrollStrategy, Stateful, StatefulInteractiveElement, Styled,
-    Subscription, UniformListScrollHandle, Window, actions, div, px, uniform_list,
+    AnyElement, App, AppContext, Bounds, ClickEvent, ClipboardItem, Context, Div, ElementId, Empty,
+    Entity, EventEmitter, FocusHandle, InteractiveElement, IntoElement, KeyBinding, MouseButton,
+    MouseDownEvent, ParentElement, Pixels, Point, Render, ScrollStrategy, Stateful,
+    StatefulInteractiveElement, Styled, Subscription, UniformListDecoration,
+    UniformListScrollHandle, Window, actions, anchored, deferred, div, px, uniform_list,
 };
-use project::{Entry, EntryKind};
+use project::{Entry, EntryKind, NameCheck, NameError, NameWarning};
 
-use crate::texts::texts;
+use crate::texts::{texts, texts_for};
 use ui::assets::{Icon, file_icon, icon};
 use ui::context_menu::{ContextMenu, ContextMenuEvent, MenuEntry, MenuItem};
+use ui::input_frame::{InputState, input_frame};
+use ui::overlay::overlay_surface;
+use ui::settings::Language;
+use ui::text_input::{TextInput, TextInputEvent};
 use ui::theme::{Color, SELECTION_MARGIN_PX, Theme};
 
 pub(crate) const KEY_CONTEXT: &str = "FileTree";
+const FIELD_KEY_CONTEXT: &str = "FileTree > TextInput";
 
 actions!(
     specula,
@@ -27,7 +33,10 @@ actions!(
         SelectNextEntry,
         ExpandEntry,
         CollapseEntry,
-        ConfirmEntry
+        ConfirmEntry,
+        NewFile,
+        NewFolder,
+        CancelNewEntry
     ]
 );
 
@@ -38,6 +47,10 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("right", ExpandEntry, Some(KEY_CONTEXT)),
         KeyBinding::new("left", CollapseEntry, Some(KEY_CONTEXT)),
         KeyBinding::new("enter", ConfirmEntry, Some(KEY_CONTEXT)),
+        KeyBinding::new("cmd-n", NewFile, Some(KEY_CONTEXT)),
+        KeyBinding::new("alt-cmd-n", NewFolder, Some(KEY_CONTEXT)),
+        KeyBinding::new("cmd-n", NewFile, Some(FIELD_KEY_CONTEXT)),
+        KeyBinding::new("escape", CancelNewEntry, Some(KEY_CONTEXT)),
     ]);
 }
 
@@ -49,6 +62,8 @@ const INDENT_PX: f32 = CHEVRON_SLOT_PX;
 const ICON_PX: f32 = 14.0;
 const ICON_GAP_PX: f32 = 4.0;
 const GUIDE_WIDTH_PX: f32 = 1.0;
+const INPUT_PADDING_PX: f32 = 4.0;
+const MESSAGE_PADDING_PX: f32 = 6.0;
 const GITIGNORE_NAME: &str = ".gitignore";
 
 enum DirState {
@@ -65,6 +80,8 @@ pub enum RowKind {
     },
     /// Stands for the entries of a folder that could not be read.
     Unreadable,
+    /// The field for the name of an entry being created. Its `path` is empty.
+    NewEntry,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,7 +94,7 @@ pub struct Row {
 
 impl Row {
     fn is_selectable(&self) -> bool {
-        !matches!(self.kind, RowKind::Unreadable)
+        !matches!(self.kind, RowKind::Unreadable | RowKind::NewEntry)
     }
 
     pub fn name(&self) -> String {
@@ -97,13 +114,24 @@ impl Row {
 }
 
 pub enum FileTreeEvent {
-    Open { path: PathBuf, preview: bool },
-    Reveal { path: PathBuf },
-    OpenTerminal { dir: PathBuf },
+    /// A preview never moves the focus. `take_focus` asks a pinned open to move it to the file.
+    Open {
+        path: PathBuf,
+        preview: bool,
+        take_focus: bool,
+    },
+    Reveal {
+        path: PathBuf,
+    },
+    OpenTerminal {
+        dir: PathBuf,
+    },
 }
 
 #[derive(Clone, Copy)]
 enum MenuCommand {
+    NewFile,
+    NewFolder,
     CopyPath,
     CopyRelativePath,
     Reveal,
@@ -115,9 +143,62 @@ struct MenuTarget {
     is_dir: bool,
 }
 
+struct NewEntry {
+    dir: PathBuf,
+    kind: EntryKind,
+    input: Entity<TextInput>,
+    focus_handle: FocusHandle,
+    check: NameCheck,
+    create_error: Option<String>,
+    settle_on_blur: bool,
+    _subscriptions: [Subscription; 2],
+}
+
+// GPUI sends keys and input method events only to elements drawn in the frame.
+struct OutOfSightField {
+    row: usize,
+    input: Entity<TextInput>,
+}
+
+impl UniformListDecoration for OutOfSightField {
+    fn compute(
+        &self,
+        visible_range: std::ops::Range<usize>,
+        _bounds: Bounds<Pixels>,
+        _scroll_offset: Point<Pixels>,
+        item_height: Pixels,
+        _item_count: usize,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> AnyElement {
+        if visible_range.contains(&self.row) {
+            return Empty.into_any_element();
+        }
+        div()
+            .relative()
+            .size_full()
+            .child(
+                div()
+                    .absolute()
+                    .top(item_height * self.row as f32)
+                    .w_full()
+                    .h(item_height)
+                    .child(self.input.clone()),
+            )
+            .into_any_element()
+    }
+}
+
 struct OpenMenu {
     view: Entity<ContextMenu<MenuCommand>>,
     _events: Subscription,
+}
+
+fn containing_dir(path: &Path, is_dir: bool) -> &Path {
+    match path.parent() {
+        Some(parent) if !is_dir => parent,
+        _ => path,
+    }
 }
 
 /// Returns `.` for `root` itself.
@@ -165,6 +246,7 @@ pub struct FileTree {
     scroll: UniformListScrollHandle,
     focus_handle: FocusHandle,
     menu: Option<OpenMenu>,
+    new_entry: Option<NewEntry>,
 }
 
 impl EventEmitter<FileTreeEvent> for FileTree {}
@@ -182,6 +264,7 @@ impl FileTree {
             scroll: UniformListScrollHandle::new(),
             focus_handle: cx.focus_handle(),
             menu: None,
+            new_entry: None,
         };
         tree.load(root, false, cx);
         tree
@@ -215,12 +298,22 @@ impl FileTree {
         self.read(vec![(dir, ignored)], cx);
     }
 
-    fn read(&mut self, targets: Vec<(PathBuf, bool)>, cx: &mut Context<Self>) {
-        self.next_stamp += 1;
-        let stamp = self.next_stamp;
-        for (dir, _) in &targets {
-            self.stamps.insert(dir.clone(), stamp);
+    fn load_if_unread(&mut self, dir: PathBuf, ignored: bool, cx: &mut Context<Self>) {
+        if !self.is_read_or_being_read(&dir) {
+            self.load(dir, ignored, cx);
         }
+    }
+
+    fn stamp_read(&mut self, targets: &[(PathBuf, bool)]) -> u64 {
+        self.next_stamp += 1;
+        for (dir, _) in targets {
+            self.stamps.insert(dir.clone(), self.next_stamp);
+        }
+        self.next_stamp
+    }
+
+    fn read(&mut self, targets: Vec<(PathBuf, bool)>, cx: &mut Context<Self>) {
+        let stamp = self.stamp_read(&targets);
         let root = self.root.clone();
         cx.spawn(async move |this, cx| {
             let reads = cx
@@ -308,7 +401,7 @@ impl FileTree {
         false
     }
 
-    fn is_reloadable(&self, dir: &Path) -> bool {
+    fn is_read_or_being_read(&self, dir: &Path) -> bool {
         matches!(
             self.dirs.get(dir),
             Some(DirState::Loaded(_) | DirState::Loading)
@@ -328,10 +421,10 @@ impl FileTree {
                 dirs.extend(
                     self.dirs
                         .keys()
-                        .filter(|dir| dir.starts_with(parent) && self.is_reloadable(dir))
+                        .filter(|dir| dir.starts_with(parent) && self.is_read_or_being_read(dir))
                         .cloned(),
                 );
-            } else if self.is_reloadable(parent) {
+            } else if self.is_read_or_being_read(parent) {
                 dirs.insert(parent.to_path_buf());
             }
         }
@@ -377,7 +470,7 @@ impl FileTree {
         let dirs = self
             .dirs
             .keys()
-            .filter(|dir| self.is_reloadable(dir))
+            .filter(|dir| self.is_read_or_being_read(dir))
             .cloned()
             .collect();
         self.reload(dirs, cx);
@@ -390,6 +483,18 @@ impl FileTree {
     }
 
     fn push_children(&self, dir: &Path, depth: usize, rows: &mut Vec<Row>) {
+        if self
+            .new_entry
+            .as_ref()
+            .is_some_and(|entry| entry.dir == dir)
+        {
+            rows.push(Row {
+                path: PathBuf::new(),
+                depth,
+                kind: RowKind::NewEntry,
+                ignored: false,
+            });
+        }
         match self.dirs.get(dir) {
             Some(DirState::Loaded(entries)) => {
                 for entry in entries {
@@ -433,17 +538,19 @@ impl FileTree {
         let ignored = row.ignored;
         if expanded {
             self.expanded.insert(path.clone());
-            if !matches!(
-                self.dirs.get(&path),
-                Some(DirState::Loaded(_) | DirState::Loading)
-            ) {
-                self.load(path, ignored, cx);
-            }
+            self.load_if_unread(path, ignored, cx);
         } else {
             self.expanded.remove(&path);
         }
         self.rebuild_rows();
         cx.notify();
+    }
+
+    fn index_of(&self, drawn: &Row) -> Option<usize> {
+        self.rows.iter().position(|row| {
+            row.path == drawn.path
+                && std::mem::discriminant(&row.kind) == std::mem::discriminant(&drawn.kind)
+        })
     }
 
     fn click_row(&mut self, index: usize, click_count: usize, cx: &mut Context<Self>) {
@@ -456,10 +563,202 @@ impl FileTree {
             RowKind::File => cx.emit(FileTreeEvent::Open {
                 path: row.path.clone(),
                 preview: click_count < 2,
+                take_focus: true,
             }),
-            RowKind::Unreadable => {}
+            RowKind::Unreadable | RowKind::NewEntry => {}
         }
         cx.notify();
+    }
+
+    fn is_name_field_focused(&self, window: &Window) -> bool {
+        self.new_entry
+            .as_ref()
+            .is_some_and(|entry| entry.focus_handle.is_focused(window))
+    }
+
+    fn begin_new_entry(
+        &mut self,
+        kind: EntryKind,
+        dir: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if dir != self.root {
+            self.expanded.insert(dir.clone());
+            let ignored = self.dir_ignored(&dir);
+            self.load_if_unread(dir.clone(), ignored, cx);
+        }
+        let placeholder: fn(Language) -> &'static str = match kind {
+            EntryKind::File => |language| texts_for(language).tree_file_name_placeholder,
+            EntryKind::Dir => |language| texts_for(language).tree_folder_name_placeholder,
+        };
+        let input = cx.new(|cx| TextInput::new(placeholder, FONT_SIZE_PX, INPUT_PADDING_PX, cx));
+        let events = cx.subscribe_in(
+            &input,
+            window,
+            |tree, _, event: &TextInputEvent, window, cx| match event {
+                TextInputEvent::Changed => tree.check_new_entry(cx),
+                TextInputEvent::Submit => tree.submit_new_entry(window, cx),
+            },
+        );
+        let focus_handle = input.read(cx).focus_handle().clone();
+        let blur = cx.on_blur(&focus_handle, window, |tree, window, cx| {
+            tree.settle_if_focus_left(window, cx)
+        });
+        window.focus(&focus_handle, cx);
+        self.new_entry = Some(NewEntry {
+            dir,
+            kind,
+            input,
+            focus_handle,
+            check: NameCheck::Empty,
+            create_error: None,
+            settle_on_blur: true,
+            _subscriptions: [events, blur],
+        });
+        self.rebuild_rows();
+        if let Some(index) = self
+            .rows
+            .iter()
+            .position(|row| row.kind == RowKind::NewEntry)
+        {
+            self.scroll.scroll_to_item(index, ScrollStrategy::Nearest);
+        }
+        cx.notify();
+    }
+
+    fn new_entry_at_selection(
+        &mut self,
+        kind: EntryKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_name_field_focused(window) {
+            return;
+        }
+        let dir = match self.selected_index().map(|index| &self.rows[index]) {
+            Some(row) => containing_dir(&row.path, row.kind != RowKind::File).to_path_buf(),
+            None => self.root.clone(),
+        };
+        self.begin_new_entry(kind, dir, window, cx);
+    }
+
+    fn check_new_entry(&mut self, cx: &mut Context<Self>) {
+        let Some(entry) = &mut self.new_entry else {
+            return;
+        };
+        entry.check = project::check_name(&entry.dir, entry.input.read(cx).text(), entry.kind);
+        entry.create_error = None;
+        cx.notify();
+    }
+
+    fn submit_new_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.check_new_entry(cx);
+        let Some(check) = self.new_entry.as_ref().map(|entry| entry.check.clone()) else {
+            return;
+        };
+        match check {
+            NameCheck::Ok { path, kind, .. } => {
+                if self.try_create_entry(&path, kind, cx) {
+                    window.focus(&self.focus_handle, cx);
+                    self.select_and_open_created(path, kind, true, cx);
+                }
+            }
+            NameCheck::Empty => self.cancel_new_entry(window, cx),
+            NameCheck::Error(_) => {}
+        }
+    }
+
+    fn settle_if_focus_left(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.is_window_active() && !self.is_name_field_focused(window) {
+            self.create_or_drop_new_entry(cx);
+        }
+    }
+
+    fn create_or_drop_new_entry(&mut self, cx: &mut Context<Self>) {
+        let Some(entry) = &mut self.new_entry else {
+            return;
+        };
+        if !std::mem::take(&mut entry.settle_on_blur) {
+            return;
+        }
+        self.check_new_entry(cx);
+        match self.new_entry.as_ref().map(|entry| entry.check.clone()) {
+            Some(NameCheck::Ok { path, kind, .. }) => {
+                if self.try_create_entry(&path, kind, cx) {
+                    self.select_and_open_created(path, kind, false, cx);
+                }
+            }
+            _ => self.drop_new_entry(cx),
+        }
+    }
+
+    fn try_create_entry(&mut self, path: &Path, kind: EntryKind, cx: &mut Context<Self>) -> bool {
+        let Err(error) = project::create_entry(path, kind) else {
+            return true;
+        };
+        log::warn!("failed to create {}: {error}", path.display());
+        if let Some(entry) = &mut self.new_entry {
+            entry.create_error = Some(error.to_string());
+        }
+        cx.notify();
+        false
+    }
+
+    fn select_and_open_created(
+        &mut self,
+        path: PathBuf,
+        kind: EntryKind,
+        take_focus: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self.new_entry.take() else {
+            return;
+        };
+        let targets: Vec<(PathBuf, bool)> = path
+            .ancestors()
+            .skip(1)
+            .take_while(|dir| dir.starts_with(&entry.dir))
+            .map(|dir| (dir.to_path_buf(), self.dir_ignored(dir)))
+            .collect();
+        for (dir, _) in &targets {
+            if *dir != self.root {
+                self.expanded.insert(dir.clone());
+            }
+        }
+        let stamp = self.stamp_read(&targets);
+        let reads = read_dirs(&self.root, targets);
+        self.selected = Some(path.clone());
+        self.finish_read(stamp, reads, cx);
+        if let Some(index) = self.selected_index() {
+            self.scroll.scroll_to_item(index, ScrollStrategy::Nearest);
+        }
+        if kind == EntryKind::File {
+            cx.emit(FileTreeEvent::Open {
+                path,
+                preview: false,
+                take_focus,
+            });
+        }
+    }
+
+    fn drop_new_entry(&mut self, cx: &mut Context<Self>) {
+        self.new_entry = None;
+        self.rebuild_rows();
+        cx.notify();
+    }
+
+    fn drop_vanished_new_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_name_field_focused(window) {
+            self.cancel_new_entry(window, cx);
+        } else {
+            self.drop_new_entry(cx);
+        }
+    }
+
+    fn cancel_new_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle, cx);
+        self.drop_new_entry(cx);
     }
 
     fn open_menu(
@@ -469,14 +768,19 @@ impl FileTree {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let target = match index.and_then(|index| self.rows.get(index)) {
+        let row = index.and_then(|index| self.rows.get(index)).cloned();
+        if self.is_name_field_focused(window) {
+            window.focus(&self.focus_handle, cx);
+            self.create_or_drop_new_entry(cx);
+        }
+        let target = match row {
             Some(row) => {
                 if row.is_selectable() {
                     self.selected = Some(row.path.clone());
                 }
                 MenuTarget {
-                    path: row.path.clone(),
                     is_dir: row.kind != RowKind::File,
+                    path: row.path,
                 }
             }
             None => MenuTarget {
@@ -494,6 +798,17 @@ impl FileTree {
             })
         };
         let entries = vec![
+            item(
+                "file-tree-menu-new-file",
+                texts.tree_new_file,
+                MenuCommand::NewFile,
+            ),
+            item(
+                "file-tree-menu-new-folder",
+                texts.tree_new_folder,
+                MenuCommand::NewFolder,
+            ),
+            MenuEntry::Separator,
             item(
                 "file-tree-menu-copy-path",
                 texts.tree_copy_path,
@@ -517,10 +832,10 @@ impl FileTree {
             ),
         ];
         let menu = cx.new(|cx| ContextMenu::new("file-tree-menu", position, entries, window, cx));
-        let events = cx.subscribe(&menu, move |tree, _, event, cx| {
+        let events = cx.subscribe_in(&menu, window, move |tree, _, event, window, cx| {
             tree.menu = None;
             if let ContextMenuEvent::Chosen(command) = event {
-                tree.run_menu_command(*command, &target, cx);
+                tree.run_menu_command(*command, &target, window, cx);
             }
             cx.notify();
         });
@@ -535,10 +850,14 @@ impl FileTree {
         &mut self,
         command: MenuCommand,
         target: &MenuTarget,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let path = &target.path;
+        let dir = containing_dir(path, target.is_dir).to_path_buf();
         match command {
+            MenuCommand::NewFile => self.begin_new_entry(EntryKind::File, dir, window, cx),
+            MenuCommand::NewFolder => self.begin_new_entry(EntryKind::Dir, dir, window, cx),
             MenuCommand::CopyPath => {
                 let text = path.to_string_lossy().into_owned();
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -548,15 +867,7 @@ impl FileTree {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
             }
             MenuCommand::Reveal => cx.emit(FileTreeEvent::Reveal { path: path.clone() }),
-            MenuCommand::OpenTerminal => {
-                let dir = match path.parent() {
-                    Some(parent) if !target.is_dir => parent,
-                    _ => path,
-                };
-                cx.emit(FileTreeEvent::OpenTerminal {
-                    dir: dir.to_path_buf(),
-                });
-            }
+            MenuCommand::OpenTerminal => cx.emit(FileTreeEvent::OpenTerminal { dir }),
         }
     }
 
@@ -634,9 +945,108 @@ impl FileTree {
             RowKind::File => cx.emit(FileTreeEvent::Open {
                 path: self.rows[index].path.clone(),
                 preview: false,
+                take_focus: true,
             }),
-            RowKind::Unreadable => {}
+            RowKind::Unreadable | RowKind::NewEntry => {}
         }
+    }
+
+    fn indented_content(&self, index: usize, depth: usize, theme: &Theme) -> Div {
+        let mut content = div()
+            .relative()
+            .flex()
+            .items_center()
+            .size_full()
+            .rounded(px(theme.radius.medium))
+            .pl(px(ROW_PADDING_PX + INDENT_PX * depth as f32))
+            .pr(px(ROW_PADDING_PX))
+            .text_size(px(FONT_SIZE_PX))
+            .whitespace_nowrap()
+            .overflow_hidden();
+        for level in 0..depth {
+            let center = ROW_PADDING_PX + INDENT_PX * level as f32 + CHEVRON_SLOT_PX / 2.0;
+            content = content.child(
+                div()
+                    .debug_selector(|| format!("tree-guide-{index}-{level}"))
+                    .absolute()
+                    .top_0()
+                    .h_full()
+                    .left(px(center - GUIDE_WIDTH_PX / 2.0))
+                    .w(px(GUIDE_WIDTH_PX))
+                    .bg(theme.border.guide),
+            );
+        }
+        content
+    }
+
+    fn render_new_entry(
+        &self,
+        entry: &NewEntry,
+        index: usize,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let theme = *Theme::of(cx);
+        let depth = self.rows[index].depth;
+        let kind = match &entry.check {
+            NameCheck::Ok { kind, .. } => *kind,
+            _ => entry.kind,
+        };
+        let (chevron, kind_icon) = match kind {
+            EntryKind::Dir => (Some(Icon::ChevronRight), Icon::Folder),
+            EntryKind::File => (None, file_icon(Path::new(entry.input.read(cx).text()))),
+        };
+        let message = new_entry_message(entry, cx);
+        let invalid = matches!(message, Some((Severity::Error, _)));
+        let focused = entry.focus_handle.is_focused(window);
+        let content = self
+            .indented_content(index, depth, &theme)
+            .child(chevron_slot(index, chevron, theme.text.muted))
+            .child(kind_icon_element(index, kind_icon, theme.text.muted))
+            .child(
+                input_frame(InputState::of(invalid, focused), &theme)
+                    .debug_selector(|| "new-entry-field".into())
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(entry.input.clone()),
+            );
+        let left = ROW_PADDING_PX + INDENT_PX * depth as f32 + CHEVRON_SLOT_PX;
+        div()
+            .id("file-tree-new-entry")
+            .debug_selector(|| "new-entry-row".into())
+            .relative()
+            .w_full()
+            .h(px(ROW_HEIGHT_PX))
+            .px(px(SELECTION_MARGIN_PX))
+            .child(content)
+            .children(message.map(|(severity, text)| {
+                let (name, color) = match severity {
+                    Severity::Error => ("error", theme.status.error),
+                    Severity::Warning => ("warning", theme.status.warning),
+                };
+                div()
+                    .absolute()
+                    .top(px(ROW_HEIGHT_PX))
+                    .left(px(left))
+                    .child(deferred(
+                        anchored().snap_to_window().child(
+                            overlay_surface(&theme)
+                                .debug_selector({
+                                    let text = text.clone();
+                                    move || format!("new-entry-{name}:{text}")
+                                })
+                                .occlude()
+                                .px(px(MESSAGE_PADDING_PX))
+                                .text_size(px(FONT_SIZE_PX))
+                                .text_color(color)
+                                .whitespace_nowrap()
+                                .child(text),
+                        ),
+                    ))
+            }))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
     }
 
     fn render_row(
@@ -658,55 +1068,14 @@ impl FileTree {
             RowKind::Dir { expanded: true } => (Some(Icon::ChevronDown), Some(Icon::FolderOpen)),
             RowKind::Dir { expanded: false } => (Some(Icon::ChevronRight), Some(Icon::Folder)),
             RowKind::File => (None, Some(file_icon(&row.path))),
-            RowKind::Unreadable => (None, None),
+            RowKind::Unreadable | RowKind::NewEntry => (None, None),
         };
-        let mut content = div()
-            .relative()
-            .flex()
-            .items_center()
-            .size_full()
-            .rounded(px(theme.radius.medium))
-            .pl(px(ROW_PADDING_PX + INDENT_PX * row.depth as f32))
-            .pr(px(ROW_PADDING_PX))
-            .text_size(px(FONT_SIZE_PX))
+        let mut content = self
+            .indented_content(index, row.depth, &theme)
             .text_color(color)
-            .whitespace_nowrap()
-            .overflow_hidden();
-        for level in 0..row.depth {
-            let center = ROW_PADDING_PX + INDENT_PX * level as f32 + CHEVRON_SLOT_PX / 2.0;
-            content = content.child(
-                div()
-                    .debug_selector(|| format!("tree-guide-{index}-{level}"))
-                    .absolute()
-                    .top_0()
-                    .h_full()
-                    .left(px(center - GUIDE_WIDTH_PX / 2.0))
-                    .w(px(GUIDE_WIDTH_PX))
-                    .bg(theme.border.guide),
-            );
-        }
-        let chevron_slot =
-            div()
-                .w(px(CHEVRON_SLOT_PX))
-                .flex_none()
-                .when_some(chevron, |slot, chevron| {
-                    slot.child(
-                        icon(chevron)
-                            .debug_selector(|| format!("tree-chevron-{index}-{}", chevron.path()))
-                            .size(px(CHEVRON_SLOT_PX))
-                            .text_color(icon_color),
-                    )
-                });
-        content = content.child(chevron_slot);
+            .child(chevron_slot(index, chevron, icon_color));
         if let Some(kind_icon) = kind_icon {
-            content = content.child(
-                icon(kind_icon)
-                    .debug_selector(|| format!("tree-icon-{index}-{}", kind_icon.path()))
-                    .flex_none()
-                    .size(px(ICON_PX))
-                    .mr(px(ICON_GAP_PX))
-                    .text_color(icon_color),
-            );
+            content = content.child(kind_icon_element(index, kind_icon, icon_color));
         }
         let label = row.label(cx);
         content = if row.kind == RowKind::Unreadable {
@@ -724,24 +1093,85 @@ impl FileTree {
         if selected {
             content = content.bg(theme.selection.row_background(focused));
         }
+        let id = match row.kind {
+            RowKind::Unreadable => ElementId::from(("file-tree-row", index)),
+            _ => ElementId::Path(row.path.as_path().into()),
+        };
+        let clicked = row.clone();
+        let right_clicked = row.clone();
         div()
-            .id(("file-tree-row", index))
+            .id(id)
             .w_full()
             .h(px(ROW_HEIGHT_PX))
             .px(px(SELECTION_MARGIN_PX))
             .child(content)
             .cursor_pointer()
             .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                this.click_row(index, event.click_count(), cx)
+                if let Some(index) = this.index_of(&clicked) {
+                    this.click_row(index, event.click_count(), cx)
+                }
             }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    this.open_menu(Some(index), event.position, window, cx);
+                    let index = this.index_of(&right_clicked);
+                    this.open_menu(index, event.position, window, cx);
                     cx.stop_propagation();
                 }),
             )
     }
+}
+
+fn chevron_slot(index: usize, chevron: Option<Icon>, color: Color) -> Div {
+    div()
+        .w(px(CHEVRON_SLOT_PX))
+        .flex_none()
+        .when_some(chevron, |slot, chevron| {
+            slot.child(
+                icon(chevron)
+                    .debug_selector(|| format!("tree-chevron-{index}-{}", chevron.path()))
+                    .size(px(CHEVRON_SLOT_PX))
+                    .text_color(color),
+            )
+        })
+}
+
+fn kind_icon_element(index: usize, kind_icon: Icon, color: Color) -> impl IntoElement {
+    icon(kind_icon)
+        .debug_selector(|| format!("tree-icon-{index}-{}", kind_icon.path()))
+        .flex_none()
+        .size(px(ICON_PX))
+        .mr(px(ICON_GAP_PX))
+        .text_color(color)
+}
+
+#[derive(Clone, Copy)]
+enum Severity {
+    Error,
+    Warning,
+}
+
+fn new_entry_message(entry: &NewEntry, cx: &App) -> Option<(Severity, String)> {
+    if let Some(error) = &entry.create_error {
+        return Some((Severity::Error, error.clone()));
+    }
+    let texts = texts(cx);
+    let (severity, text) = match &entry.check {
+        NameCheck::Error(error) => {
+            let text = match error {
+                NameError::Blank => texts.tree_name_blank,
+                NameError::Invalid => texts.tree_name_invalid,
+                NameError::Exists => texts.tree_name_exists,
+            };
+            (Severity::Error, text)
+        }
+        NameCheck::Ok {
+            warning: Some(NameWarning::Whitespace),
+            ..
+        } => (Severity::Warning, texts.tree_name_whitespace),
+        NameCheck::Ok { warning: None, .. } | NameCheck::Empty => return None,
+    };
+    Some((severity, text.to_owned()))
 }
 
 fn icon_color(theme: &Theme, ignored: bool) -> Color {
@@ -755,6 +1185,30 @@ fn icon_color(theme: &Theme, ignored: bool) -> Color {
 impl Render for FileTree {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus_handle.contains_focused(window, cx);
+        let naming = self.is_name_field_focused(window);
+        if let Some(entry) = &mut self.new_entry {
+            if !self.rows.iter().any(|row| row.kind == RowKind::NewEntry) {
+                cx.defer_in(window, |tree, window, cx| {
+                    tree.drop_vanished_new_entry(window, cx)
+                });
+            } else if naming {
+                entry.settle_on_blur = true;
+            } else if entry.settle_on_blur {
+                cx.defer_in(window, |tree, window, cx| {
+                    tree.settle_if_focus_left(window, cx)
+                });
+            }
+        }
+        let field = self.new_entry.as_ref().and_then(|entry| {
+            let row = self
+                .rows
+                .iter()
+                .position(|row| row.kind == RowKind::NewEntry)?;
+            Some(OutOfSightField {
+                row,
+                input: entry.input.clone(),
+            })
+        });
         div()
             .id("file-tree")
             .key_context(KEY_CONTEXT)
@@ -771,30 +1225,66 @@ impl Render for FileTree {
                     this.open_menu(None, event.position, window, cx)
                 }),
             )
-            .on_action(
-                cx.listener(|this, _: &SelectPreviousEntry, _, cx| this.select_adjacent(false, cx)),
-            )
-            .on_action(
-                cx.listener(|this, _: &SelectNextEntry, _, cx| this.select_adjacent(true, cx)),
-            )
-            .on_action(cx.listener(|this, _: &ExpandEntry, _, cx| this.expand_selected(cx)))
-            .on_action(cx.listener(|this, _: &CollapseEntry, _, cx| this.collapse_selected(cx)))
-            .on_action(cx.listener(|this, _: &ConfirmEntry, _, cx| this.confirm_selected(cx)))
+            .on_action(cx.listener(|this, _: &SelectPreviousEntry, window, cx| {
+                if !this.is_name_field_focused(window) {
+                    this.select_adjacent(false, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SelectNextEntry, window, cx| {
+                if !this.is_name_field_focused(window) {
+                    this.select_adjacent(true, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ExpandEntry, window, cx| {
+                if !this.is_name_field_focused(window) {
+                    this.expand_selected(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &CollapseEntry, window, cx| {
+                if !this.is_name_field_focused(window) {
+                    this.collapse_selected(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ConfirmEntry, window, cx| {
+                if !this.is_name_field_focused(window) {
+                    this.confirm_selected(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &NewFile, window, cx| {
+                this.new_entry_at_selection(EntryKind::File, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &NewFolder, window, cx| {
+                this.new_entry_at_selection(EntryKind::Dir, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &CancelNewEntry, window, cx| {
+                if this.new_entry.is_some() {
+                    this.cancel_new_entry(window, cx);
+                } else {
+                    cx.propagate();
+                }
+            }))
             .child(
                 uniform_list(
                     "file-tree-rows",
                     self.rows.len(),
-                    cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                    cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
                         let selected = this.selected_index();
                         range
-                            .map(|index| {
-                                this.render_row(index, selected == Some(index), focused, cx)
+                            .map(|index| match &this.new_entry {
+                                Some(entry) if this.rows[index].kind == RowKind::NewEntry => {
+                                    this.render_new_entry(entry, index, window, cx)
+                                }
+                                _ => this.render_row(index, selected == Some(index), focused, cx),
                             })
                             .collect::<Vec<_>>()
                     }),
                 )
                 .track_scroll(&self.scroll)
-                .size_full(),
+                .size_full()
+                .map(|list| match field {
+                    Some(field) => list.with_decoration(field),
+                    None => list,
+                }),
             )
             .children(self.menu.as_ref().map(|menu| menu.view.clone()))
     }
@@ -802,13 +1292,13 @@ impl Render for FileTree {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::fs;
 
     use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, point};
     use tempfile::TempDir;
 
     use super::*;
-    use ui::settings::Language;
     use ui::test_support::{assert_eventually_in, clipboard_text, draw, is_drawn, project};
 
     fn open_tree<'a>(
@@ -1421,9 +1911,9 @@ mod tests {
         cx.update(|_, cx| ui::context_menu::bind_keys(cx));
         draw(cx);
 
-        // Act: Right click below the row and choose the first item with the keys.
+        // Act: Right click below the row and choose Copy Path with the keys.
         right_click(cx, row_position(10));
-        cx.simulate_keystrokes("down enter");
+        cx.simulate_keystrokes("down down down enter");
         draw(cx);
 
         // Assert: The absolute path of the root is copied.
@@ -1468,6 +1958,8 @@ mod tests {
             (
                 Language::En,
                 [
+                    "file-tree-menu-new-file-label:New File",
+                    "file-tree-menu-new-folder-label:New Folder",
                     "file-tree-menu-copy-path-label:Copy Path",
                     "file-tree-menu-copy-relative-path-label:Copy Relative Path",
                     "file-tree-menu-reveal-label:Reveal in Finder",
@@ -1477,6 +1969,8 @@ mod tests {
             (
                 Language::Ja,
                 [
+                    "file-tree-menu-new-file-label:新しいファイル",
+                    "file-tree-menu-new-folder-label:新しいフォルダ",
                     "file-tree-menu-copy-path-label:パスをコピー",
                     "file-tree-menu-copy-relative-path-label:相対パスをコピー",
                     "file-tree-menu-reveal-label:Finder で表示",
@@ -1599,5 +2093,803 @@ mod tests {
         tree.read_with(cx, |tree, _| {
             assert_eq!(tree.selected(), Some(root.join("z.txt").as_path()));
         });
+    }
+
+    fn open_focused_tree<'a>(
+        cx: &'a mut TestAppContext,
+        files: &[&str],
+    ) -> (
+        TempDir,
+        PathBuf,
+        Entity<FileTree>,
+        &'a mut VisualTestContext,
+    ) {
+        let (dir, root, tree, cx) = open_tree(cx, files);
+        cx.update(|window, cx| {
+            bind_keys(cx);
+            ui::context_menu::bind_keys(cx);
+            ui::text_input::bind_keys(cx);
+            window.activate_window();
+            let handle = tree.read(cx).focus_handle.clone();
+            window.focus(&handle, cx);
+        });
+        draw(cx);
+        (dir, root, tree, cx)
+    }
+
+    fn keys(cx: &mut VisualTestContext, keystrokes: &str) {
+        cx.simulate_keystrokes(keystrokes);
+        draw(cx);
+    }
+
+    fn type_name(cx: &mut VisualTestContext, name: &str) {
+        cx.simulate_input(name);
+        draw(cx);
+    }
+
+    fn opened_files(
+        tree: &Entity<FileTree>,
+        cx: &mut VisualTestContext,
+    ) -> std::rc::Rc<std::cell::RefCell<Vec<(PathBuf, bool)>>> {
+        let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        cx.update(|_, cx| {
+            let opened = opened.clone();
+            cx.subscribe(tree, move |_, event, _| {
+                if let FileTreeEvent::Open { path, preview, .. } = event {
+                    opened.borrow_mut().push((path.clone(), *preview));
+                }
+            })
+            .detach();
+        });
+        opened
+    }
+
+    fn rows_of(tree: &Entity<FileTree>, cx: &mut VisualTestContext) -> Vec<String> {
+        tree.read_with(cx, |tree, _| names(tree))
+    }
+
+    fn selection(tree: &Entity<FileTree>, cx: &mut VisualTestContext) -> Option<PathBuf> {
+        tree.read_with(cx, |tree, _| tree.selected.clone())
+    }
+
+    /// The kind of the entry being named and whether its field has the focus.
+    fn new_entry_state(
+        tree: &Entity<FileTree>,
+        cx: &mut VisualTestContext,
+    ) -> Option<(EntryKind, bool)> {
+        cx.update(|window, cx| {
+            tree.read(cx)
+                .new_entry
+                .as_ref()
+                .map(|entry| (entry.kind, entry.focus_handle.is_focused(window)))
+        })
+    }
+
+    fn tree_has_focus(tree: &Entity<FileTree>, cx: &mut VisualTestContext) -> bool {
+        cx.update(|window, cx| tree.read(cx).focus_handle.is_focused(window))
+    }
+
+    fn typed(tree: &Entity<FileTree>, cx: &mut VisualTestContext) -> String {
+        tree.read_with(cx, |tree, cx| {
+            let entry = tree.new_entry.as_ref().expect("an entry is being named");
+            entry.input.read(cx).text().to_owned()
+        })
+    }
+
+    // Summary: The new file and new folder keys put the field first among the children of the
+    // selected folder, of the folder of the selected file, or of the root, and focus it.
+    #[gpui::test]
+    fn the_keys_put_a_focused_field_in_the_target_folder(cx: &mut TestAppContext) {
+        // Arrange: A closed folder and a file in the root.
+        let (_dir, root, tree, cx) = open_focused_tree(cx, &["d/x.txt", "z.txt"]);
+        let cases: [(&str, Option<&str>, EntryKind, &[&str]); 4] = [
+            ("cmd-n", None, EntryKind::File, &["", "d/", "z.txt"]),
+            (
+                "cmd-n",
+                Some("z.txt"),
+                EntryKind::File,
+                &["", "d/", "z.txt"],
+            ),
+            (
+                "cmd-n",
+                Some("d"),
+                EntryKind::File,
+                &["d/", "  ", "  x.txt", "z.txt"],
+            ),
+            (
+                "alt-cmd-n",
+                Some("d/x.txt"),
+                EntryKind::Dir,
+                &["d/", "  ", "  x.txt", "z.txt"],
+            ),
+        ];
+
+        for (key, selected, kind, rows) in cases {
+            // Act: Select the row and press the key.
+            tree.update(cx, |tree, _| {
+                tree.selected = selected.map(|name| root.join(name));
+            });
+            keys(cx, key);
+
+            // Assert: The field is in the folder and has the focus.
+            wait_for_rows(cx, &tree, rows);
+            assert_eq!(
+                new_entry_state(&tree, cx),
+                Some((kind, true)),
+                "{selected:?}"
+            );
+
+            keys(cx, "escape");
+        }
+    }
+
+    // Summary: The menu items start a field in the clicked folder, in the folder of the clicked
+    // file, and in the root below the rows.
+    #[gpui::test]
+    fn the_menu_items_start_a_field(cx: &mut TestAppContext) {
+        // Arrange: A folder and a file.
+        let (_dir, _root, tree, cx) = open_focused_tree(cx, &["d/x.txt", "z.txt"]);
+
+        // Act: Choose the new file item on the folder.
+        right_click(cx, row_position(0));
+        choose(cx, "file-tree-menu-new-file");
+
+        // Assert: A focused file field is inside the folder.
+        wait_for_rows(cx, &tree, &["d/", "  ", "  x.txt", "z.txt"]);
+        assert_eq!(new_entry_state(&tree, cx), Some((EntryKind::File, true)));
+
+        // Act: Cancel, and choose the new folder item below the rows.
+        keys(cx, "escape");
+        right_click(cx, row_position(10));
+        choose(cx, "file-tree-menu-new-folder");
+
+        // Assert: A focused folder field is in the root.
+        wait_for_rows(cx, &tree, &["", "d/", "  x.txt", "z.txt"]);
+        assert_eq!(new_entry_state(&tree, cx), Some((EntryKind::Dir, true)));
+
+        for (item, kind) in [
+            ("file-tree-menu-new-file", EntryKind::File),
+            ("file-tree-menu-new-folder", EntryKind::Dir),
+        ] {
+            // Act: Cancel, and choose the item on the file in the folder.
+            keys(cx, "escape");
+            right_click(cx, row_position(1));
+            choose(cx, item);
+
+            // Assert: A focused field is in the folder of the file.
+            wait_for_rows(cx, &tree, &["d/", "  ", "  x.txt", "z.txt"]);
+            assert_eq!(new_entry_state(&tree, cx), Some((kind, true)), "{item}");
+        }
+    }
+
+    // Summary: Enter creates the file with the folders on the way, selects it, and asks to open
+    // it for keeps.
+    #[gpui::test]
+    fn enter_creates_selects_and_opens_a_file(cx: &mut TestAppContext) {
+        // Arrange: Start a file in the root and record the opened files.
+        let (_dir, root, tree, cx) = open_focused_tree(cx, &["z.txt"]);
+        let opened = opened_files(&tree, cx);
+        keys(cx, "cmd-n");
+
+        // Act: Type a nested name and press Enter.
+        type_name(cx, "a/b.txt");
+        keys(cx, "enter");
+
+        // Assert: The file exists, its folder is open, it is selected and opened, and the tree
+        // has the focus.
+        let path = root.join("a/b.txt");
+        assert!(path.is_file());
+        assert_eq!(rows_of(&tree, cx), ["a/", "  b.txt", "z.txt"]);
+        assert_eq!(selection(&tree, cx), Some(path.clone()));
+        assert_eq!(*opened.borrow(), [(path, false)]);
+        assert!(tree_has_focus(&tree, cx));
+    }
+
+    // Summary: A folder field and a name with a trailing slash make a folder that is selected
+    // and not opened.
+    #[gpui::test]
+    fn enter_creates_and_selects_a_folder(cx: &mut TestAppContext) {
+        // Arrange: A file, and a record of the opened files.
+        let (_dir, root, tree, cx) = open_focused_tree(cx, &["z.txt"]);
+        let opened = opened_files(&tree, cx);
+
+        for (key, name) in [("alt-cmd-n", "made"), ("cmd-n", "slashed/")] {
+            tree.update(cx, |tree, _| tree.selected = None);
+
+            // Act: Type the name and press Enter.
+            keys(cx, key);
+            type_name(cx, name);
+            keys(cx, "enter");
+
+            // Assert: It is a folder, and it is selected.
+            let path = root.join(name.trim_end_matches('/'));
+            assert!(path.is_dir(), "{name}");
+            assert_eq!(selection(&tree, cx), Some(path), "{name}");
+        }
+
+        // Assert: Nothing was opened.
+        assert!(opened.borrow().is_empty());
+    }
+
+    // Summary: An error is shown under the field as the name is typed, and Enter creates nothing.
+    #[gpui::test]
+    fn errors_are_shown_while_typing_and_block_enter(cx: &mut TestAppContext) {
+        // Arrange: A file in a folder, and a record of the opened files.
+        let (_dir, root, tree, cx) = open_focused_tree(cx, &["d/x.txt"]);
+        let opened = opened_files(&tree, cx);
+        tree.update(cx, |tree, _| tree.selected = Some(root.join("d")));
+        let cases = [
+            ("  ", "new-entry-error:The name can't be only spaces"),
+            ("../out", "new-entry-error:This name can't be used"),
+            (
+                "x.txt",
+                "new-entry-error:A file or folder with this name already exists",
+            ),
+        ];
+
+        for (name, message) in cases {
+            // Act: Type the name and press Enter.
+            keys(cx, "cmd-n");
+            type_name(cx, name);
+            let shown = is_drawn(cx, message.to_owned());
+            keys(cx, "enter");
+
+            // Assert: The message was shown, and the field stays with the text.
+            assert!(shown, "{name}");
+            assert_eq!(typed(&tree, cx), name);
+            keys(cx, "escape");
+        }
+
+        // Assert: Nothing was made or opened.
+        assert!(!root.join("out").exists());
+        assert_eq!(fs::read_to_string(root.join("d/x.txt")).unwrap(), "x");
+        assert!(opened.borrow().is_empty());
+    }
+
+    // Summary: Surrounding whitespace only warns, and Enter creates the name as typed.
+    #[gpui::test]
+    fn a_whitespace_warning_does_not_block_enter(cx: &mut TestAppContext) {
+        // Arrange: Start a file in an empty root.
+        let (_dir, root, _tree, cx) = open_focused_tree(cx, &[]);
+        keys(cx, "cmd-n");
+
+        // Act: Type a name that ends with a space.
+        type_name(cx, "w.txt ");
+
+        // Assert: A warning is shown.
+        assert!(is_drawn(
+            cx,
+            "new-entry-warning:The name starts or ends with a space".to_owned()
+        ));
+
+        // Act: Press Enter.
+        keys(cx, "enter");
+
+        // Assert: The file has the name as typed.
+        assert!(root.join("w.txt ").is_file());
+    }
+
+    // Summary: Enter on an empty field gives up and returns the focus to the tree.
+    #[gpui::test]
+    fn enter_on_an_empty_field_gives_up(cx: &mut TestAppContext) {
+        // Arrange: Start a file.
+        let (_dir, _root, tree, cx) = open_focused_tree(cx, &["z.txt"]);
+        keys(cx, "cmd-n");
+
+        // Act: Press Enter.
+        keys(cx, "enter");
+
+        // Assert: The field is gone and the tree has the focus.
+        assert_eq!(rows_of(&tree, cx), ["z.txt"]);
+        assert!(tree_has_focus(&tree, cx));
+    }
+
+    // Summary: A file that appeared after the name was typed is not overwritten.
+    #[gpui::test]
+    fn a_file_that_appeared_meanwhile_is_kept(cx: &mut TestAppContext) {
+        // Arrange: Type a free name, then put a file there.
+        let (_dir, root, tree, cx) = open_focused_tree(cx, &[]);
+        keys(cx, "cmd-n");
+        type_name(cx, "late.txt");
+        fs::write(root.join("late.txt"), "theirs").unwrap();
+
+        // Act: Press Enter.
+        keys(cx, "enter");
+
+        // Assert: The content stays, and the field stays.
+        assert_eq!(fs::read_to_string(root.join("late.txt")).unwrap(), "theirs");
+        assert_eq!(typed(&tree, cx), "late.txt");
+    }
+
+    // Summary: Escape removes the field without creating, and returns the focus to the tree.
+    #[gpui::test]
+    fn escape_cancels_and_focuses_the_tree(cx: &mut TestAppContext) {
+        // Arrange: Type a name.
+        let (_dir, root, tree, cx) = open_focused_tree(cx, &["z.txt"]);
+        keys(cx, "cmd-n");
+        type_name(cx, "gone.txt");
+
+        // Act: Press Escape.
+        keys(cx, "escape");
+
+        // Assert: There is no field and no file, and the tree has the focus.
+        assert_eq!(rows_of(&tree, cx), ["z.txt"]);
+        assert!(!root.join("gone.txt").exists());
+        assert!(tree_has_focus(&tree, cx));
+    }
+
+    // Summary: Moving the focus away inside the active window creates a valid name, and gives
+    // up an invalid one.
+    #[gpui::test]
+    fn losing_the_focus_creates_only_a_valid_name(cx: &mut TestAppContext) {
+        // Arrange: A file, and another place to focus.
+        let (_dir, root, tree, cx) = open_focused_tree(cx, &["z.txt"]);
+        let elsewhere = cx.update(|_, cx| cx.focus_handle());
+
+        for (name, rows) in [
+            ("..", vec!["z.txt"]),
+            ("  ", vec!["z.txt"]),
+            ("kept.txt", vec!["kept.txt", "z.txt"]),
+        ] {
+            keys(cx, "cmd-n");
+            type_name(cx, name);
+
+            // Act: Focus the other place.
+            cx.update(|window, cx| window.focus(&elsewhere, cx));
+            draw(cx);
+
+            // Assert: The field is gone, and only a valid name became a file.
+            assert_eq!(new_entry_state(&tree, cx), None, "{name}");
+            assert_eq!(rows_of(&tree, cx), rows, "{name}");
+            cx.update(|window, cx| {
+                let handle = tree.read(cx).focus_handle.clone();
+                window.focus(&handle, cx);
+                tree.update(cx, |tree, _| tree.selected = None);
+            });
+            draw(cx);
+        }
+        assert!(root.join("kept.txt").is_file());
+    }
+
+    // Summary: A right click while naming creates the valid name, and the closed menu gives the
+    // focus back to the tree.
+    #[gpui::test]
+    fn a_right_click_while_naming_creates_and_opens_the_menu(cx: &mut TestAppContext) {
+        // Arrange: Type a name above a file.
+        let (_dir, root, tree, cx) = open_focused_tree(cx, &["z.txt"]);
+        keys(cx, "cmd-n");
+        type_name(cx, "a.txt");
+
+        // Act: Right click below the rows.
+        right_click(cx, row_position(10));
+
+        // Assert: The file exists and the menu is open.
+        assert!(root.join("a.txt").is_file());
+        assert!(cx.debug_bounds("file-tree-menu").is_some());
+
+        // Act: Close the menu.
+        keys(cx, "escape");
+
+        // Assert: The tree has the focus.
+        assert!(tree_has_focus(&tree, cx));
+    }
+
+    const NOTIFIES_OF_A_RETRY_LOOP: usize = 100;
+
+    // Summary: A creation that fails when the focus leaves keeps the field and its error, and is
+    // not tried again.
+    #[gpui::test]
+    fn a_failure_after_losing_the_focus_keeps_the_field(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Arrange: Make the root read-only and type a name.
+        let (_dir, root, tree, cx) = open_focused_tree(cx, &[]);
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o555)).unwrap();
+        let restore = LockedDir(root.clone());
+        let error = fs::File::create(root.join("no.txt")).unwrap_err();
+        keys(cx, "cmd-n");
+        type_name(cx, "no.txt");
+        let elsewhere = cx.update(|_, cx| cx.focus_handle());
+        let notified = Cell::new(0);
+        cx.update(|_, cx| {
+            let root = root.clone();
+            cx.observe(&tree, move |_, _| {
+                notified.set(notified.get() + 1);
+                if notified.get() == NOTIFIES_OF_A_RETRY_LOOP {
+                    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+                }
+            })
+            .detach();
+        });
+
+        // Act: Focus another place, then make the root writable and redraw.
+        cx.update(|window, cx| window.focus(&elsewhere, cx));
+        draw(cx);
+        drop(restore);
+        draw(cx);
+
+        // Assert: The field stays with its text and the error, and no file was made.
+        assert_eq!(typed(&tree, cx), "no.txt");
+        assert!(is_drawn(cx, format!("new-entry-error:{error}")));
+        assert!(!root.join("no.txt").exists());
+    }
+
+    // Summary: A window that stops being active keeps the field and creates nothing.
+    #[gpui::test]
+    fn deactivating_the_window_keeps_the_field(cx: &mut TestAppContext) {
+        // Arrange: Type a name.
+        let (_dir, root, tree, cx) = open_focused_tree(cx, &[]);
+        keys(cx, "cmd-n");
+        type_name(cx, "later.txt");
+
+        // Act: Deactivate the window.
+        cx.deactivate_window();
+        draw(cx);
+
+        // Assert: The field and its text stay, and no file was made.
+        assert_eq!(typed(&tree, cx), "later.txt");
+        assert!(!root.join("later.txt").exists());
+    }
+
+    // Summary: A focus change inside a window that is not active keeps the field and creates
+    // nothing.
+    #[gpui::test]
+    fn a_focus_change_in_an_inactive_window_keeps_the_field(cx: &mut TestAppContext) {
+        // Arrange: Type a name, and deactivate the window.
+        let (_dir, root, tree, cx) = open_focused_tree(cx, &[]);
+        keys(cx, "cmd-n");
+        type_name(cx, "later.txt");
+        let elsewhere = cx.update(|_, cx| cx.focus_handle());
+        cx.deactivate_window();
+        draw(cx);
+
+        // Act: Focus another place.
+        cx.update(|window, cx| window.focus(&elsewhere, cx));
+        draw(cx);
+
+        // Assert: The field and its text stay, and no file was made.
+        assert_eq!(typed(&tree, cx), "later.txt");
+        assert!(!root.join("later.txt").exists());
+    }
+
+    // Summary: Keys typed while the field is scrolled out of sight still go to the field, and
+    // Escape gives it up.
+    #[gpui::test]
+    fn the_field_scrolled_out_of_sight_keeps_its_keys(cx: &mut TestAppContext) {
+        // Arrange: Type a name, and scroll to the last of more files than fit in the window.
+        let files: Vec<String> = (0..200).map(|index| format!("f{index:03}")).collect();
+        let files: Vec<&str> = files.iter().map(String::as_str).collect();
+        let (_dir, _root, tree, cx) = open_focused_tree(cx, &files);
+        keys(cx, "cmd-n");
+        type_name(cx, "away");
+        tree.update(cx, |tree, cx| {
+            tree.scroll.scroll_to_item(200, ScrollStrategy::Bottom);
+            cx.notify();
+        });
+        draw(cx);
+        assert!(!is_drawn(cx, "new-entry-row".to_owned()));
+
+        // Act: Type more, and press the new file key.
+        type_name(cx, ".txt");
+        keys(cx, "cmd-n");
+
+        // Assert: The same field has the text and the focus.
+        assert_eq!(typed(&tree, cx), "away.txt");
+        assert_eq!(new_entry_state(&tree, cx), Some((EntryKind::File, true)));
+
+        // Act: Press Escape.
+        keys(cx, "escape");
+
+        // Assert: The field is gone and the tree has the focus.
+        assert_eq!(new_entry_state(&tree, cx), None);
+        assert!(tree_has_focus(&tree, cx));
+    }
+
+    // Summary: A field without the focus whose folder is removed goes away, and the focus stays
+    // where it is.
+    #[gpui::test]
+    fn removing_the_folder_of_an_unfocused_field_keeps_the_focus(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Arrange: Fail to create in a read-only folder by focusing another place.
+        let (_dir, root, tree, cx) = open_focused_tree(cx, &["d/x.txt"]);
+        let folder = root.join("d");
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
+        let restore = LockedDir(folder.clone());
+        tree.update(cx, |tree, _| tree.selected = Some(folder.clone()));
+        keys(cx, "cmd-n");
+        type_name(cx, "no.txt");
+        let elsewhere = cx.update(|_, cx| cx.focus_handle());
+        cx.update(|window, cx| window.focus(&elsewhere, cx));
+        draw(cx);
+        assert_eq!(typed(&tree, cx), "no.txt");
+
+        // Act: Remove the folder and notify.
+        drop(restore);
+        fs::remove_dir_all(&folder).unwrap();
+        refresh(&tree, cx, std::slice::from_ref(&folder));
+
+        // Assert: The field goes away and the other place keeps the focus.
+        wait_for_rows(cx, &tree, &[]);
+        draw(cx);
+        assert_eq!(new_entry_state(&tree, cx), None);
+        assert!(cx.update(|window, _| elsewhere.is_focused(window)));
+    }
+
+    // Summary: A folder typed in another case keeps its spelling on disk, so the new file is
+    // selected in the tree.
+    #[gpui::test]
+    fn a_folder_typed_in_another_case_is_followed(cx: &mut TestAppContext) {
+        // Arrange: A folder, on a volume that ignores case.
+        let (_dir, root, tree, cx) = open_focused_tree(cx, &["src/x.txt"]);
+        if !root.join("SRC").is_dir() {
+            return;
+        }
+        let opened = opened_files(&tree, cx);
+        keys(cx, "cmd-n");
+
+        // Act: Type the folder in upper case.
+        type_name(cx, "SRC/a.txt");
+        keys(cx, "enter");
+
+        // Assert: The file is selected and opened under the name of the folder.
+        let path = root.join("src/a.txt");
+        assert_eq!(rows_of(&tree, cx), ["src/", "  a.txt", "  x.txt"]);
+        assert_eq!(selection(&tree, cx), Some(path.clone()));
+        assert_eq!(*opened.borrow(), [(path, false)]);
+    }
+
+    // Summary: Scrolling the field out of sight keeps it and creates nothing.
+    #[gpui::test]
+    fn scrolling_the_field_away_keeps_it(cx: &mut TestAppContext) {
+        // Arrange: Type a name above more files than fit in the window.
+        let files: Vec<String> = (0..200).map(|index| format!("f{index:03}")).collect();
+        let files: Vec<&str> = files.iter().map(String::as_str).collect();
+        let (_dir, root, tree, cx) = open_focused_tree(cx, &files);
+        keys(cx, "cmd-n");
+        type_name(cx, "away.txt");
+
+        // Act: Scroll to the last row.
+        tree.update(cx, |tree, cx| {
+            tree.scroll.scroll_to_item(200, ScrollStrategy::Bottom);
+            cx.notify();
+        });
+        draw(cx);
+        let drawn = is_drawn(cx, "new-entry-row".to_owned());
+
+        // Assert: The row is out of sight, the text stays, and no file was made.
+        assert!(!drawn);
+        assert_eq!(typed(&tree, cx), "away.txt");
+        assert!(!root.join("away.txt").exists());
+    }
+
+    // Summary: A click on a row below an empty field gives up the field and never opens the row
+    // that moves under the cursor, with or without a redraw during the click.
+    #[gpui::test]
+    fn a_click_that_removes_the_field_does_not_hit_a_shifted_row(cx: &mut TestAppContext) {
+        // Arrange: Two files, and a record of the opened files.
+        let (_dir, root, tree, cx) = open_focused_tree(cx, &["a.txt", "b.txt"]);
+        let opened = opened_files(&tree, cx);
+
+        for redraw_during_click in [false, true] {
+            tree.update(cx, |tree, _| tree.selected = None);
+            keys(cx, "cmd-n");
+            opened.borrow_mut().clear();
+
+            // Act: Click where the first file is drawn, below the field.
+            cx.simulate_mouse_down(row_position(1), MouseButton::Left, Modifiers::default());
+            if redraw_during_click {
+                draw(cx);
+            }
+            cx.simulate_mouse_up(row_position(1), MouseButton::Left, Modifiers::default());
+            draw(cx);
+
+            // Assert: The field is gone, and only the file that was clicked can have been opened.
+            assert_eq!(new_entry_state(&tree, cx), None);
+            assert!(
+                opened
+                    .borrow()
+                    .iter()
+                    .all(|(path, _)| *path == root.join("a.txt")),
+                "{redraw_during_click}: {:?}",
+                opened.borrow()
+            );
+        }
+    }
+
+    // Summary: A click inside the field keeps the focus in it.
+    #[gpui::test]
+    fn a_click_in_the_field_keeps_its_focus(cx: &mut TestAppContext) {
+        // Arrange: Start a file.
+        let (_dir, _root, tree, cx) = open_focused_tree(cx, &["a.txt"]);
+        keys(cx, "cmd-n");
+        let field = cx.debug_bounds("new-entry-field").unwrap().center();
+
+        // Act: Click the field with each button.
+        cx.simulate_click(field, Modifiers::default());
+        right_click(cx, field);
+
+        // Assert: The field keeps the focus, and no menu opened.
+        assert_eq!(new_entry_state(&tree, cx), Some((EntryKind::File, true)));
+        assert!(cx.debug_bounds("file-tree-menu").is_none());
+    }
+
+    // Summary: A folder that cannot be written keeps the field and shows the error.
+    #[gpui::test]
+    fn a_failed_creation_keeps_the_field_with_the_error(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Arrange: Make the root read-only and type a name.
+        let (_dir, root, tree, cx) = open_focused_tree(cx, &["z.txt"]);
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o555)).unwrap();
+        let _restore = LockedDir(root.clone());
+        keys(cx, "cmd-n");
+        type_name(cx, "no.txt");
+
+        // Act: Press Enter.
+        keys(cx, "enter");
+
+        // Assert: The text stays, and the error of the system is shown.
+        assert_eq!(typed(&tree, cx), "no.txt");
+        let error = fs::File::create(root.join("no.txt")).unwrap_err();
+        assert!(is_drawn(cx, format!("new-entry-error:{error}")));
+    }
+
+    // Summary: A reread during typing keeps the field and the typed text.
+    #[gpui::test]
+    fn a_reread_keeps_the_field_and_its_text(cx: &mut TestAppContext) {
+        // Arrange: Type a name in a folder.
+        let (_dir, root, tree, cx) = open_focused_tree(cx, &["d/x.txt"]);
+        tree.update(cx, |tree, _| tree.selected = Some(root.join("d")));
+        keys(cx, "cmd-n");
+        type_name(cx, "half");
+
+        // Act: Add a file to the folder and notify.
+        fs::write(root.join("d/y.txt"), "x").unwrap();
+        refresh(&tree, cx, &[root.join("d/y.txt")]);
+
+        // Assert: The new file appears below the field, which keeps its text and the focus.
+        wait_for_rows(cx, &tree, &["d/", "  ", "  x.txt", "  y.txt"]);
+        draw(cx);
+        assert_eq!(typed(&tree, cx), "half");
+        assert_eq!(new_entry_state(&tree, cx), Some((EntryKind::File, true)));
+    }
+
+    // Summary: Removing the folder of the field from disk removes the field.
+    #[gpui::test]
+    fn removing_the_target_folder_gives_up_the_field(cx: &mut TestAppContext) {
+        // Arrange: Type a name in a folder.
+        let (_dir, root, tree, cx) = open_focused_tree(cx, &["d/x.txt"]);
+        tree.update(cx, |tree, _| tree.selected = Some(root.join("d")));
+        keys(cx, "cmd-n");
+        type_name(cx, "half");
+
+        // Act: Remove the folder and notify.
+        fs::remove_dir_all(root.join("d")).unwrap();
+        refresh(&tree, cx, &[root.join("d")]);
+
+        // Assert: The field goes away and the tree has the focus.
+        wait_for_rows(cx, &tree, &[]);
+        draw(cx);
+        assert_eq!(new_entry_state(&tree, cx), None);
+        assert!(tree_has_focus(&tree, cx));
+    }
+
+    // Summary: The Enter that confirms a Japanese conversion does not create the entry.
+    #[gpui::test]
+    fn the_enter_of_a_conversion_creates_nothing(cx: &mut TestAppContext) {
+        use gpui::InputHandler;
+        use ui::text_input::TextInputHandler;
+
+        // Arrange: Compose a name in the field.
+        let (_dir, root, tree, cx) = open_focused_tree(cx, &[]);
+        keys(cx, "cmd-n");
+        let input = tree.read_with(cx, |tree, _| tree.new_entry.as_ref().unwrap().input.clone());
+        let mut handler = TextInputHandler { input };
+        cx.update(|window, cx| {
+            handler.replace_and_mark_text_in_range(None, "めも", None, window, cx)
+        });
+
+        // Act: Confirm the conversion and press Enter before the next frame.
+        cx.update(|window, cx| handler.replace_text_in_range(None, "メモ", window, cx));
+        keys(cx, "enter");
+
+        // Assert: The text stays in the field, and no file was made.
+        assert_eq!(typed(&tree, cx), "メモ");
+        assert!(!root.join("メモ").exists());
+    }
+
+    // Summary: The arrow keys and the new entry keys do nothing to the tree while a name is
+    // typed.
+    #[gpui::test]
+    fn the_tree_ignores_keys_while_naming(cx: &mut TestAppContext) {
+        // Arrange: Start a file in an open folder, beside a closed folder.
+        let (_dir, root, tree, cx) = open_focused_tree(cx, &["c/y.txt", "d/x.txt", "z.txt"]);
+        expand(&tree, cx, &root.join("d"));
+        tree.update(cx, |tree, _| tree.selected = Some(root.join("d")));
+        keys(cx, "cmd-n");
+        type_name(cx, "n");
+        let cases = [
+            ("up", "d"),
+            ("down", "d"),
+            ("left", "d"),
+            ("right", "c"),
+            ("cmd-n", "z.txt"),
+            ("alt-cmd-n", "z.txt"),
+        ];
+
+        for (key, selected) in cases {
+            tree.update(cx, |tree, _| tree.selected = Some(root.join(selected)));
+
+            // Act: Press the key.
+            keys(cx, key);
+
+            // Assert: The selection, the folders, and the field stay.
+            assert_eq!(selection(&tree, cx), Some(root.join(selected)), "{key}");
+            assert_eq!(
+                rows_of(&tree, cx),
+                ["c/", "d/", "  ", "  x.txt", "z.txt"],
+                "{key}"
+            );
+            assert_eq!(typed(&tree, cx), "n", "{key}");
+            assert_eq!(
+                new_entry_state(&tree, cx),
+                Some((EntryKind::File, true)),
+                "{key}"
+            );
+        }
+    }
+
+    // Summary: The placeholder and the messages are in the language of the screens.
+    #[gpui::test]
+    fn the_field_is_in_the_chosen_language(cx: &mut TestAppContext) {
+        // Arrange: A file.
+        let (_dir, _root, _tree, cx) = open_focused_tree(cx, &["z.txt"]);
+        let cases = [
+            (
+                Language::En,
+                ["File name", "Folder name"],
+                [
+                    "new-entry-error:The name can't be only spaces",
+                    "new-entry-error:This name can't be used",
+                    "new-entry-error:A file or folder with this name already exists",
+                    "new-entry-warning:The name starts or ends with a space",
+                ],
+            ),
+            (
+                Language::Ja,
+                ["ファイル名", "フォルダ名"],
+                [
+                    "new-entry-error:名前が空白だけです",
+                    "new-entry-error:この名前は使えません",
+                    "new-entry-error:同じ名前のファイルかフォルダがあります",
+                    "new-entry-warning:名前の前後に空白があります",
+                ],
+            ),
+        ];
+
+        for (language, placeholders, messages) in cases {
+            cx.update(|_, cx| ui::test_support::use_language(cx, language));
+            for (key, placeholder) in ["cmd-n", "alt-cmd-n"].into_iter().zip(placeholders) {
+                // Act: Start a field.
+                keys(cx, key);
+
+                // Assert: It has the placeholder of the language.
+                assert!(
+                    is_drawn(cx, format!("text-input-placeholder:{placeholder}")),
+                    "{placeholder}"
+                );
+                keys(cx, "escape");
+            }
+            for (name, message) in [" ", "..", "z.txt", "a "].into_iter().zip(messages) {
+                // Act: Type a name that has a message.
+                keys(cx, "cmd-n");
+                type_name(cx, name);
+
+                // Assert: The message is in the language.
+                assert!(is_drawn(cx, message.to_owned()), "{message}");
+                keys(cx, "escape");
+            }
+        }
     }
 }

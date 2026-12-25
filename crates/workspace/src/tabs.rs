@@ -220,43 +220,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.record_recent(&path);
-        let pane_id = match self.panes.file_pane() {
-            Some(id) => id,
-            None => {
-                let Some(id) = self.panes.split(self.panes.focused(), Axis::Horizontal) else {
-                    return;
-                };
-                id
-            }
-        };
-        let existing = self.panes[pane_id]
-            .tabs
-            .iter()
-            .position(|tab| tab.file().is_some_and(|file| file.read(cx).path() == path));
-        let index = match existing {
-            Some(index) => {
-                if !preview {
-                    self.panes.get_mut(pane_id).expect("pane exists").tabs[index].preview = false;
-                }
-                index
-            }
-            None => {
-                let needs_own_watch = !self.folder_watch_covers(&path);
-                let tab = new_file_tab(path, preview, None, needs_own_watch, window, cx);
-                let pane = self.panes.get_mut(pane_id).expect("pane exists");
-                match pane.tabs.iter().position(|tab| tab.preview) {
-                    Some(index) => {
-                        let id = pane.tabs[index].id;
-                        pane.tabs[index] = Tab { id, ..tab };
-                        index
-                    }
-                    None => {
-                        pane.tabs.push(tab);
-                        pane.tabs.len() - 1
-                    }
-                }
-            }
+        let Some((pane_id, index)) = self.find_or_add_file_tab(path, preview, None, window, cx)
+        else {
+            return;
         };
         self.cancel_selection_drag_in(pane_id, cx);
         let pane = self.panes.get_mut(pane_id).expect("pane exists");
@@ -275,6 +241,84 @@ impl Workspace {
         } else {
             self.focus_pane(pane_id, window, cx);
         }
+    }
+
+    pub(super) fn open_file_behind_focus(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let focused_tab = self.panes.values().find_map(|pane| {
+            let tab = pane.tabs.get(pane.active)?;
+            tab.content_focus_handle(cx)?
+                .contains_focused(window, cx)
+                .then_some(tab.id)
+        });
+        let Some((pane_id, index)) =
+            self.find_or_add_file_tab(path, false, focused_tab, window, cx)
+        else {
+            return;
+        };
+        let pane = &self.panes[pane_id];
+        let covers_focus = pane
+            .tabs
+            .get(pane.active)
+            .is_some_and(|tab| Some(tab.id) == focused_tab);
+        if !covers_focus {
+            self.cancel_selection_drag_in(pane_id, cx);
+            self.panes.get_mut(pane_id).expect("pane exists").active = index;
+        }
+        self.panes.set_last_file_pane(pane_id);
+        cx.notify();
+    }
+
+    fn find_or_add_file_tab(
+        &mut self,
+        path: PathBuf,
+        preview: bool,
+        kept_tab: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(PaneId, usize)> {
+        self.record_recent(&path);
+        let pane_id = match self.panes.file_pane() {
+            Some(id) => id,
+            None => self.panes.split(self.panes.focused(), Axis::Horizontal)?,
+        };
+        let existing = self.panes[pane_id]
+            .tabs
+            .iter()
+            .position(|tab| tab.file().is_some_and(|file| file.read(cx).path() == path));
+        let index = match existing {
+            Some(index) => {
+                if !preview {
+                    self.panes.get_mut(pane_id).expect("pane exists").tabs[index].preview = false;
+                }
+                index
+            }
+            None => {
+                let needs_own_watch = !self.folder_watch_covers(&path);
+                let tab = new_file_tab(path, preview, None, needs_own_watch, window, cx);
+                let pane = self.panes.get_mut(pane_id).expect("pane exists");
+                let replaced = pane
+                    .tabs
+                    .iter()
+                    .position(|tab| tab.preview && Some(tab.id) != kept_tab);
+                match replaced {
+                    Some(index) => {
+                        let id = pane.tabs[index].id;
+                        pane.tabs[index] = Tab { id, ..tab };
+                        index
+                    }
+                    None => {
+                        pane.tabs.push(tab);
+                        pane.tabs.len() - 1
+                    }
+                }
+            }
+        };
+        Some((pane_id, index))
     }
 
     fn record_recent(&mut self, path: &Path) {

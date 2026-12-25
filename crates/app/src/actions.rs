@@ -42,6 +42,8 @@ pub struct SetTheme(pub ThemeName);
 pub struct SetLanguage(pub Language);
 
 pub fn register(cx: &mut App) {
+    // A binding with no context ties with the deepest context, and the one added later wins.
+    cx.bind_keys([KeyBinding::new("cmd-n", NewWindow, None)]);
     shared_actions::bind_keys(cx);
     context_menu::bind_keys(cx);
     workspace::bind_keys(cx);
@@ -57,7 +59,6 @@ pub fn register(cx: &mut App) {
         KeyBinding::new("cmd-alt-h", HideOthers, None),
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-,", OpenSettings, None),
-        KeyBinding::new("cmd-n", NewWindow, None),
         KeyBinding::new("cmd-o", OpenFolder, None),
     ]);
     cx.on_action(|_: &Quit, cx| cx.defer(request_quit));
@@ -240,7 +241,9 @@ fn menus(current_theme: ThemeName, language: Language) -> Vec<Menu> {
 mod tests {
     use std::fs;
 
-    use gpui::{Hsla, OwnedMenuItem, TestAppContext};
+    use gpui::{
+        Hsla, OwnedMenuItem, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px,
+    };
     use settings::Settings;
 
     use crate::test_support::*;
@@ -1082,6 +1085,84 @@ mod tests {
         assert_eventually(cx, "the condition was not met", |cx| {
             all_file_titles(cx) == ["config.toml"]
         });
+    }
+
+    // Summary: Cmd+N opens a new window from a terminal, and names a new file in the tree when
+    // the tree has the focus.
+    #[gpui::test]
+    fn cmd_n_names_a_file_only_in_the_file_tree(cx: &mut TestAppContext) {
+        // Arrange: Open a window on a folder, with a terminal focused.
+        let _fixture = setup(cx);
+        let (_dir, root) = project_with_entries();
+        open_active_window(cx, Some(&root));
+        assert_tree_rows(cx, &["sub/", "a.txt", "b.txt"]);
+        assert!(focused_terminal_has_focus(cx));
+
+        let first = workspace_handle(cx);
+
+        // Act: Press Cmd+N.
+        type_keys(cx, "cmd-n");
+
+        // Assert: A second window opens, and the tree has no field.
+        assert_eq!(window_count(cx), 2);
+        assert_tree_rows(cx, &["sub/", "a.txt", "b.txt"]);
+
+        // Act: Go back to the first window, focus the tree, and press Cmd+N.
+        activate_window(cx, first);
+        cx.dispatch_action(first.into(), FocusFileTree);
+        cx.run_until_parked();
+        draw_window(cx, first);
+        assert!(tree_has_focus_now(cx));
+        cx.simulate_keystrokes(first.into(), "cmd-n");
+        cx.run_until_parked();
+
+        // Assert: No window opens, and the field is in the selected folder.
+        assert_eq!(window_count(cx), 2);
+        assert_tree_rows(
+            cx,
+            &["sub/", "  ", "  deep/", "  inner.txt", "a.txt", "b.txt"],
+        );
+
+        // Act: Press Cmd+N again while the field has the focus.
+        draw_window(cx, first);
+        cx.simulate_keystrokes(first.into(), "cmd-n");
+        cx.run_until_parked();
+
+        // Assert: No window opens.
+        assert_eq!(window_count(cx), 2);
+    }
+
+    // Summary: Cmd+N opens no window while the name field with the focus is scrolled out of sight.
+    #[gpui::test]
+    fn cmd_n_stays_in_a_name_field_scrolled_out_of_sight(cx: &mut TestAppContext) {
+        // Arrange: Name a file above more files than fit in the window, and scroll to the end.
+        let _fixture = setup(cx);
+        let (_dir, root) = project_with_entries();
+        for index in 0..200 {
+            std::fs::write(root.join(format!("f{index:03}")), "").unwrap();
+        }
+        open_active_window(cx, Some(&root));
+        assert_eventually(cx, "the files were not listed", |cx| {
+            tree_rows(cx).len() > 200
+        });
+        type_keys(cx, "cmd-shift-e cmd-n");
+        send_mouse(
+            cx,
+            ScrollEvent {
+                position: point(px(60.0), px(row_y(2))),
+                delta: ScrollDelta::Pixels(point(px(0.0), px(-100_000.0))),
+                ..Default::default()
+            },
+        );
+        let window = cx.windows()[0];
+        let visual = VisualTestContext::from_window(window, cx).into_mut();
+        assert!(visual.debug_bounds("new-entry-row").is_none());
+
+        // Act: Press Cmd+N.
+        type_keys(cx, "cmd-n");
+
+        // Assert: No window opens.
+        assert_eq!(window_count(cx), 1);
     }
 
     // Summary: The registered keys include the ones of the context menu.
