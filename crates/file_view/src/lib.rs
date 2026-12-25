@@ -501,8 +501,7 @@ pub struct FileView {
     history: History,
     highlight_running: bool,
     highlight_requested: Option<Instant>,
-    /// Set when the language changed while a parse was running, so that its result is dropped.
-    highlight_outdated: bool,
+    discard_running_highlight: bool,
     /// Holds the parse tree. `None` during parsing because it is handed to a background task.
     document: Option<Document>,
     highlighted_content: Option<u64>,
@@ -580,7 +579,7 @@ impl FileView {
             history: History::default(),
             highlight_running: false,
             highlight_requested: None,
-            highlight_outdated: false,
+            discard_running_highlight: false,
             document: None,
             highlighted_content: None,
             marked: None,
@@ -756,20 +755,19 @@ impl FileView {
         &self.path
     }
 
-    /// Follows the file to `path` after it was moved there. The document, the unsaved edits, the
-    /// cursor, the scroll position and the history stay as they are.
+    /// Call after the file was moved to `path`. Keeps the unsaved edits, the cursor, the scroll
+    /// position and the history.
     pub fn set_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let language_changed = Language::from_path(&path) != Language::from_path(&self.path);
         self.path = path;
         self.deleted = false;
         if language_changed {
-            self.highlight_outdated = self.highlight_running;
+            self.discard_running_highlight = self.highlight_running;
             self.document = None;
             self.highlighted_content = None;
             if let FileState::Loaded { highlight, .. } = &mut self.state {
                 *highlight = None;
             }
-            self.schedule_highlight(cx);
         }
         self.reload(cx);
         cx.notify();
@@ -961,7 +959,7 @@ impl FileView {
         cx: &mut Context<Self>,
     ) {
         self.highlight_running = false;
-        if std::mem::take(&mut self.highlight_outdated) {
+        if std::mem::take(&mut self.discard_running_highlight) {
             self.schedule_highlight(cx);
             return;
         }
@@ -7262,5 +7260,76 @@ mod tests {
         // Assert: It is colored again.
         wait_for_spans(&view, cx);
         view.read_with(cx, |view, _| assert!(view.highlight_spans().is_some()));
+    }
+
+    // Summary: A file moved while it is being saved gets the write at its new path, and nothing is
+    // left at the old one.
+    #[gpui::test]
+    fn a_save_running_during_a_move_writes_to_the_new_path(cx: &mut TestAppContext) {
+        for (old, new) in [
+            ("a.txt", "b.txt"),
+            ("d/a.txt", "m/a.txt"),
+            ("a.txt", "A.txt"),
+        ] {
+            // Arrange: An edited file.
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let (from, to) = (root.join(old), root.join(new));
+            fs::create_dir_all(from.parent().unwrap()).unwrap();
+            fs::write(&from, "alpha\n").unwrap();
+            let (_dir, view, cx) = open_path(cx, dir, from.clone());
+            cx.simulate_input("x");
+
+            // Act: Start to save, and move the file before the write runs.
+            let save = view.update(cx, |view, cx| {
+                let save = view.save(cx);
+                if from.parent() == to.parent() {
+                    fs::rename(&from, &to).unwrap();
+                } else {
+                    fs::rename(from.parent().unwrap(), to.parent().unwrap()).unwrap();
+                }
+                view.set_path(to.clone(), cx);
+                save
+            });
+            let saved = cx.foreground_executor().block_test(save);
+            cx.run_until_parked();
+
+            // Assert: The save succeeds, only the new path has the file, and the edit is kept.
+            assert!(saved.is_ok(), "{new}: {saved:?}");
+            let listed: Vec<_> = fs::read_dir(to.parent().unwrap())
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            assert_eq!(listed, std::slice::from_ref(&to), "{new}");
+            assert!(from.parent() == to.parent() || !from.exists(), "{new}");
+            assert_eq!(fs::read_to_string(&to).unwrap(), "xalpha\n", "{new}");
+            view.read_with(cx, |view, _| {
+                assert_eq!(view.text().unwrap(), "xalpha\n");
+                assert!(!view.is_dirty());
+                assert!(!view.has_conflict());
+            });
+        }
+    }
+
+    // Summary: Following a move removes the deleted mark at once, before the file is read again.
+    #[gpui::test]
+    fn set_path_removes_the_deleted_mark_at_once(cx: &mut TestAppContext) {
+        // Arrange: A file that was removed and read again.
+        let (dir, view, cx) = open_view(cx, b"alpha\n");
+        let root = dir.path().canonicalize().unwrap();
+        fs::remove_file(root.join("sample.txt")).unwrap();
+        view.update(cx, |view, cx| view.reload(cx));
+        assert_eventually_in(&view, cx, "the file is not marked deleted", |view| {
+            view.deleted
+        });
+
+        // Act: Follow it to a new path, and take the title before anything else runs.
+        let title = view.update(cx, |view, cx| {
+            view.set_path(root.join("other.txt"), cx);
+            view.title(cx)
+        });
+
+        // Assert: The title is the new name alone.
+        assert_eq!(title, "other.txt");
     }
 }

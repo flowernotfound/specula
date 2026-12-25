@@ -38,10 +38,8 @@ pub struct TextInput {
     text: String,
     marked: Option<String>,
     swallow_enter: bool,
-    /// The byte length of the text after the caret.
-    suffix: usize,
-    /// Whether the text before the caret is selected.
-    selected: bool,
+    bytes_after_caret: usize,
+    before_selected: bool,
     placeholder: fn(Language) -> &'static str,
     font_size: f32,
     padding: f32,
@@ -62,8 +60,8 @@ impl TextInput {
             text: String::new(),
             marked: None,
             swallow_enter: false,
-            suffix: 0,
-            selected: false,
+            bytes_after_caret: 0,
+            before_selected: false,
             placeholder,
             font_size,
             padding,
@@ -82,7 +80,15 @@ impl TextInput {
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn selected_text(&self) -> &str {
-        if self.selected { self.before() } else { "" }
+        if self.before_selected {
+            self.before()
+        } else {
+            ""
+        }
+    }
+
+    pub fn is_composing(&self) -> bool {
+        self.marked.is_some()
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -91,7 +97,7 @@ impl TextInput {
     }
 
     fn caret(&self) -> usize {
-        self.text.len() - self.suffix
+        self.text.len() - self.bytes_after_caret
     }
 
     fn before(&self) -> &str {
@@ -100,8 +106,8 @@ impl TextInput {
 
     /// Replaces the content and puts the caret at the end. Emits `Changed` only when it changed.
     pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
-        self.selected = false;
-        self.suffix = 0;
+        self.before_selected = false;
+        self.bytes_after_caret = 0;
         if self.text == text {
             cx.notify();
             return;
@@ -119,15 +125,15 @@ impl TextInput {
     /// Selects the content up to the byte position `end`, a character boundary, and puts the caret
     /// there. The next input or deletion replaces the selected content.
     pub fn select_prefix(&mut self, end: usize, cx: &mut Context<Self>) {
-        self.suffix = self.text.len() - end;
-        self.selected = end > 0;
+        self.bytes_after_caret = self.text.len() - end;
+        self.before_selected = end > 0;
         cx.notify();
     }
 
     /// Moves the caret one character back. With a selection, moves to its start instead.
     pub fn move_left(&mut self, cx: &mut Context<Self>) {
         let caret = match self.before().chars().next_back() {
-            _ if self.selected => 0,
+            _ if self.before_selected => 0,
             Some(c) => self.caret() - c.len_utf8(),
             None => 0,
         };
@@ -138,7 +144,7 @@ impl TextInput {
     pub fn move_right(&mut self, cx: &mut Context<Self>) {
         let next = self.text[self.caret()..].chars().next();
         let caret = match next {
-            Some(c) if !self.selected => self.caret() + c.len_utf8(),
+            Some(c) if !self.before_selected => self.caret() + c.len_utf8(),
             _ => self.caret(),
         };
         self.move_to(caret, cx);
@@ -156,8 +162,8 @@ impl TextInput {
         if self.marked.is_some() {
             return;
         }
-        self.selected = false;
-        self.suffix = self.text.len() - caret;
+        self.before_selected = false;
+        self.bytes_after_caret = self.text.len() - caret;
         cx.notify();
     }
 
@@ -170,7 +176,7 @@ impl TextInput {
         if text.is_empty() {
             return;
         }
-        if std::mem::take(&mut self.selected) {
+        if std::mem::take(&mut self.before_selected) {
             self.delete_before_caret();
         }
         self.text.insert_str(self.caret(), &text);
@@ -182,7 +188,7 @@ impl TextInput {
         if self.marked.is_some() {
             return;
         }
-        let selected = std::mem::take(&mut self.selected);
+        let selected = std::mem::take(&mut self.before_selected);
         if whole || selected {
             self.delete_before_caret();
         } else if let Some(c) = self.before().chars().next_back() {
@@ -213,11 +219,10 @@ impl TextInput {
         text.width() as f32 * self.font_size * GLYPH_WIDTH_RATIO
     }
 
-    /// The width up to the caret that does not fit in the field. Drawing starts shifted left by
-    /// this much so the caret is visible.
-    fn scroll_offset(&self) -> f32 {
+    fn caret_overflow_width(&self) -> f32 {
         let shown = self.text_width(self.before())
-            + self.text_width(self.marked.as_deref().unwrap_or_default());
+            + self.text_width(self.marked.as_deref().unwrap_or_default())
+            + CARET_WIDTH_PX;
         let inner = f32::from(self.bounds.get().size.width) - 2.0 * self.padding;
         if inner <= 0.0 {
             return 0.0;
@@ -227,7 +232,7 @@ impl TextInput {
 }
 
 impl Render for TextInput {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *Theme::of(cx);
         let input = cx.entity();
         let focus_handle = self.focus_handle.clone();
@@ -240,7 +245,7 @@ impl Render for TextInput {
             .h_full()
             .whitespace_nowrap()
             .relative()
-            .left(px(-self.scroll_offset()));
+            .left(px(-self.caret_overflow_width()));
         if self.text.is_empty() && self.marked.is_none() {
             let placeholder = (self.placeholder)(language(cx));
             line = line.child(
@@ -251,10 +256,10 @@ impl Render for TextInput {
             );
         }
         let mut before = div().child(self.before().to_owned());
-        if self.selected {
+        if self.before_selected {
             before = before.bg(theme.selection.text);
         }
-        let caret_inside = self.suffix > 0 && !self.selected;
+        let caret_shown = !self.before_selected && self.focus_handle.is_focused(window);
         let line = line
             .child(before)
             .children(
@@ -262,7 +267,7 @@ impl Render for TextInput {
                     .clone()
                     .map(|marked| div().underline().child(marked)),
             )
-            .children(caret_inside.then(|| {
+            .children(caret_shown.then(|| {
                 div()
                     .debug_selector(|| "text-input-caret".into())
                     .w(px(CARET_WIDTH_PX))
@@ -337,7 +342,7 @@ impl InputHandler for TextInputHandler {
     ) -> Option<UTF16Selection> {
         let input = self.input.read(cx);
         let end = utf16_len(input.before());
-        let start = if input.selected { 0 } else { end };
+        let start = if input.before_selected { 0 } else { end };
         Some(UTF16Selection {
             range: start..end,
             reversed: false,
@@ -395,7 +400,7 @@ impl InputHandler for TextInputHandler {
         cx: &mut App,
     ) {
         self.input.update(cx, |input, cx| {
-            if std::mem::take(&mut input.selected) && !new_text.is_empty() {
+            if std::mem::take(&mut input.before_selected) && !new_text.is_empty() {
                 input.delete_before_caret();
                 cx.emit(TextInputEvent::Changed);
             }
@@ -431,7 +436,7 @@ impl InputHandler for TextInputHandler {
             })
             .collect();
         let x = input.padding + input.text_width(input.before()) + input.text_width(&shown)
-            - input.scroll_offset();
+            - input.caret_overflow_width();
         Some(Bounds::new(
             field.origin + point(px(x), px(0.0)),
             size(px(input.font_size), field.size.height),
@@ -787,5 +792,42 @@ mod tests {
 
         // Assert: The text was inserted after the former selection.
         assert_eq!(text(cx), "by.mx");
+    }
+
+    // Summary: The caret is drawn at the end of the text while the field has the focus.
+    #[gpui::test]
+    fn the_caret_is_drawn_at_the_end(cx: &mut TestAppContext) {
+        // Arrange: A field with a selected prefix.
+        let (input, cx) = open_input(cx);
+        input.update(cx, |input, cx| {
+            input.set_text("note.md", cx);
+            input.select_prefix(4, cx);
+        });
+        cx.run_until_parked();
+
+        // Act: Move to the end.
+        input.update(cx, |input, cx| input.move_to_end(cx));
+        cx.run_until_parked();
+
+        // Assert: The caret is drawn.
+        assert!(cx.debug_bounds("text-input-caret").is_some());
+    }
+
+    // Summary: The range reported to the input method covers the selection.
+    #[gpui::test]
+    fn the_selected_range_is_reported(cx: &mut TestAppContext) {
+        // Arrange: A field with a selected prefix.
+        let (input, cx) = open_input(cx);
+        input.update(cx, |input, cx| {
+            input.set_text("note.md", cx);
+            input.select_prefix(4, cx);
+        });
+        let mut handler = handler(&input);
+
+        // Act: Ask for the selected range.
+        let range = cx.update(|window, cx| handler.selected_text_range(false, window, cx));
+
+        // Assert: It is the prefix.
+        assert_eq!(range.map(|selection| selection.range), Some(0..4));
     }
 }

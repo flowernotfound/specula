@@ -74,7 +74,8 @@ impl FileView {
     /// counted as saved. Does nothing when the file is not loaded, and returns `Err` without
     /// writing when the file is not UTF-8. Called during a write, it waits for that write to finish
     /// and then writes once more with the document at that time (pending saves coalesce into one,
-    /// and all of them finish with the result of the last write).
+    /// and all of them finish with the result of the last write). When `set_path` is called during
+    /// a write, the document is written again to the new path.
     pub fn save(&mut self, cx: &mut Context<Self>) -> Task<SaveResult> {
         let Some(file) = self.file() else {
             return Task::ready(Ok(()));
@@ -91,20 +92,31 @@ impl FileView {
                 while let Some((job, answers)) = next {
                     let state = job.state;
                     let written = job.file.clone();
+                    let target = job.path.clone();
                     let result = cx
                         .background_executor()
                         .spawn(async move { project::write_text_file(&job.path, &job.file) })
                         .await
                         .map_err(|error| SaveError::Io(Arc::new(error)));
+                    let mut answers = answers;
                     next = this
                         .update(cx, |view, cx| {
-                            if result.is_ok() {
+                            if view.path != target {
+                                if let Ok(left) = &result
+                                    && let Err(error) =
+                                        project::remove_left_behind(&target, &view.path, left)
+                                {
+                                    log::warn!("failed to remove {}: {error}", target.display());
+                                }
+                                view.queued_saves.append(&mut answers);
+                            } else if result.is_ok() {
                                 view.finish_save(state, written, cx);
                             }
                             view.take_write()
                         })
                         .ok()
                         .flatten();
+                    let result = result.map(drop);
                     for answer in answers {
                         let _ = answer.try_send(result.clone());
                     }

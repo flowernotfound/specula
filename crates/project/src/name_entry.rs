@@ -17,7 +17,6 @@ pub enum NameCheck {
         warning: Option<NameWarning>,
     },
     Empty,
-    /// The name is the one the renamed entry already has.
     Unchanged,
     Error(NameError),
 }
@@ -42,9 +41,9 @@ pub fn check_name(dir: &Path, name: &str, requested: EntryKind) -> NameCheck {
     check(dir, name, requested, None)
 }
 
-/// Checks `name` as typed for the entry at `from`, relative to the folder that holds it, in the
-/// same way as `check_name`. A trailing `/` and a place inside `from` itself are invalid. A name
-/// that only changes the letter case of `from` is not taken as existing.
+/// Checks `name` as typed for the entry at `from`, relative to the folder that holds it. A
+/// trailing `/` and a place inside a renamed folder are invalid. A name that is only another
+/// spelling of `from` on disk is not `Exists`.
 pub fn check_rename(from: &Path, name: &str) -> NameCheck {
     let Some(dir) = from.parent() else {
         return NameCheck::Error(NameError::Invalid);
@@ -90,7 +89,8 @@ fn check(dir: &Path, name: &str, requested: EntryKind, from: Option<&Path>) -> N
         path.push(part);
         let is_last = index + 1 == parts.len();
         let taken = path.symlink_metadata().is_ok()
-            && !(is_last && from.is_some_and(|from| from == path || is_same_entry(from, &path)));
+            && !(is_last
+                && from.is_some_and(|from| from == path || is_other_spelling_of(from, &path)));
         if taken && (is_last || !path.is_dir()) {
             return NameCheck::Error(NameError::Exists);
         }
@@ -131,7 +131,7 @@ fn spelling_on_disk(path: &Path) -> Option<OsString> {
 
 /// Whether `to` spells the directory entry `from` in another way, as a change of letter case does
 /// on a volume that ignores it. A hard link to `from` is another entry.
-fn is_same_entry(from: &Path, to: &Path) -> bool {
+fn is_other_spelling_of(from: &Path, to: &Path) -> bool {
     let id = |path: &Path| {
         let found = path.symlink_metadata().ok()?;
         Some((found.dev(), found.ino()))
@@ -147,14 +147,14 @@ fn is_same_entry(from: &Path, to: &Path) -> bool {
 }
 
 /// Creates the missing parent folders, then moves the entry at `from` to `to`. Returns
-/// `AlreadyExists` when something else is at `to`, and leaves both as they are. Something put at
-/// `to` by another process between that check and the move is overwritten.
+/// `AlreadyExists` when something else is at `to`, and leaves both as they are. A file or an empty
+/// folder that another process puts at `to` after that check is replaced.
 pub fn rename_entry(from: &Path, to: &Path) -> io::Result<()> {
     from.symlink_metadata()?;
     if let Some(parent) = to.parent() {
         fs::create_dir_all(parent)?;
     }
-    if to.symlink_metadata().is_ok() && !is_same_entry(from, to) {
+    if to.symlink_metadata().is_ok() && !is_other_spelling_of(from, to) {
         return Err(io::ErrorKind::AlreadyExists.into());
     }
     fs::rename(from, to)
@@ -507,7 +507,7 @@ mod tests {
     // Summary: Only the moved entry and what is under it get a new path.
     #[test]
     fn moved_paths_follow_the_entry() {
-        // Act & Assert: Move a folder and ask where paths are.
+        // Act & Assert: Ask where paths are after /r/a moved to /r/b.
         let moved = |path| moved_path(Path::new(path), Path::new("/r/a"), Path::new("/r/b"));
         assert_eq!(moved("/r/a"), Some(PathBuf::from("/r/b")));
         assert_eq!(moved("/r/a/c"), Some(PathBuf::from("/r/b/c")));

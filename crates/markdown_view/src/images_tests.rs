@@ -832,3 +832,24 @@ fn the_image_word_in_the_text_follows_the_language(cx: &mut TestAppContext) {
             && paragraph(&opened, cx) == "a [画像: logo] b"
     });
 }
+
+// Summary: After the file is moved to another folder, relative images are looked for there
+// without an edit.
+#[gpui::test]
+fn images_are_resolved_again_after_a_move(cx: &mut TestAppContext) {
+    // Arrange: A preview whose image exists only in `sub/`.
+    let (opened, cx) = open_doc(cx, &[("sub/a.svg", svg(40, 40))], "![a](a.svg)\n");
+    wait_for_images(&opened, cx, &["a.svg"]);
+    assert!(is_failed(&state(&opened, cx, "a.svg")));
+
+    // Act: Move the file into `sub/`.
+    let moved = opened.dir.path().join("sub/note.md");
+    fs::rename(opened.path(), &moved).unwrap();
+    opened.file.update(cx, |file, cx| file.set_path(moved, cx));
+    cx.run_until_parked();
+
+    // Assert: The image loads.
+    assert_eventually(cx, "the image did not load", |cx| {
+        is_loaded(&state(&opened, cx, "a.svg"))
+    });
+}

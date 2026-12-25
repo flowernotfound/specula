@@ -244,6 +244,17 @@ fn load_resource(
 }
 
 impl MarkdownView {
+    pub(super) fn sync_images_if_moved(&mut self, cx: &mut Context<Self>) {
+        let directory = self
+            .file
+            .upgrade()
+            .and_then(|file| file.read(cx).path().parent().map(Path::to_path_buf));
+        if self.images.shared.borrow().directory != directory {
+            self.sync_images(cx);
+            cx.notify();
+        }
+    }
+
     /// Starts loading the images and diagrams the current document uses that are not in the table,
     /// and releases those no longer used.
     pub(super) fn sync_images(&mut self, cx: &mut Context<Self>) {

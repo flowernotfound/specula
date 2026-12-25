@@ -4,18 +4,19 @@
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fmt;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use ignore::WalkBuilder;
 
 pub mod display;
-mod new_entry;
+mod name_entry;
 mod position;
 mod search;
 mod text;
-pub use new_entry::{
+pub use name_entry::{
     NameCheck, NameError, NameWarning, check_name, check_rename, create_entry, moved_path,
     rename_entry,
 };
@@ -209,19 +210,32 @@ pub fn read_text_file(path: &Path) -> Result<TextFile, ReadFileError> {
 }
 
 /// Opens `path` (creating it if missing, truncating it to length 0 if present) and writes the
-/// content of the document as it is. Line endings are left unchanged.
-pub fn write_text_file(path: &Path, file: &TextFile) -> io::Result<()> {
+/// content of the document as it is. Line endings are left unchanged. Returns the metadata of the
+/// written file.
+pub fn write_text_file(path: &Path, file: &TextFile) -> io::Result<fs::Metadata> {
     let mut out = io::BufWriter::with_capacity(WRITE_BUFFER_BYTES, File::create(path)?);
     for chunk in file.chunks() {
         out.write_all(chunk.as_bytes())?;
     }
-    out.flush()
+    out.into_inner()?.metadata()
+}
+
+/// Removes the file at `left` when it is the file `written` describes and `kept` is another one,
+/// as after a write to the old path of a file that was moved to `kept`.
+pub fn remove_left_behind(left: &Path, kept: &Path, written: &fs::Metadata) -> io::Result<()> {
+    let is_written = |path: &Path| {
+        path.symlink_metadata()
+            .is_ok_and(|found| (found.dev(), found.ino()) == (written.dev(), written.ino()))
+    };
+    if is_written(left) && !is_written(kept) {
+        fs::remove_file(left)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+    use std::os::unix::fs::{PermissionsExt, symlink};
 
     use tempfile::TempDir;
 

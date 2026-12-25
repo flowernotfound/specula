@@ -310,6 +310,9 @@ impl MarkdownView {
         if loaded && self.requested_version != Some(version) {
             self.schedule_parse(cx);
         }
+        if loaded {
+            self.sync_images_if_moved(cx);
+        }
     }
 
     /// Whether the parse was made with other diagram colors or another image word than the ones

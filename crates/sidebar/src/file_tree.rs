@@ -136,7 +136,6 @@ pub enum FileTreeEvent {
     OpenTerminal {
         dir: PathBuf,
     },
-    /// The entry at `from` was moved to `to`.
     Renamed {
         from: PathBuf,
         to: PathBuf,
@@ -162,14 +161,19 @@ struct MenuTarget {
 struct NameEntry {
     dir: PathBuf,
     /// The entry being renamed. `None` for a new one.
-    from: Option<PathBuf>,
+    renaming: Option<PathBuf>,
     kind: EntryKind,
     input: Entity<TextInput>,
     focus_handle: FocusHandle,
     check: NameCheck,
-    create_error: Option<String>,
+    name_error: Option<String>,
     settle_on_blur: bool,
     _subscriptions: [Subscription; 2],
+}
+
+enum Committed {
+    Created,
+    Renamed { from: PathBuf, to: PathBuf },
 }
 
 // GPUI sends keys and input method events only to elements drawn in the frame.
@@ -213,7 +217,7 @@ struct OpenMenu {
 }
 
 /// The byte length of the part of `name` that starts out selected when it is renamed.
-fn stem_len(name: &str, kind: EntryKind) -> usize {
+fn initial_selection_bytes(name: &str, kind: EntryKind) -> usize {
     match name.rfind('.') {
         Some(dot) if dot > 0 && kind == EntryKind::File => dot,
         _ => name.len(),
@@ -512,7 +516,7 @@ impl FileTree {
         let renamed = self
             .name_entry
             .as_ref()
-            .and_then(|entry| entry.from.as_deref());
+            .and_then(|entry| entry.renaming.as_deref());
         let field = |depth| Row {
             path: PathBuf::new(),
             depth,
@@ -522,7 +526,7 @@ impl FileTree {
         if self
             .name_entry
             .as_ref()
-            .is_some_and(|entry| entry.from.is_none() && entry.dir == dir)
+            .is_some_and(|entry| entry.renaming.is_none() && entry.dir == dir)
         {
             rows.push(field(depth));
         }
@@ -611,7 +615,6 @@ impl FileTree {
             .is_some_and(|entry| entry.focus_handle.is_focused(window))
     }
 
-    /// Shows the field for a new entry in `dir`, or over the row of `from` to rename it.
     fn begin_name_entry(
         &mut self,
         kind: EntryKind,
@@ -635,7 +638,7 @@ impl FileTree {
             let name = name.to_string_lossy();
             input.update(cx, |input, cx| {
                 input.set_text(&name, cx);
-                input.select_prefix(stem_len(&name, kind), cx);
+                input.select_prefix(initial_selection_bytes(&name, kind), cx);
             });
             check = NameCheck::Unchanged;
         }
@@ -654,12 +657,12 @@ impl FileTree {
         window.focus(&focus_handle, cx);
         self.name_entry = Some(NameEntry {
             dir,
-            from,
+            renaming: from,
             kind,
             input,
             focus_handle,
             check,
-            create_error: None,
+            name_error: None,
             settle_on_blur: true,
             _subscriptions: [events, blur],
         });
@@ -717,8 +720,7 @@ impl FileTree {
         self.begin_rename(row.path.clone(), kind, window, cx);
     }
 
-    /// Moves the caret in the name field, or passes the key on when the field is not focused.
-    fn move_caret(
+    fn move_caret_or_propagate(
         &mut self,
         movement: fn(&mut TextInput, &mut Context<TextInput>),
         window: &mut Window,
@@ -737,11 +739,11 @@ impl FileTree {
             return;
         };
         let name = entry.input.read(cx).text();
-        entry.check = match &entry.from {
+        entry.check = match &entry.renaming {
             Some(from) => project::check_rename(from, name),
             None => project::check_name(&entry.dir, name, entry.kind),
         };
-        entry.create_error = None;
+        entry.name_error = None;
         cx.notify();
     }
 
@@ -750,21 +752,14 @@ impl FileTree {
         let Some(entry) = &self.name_entry else {
             return;
         };
-        match (entry.check.clone(), entry.from.clone()) {
-            (NameCheck::Ok { path, .. }, Some(from)) => {
-                if self.try_rename(&from, &path, cx) {
+        match entry.check {
+            NameCheck::Ok { .. } => {
+                if self.commit_name_entry(true, cx).is_some() {
                     window.focus(&self.focus_handle, cx);
-                    self.select_renamed(from, path, cx);
                 }
             }
-            (NameCheck::Ok { path, kind, .. }, None) => {
-                if self.try_create_entry(&path, kind, cx) {
-                    window.focus(&self.focus_handle, cx);
-                    self.select_and_open_created(path, kind, true, cx);
-                }
-            }
-            (NameCheck::Empty | NameCheck::Unchanged, _) => self.cancel_name_entry(window, cx),
-            (NameCheck::Error(_), _) => {}
+            NameCheck::Empty | NameCheck::Unchanged => self.cancel_name_entry(window, cx),
+            NameCheck::Error(_) => {}
         }
     }
 
@@ -774,8 +769,6 @@ impl FileTree {
         }
     }
 
-    /// Creates or renames with the typed name, or gives the field up. Returns the old and the new
-    /// path when it renamed.
     fn settle_name_entry(&mut self, cx: &mut Context<Self>) -> Option<(PathBuf, PathBuf)> {
         let entry = self.name_entry.as_mut()?;
         if !std::mem::take(&mut entry.settle_on_blur) {
@@ -783,21 +776,71 @@ impl FileTree {
         }
         self.check_name_entry(cx);
         let entry = self.name_entry.as_ref()?;
-        match (entry.check.clone(), entry.from.clone()) {
-            (NameCheck::Ok { path, .. }, Some(from)) => {
-                if self.try_rename(&from, &path, cx) {
-                    self.select_renamed(from.clone(), path.clone(), cx);
-                    return Some((from, path));
-                }
+        let composing = entry.input.read(cx).is_composing();
+        match entry.check {
+            NameCheck::Ok { .. } if !composing => match self.commit_name_entry(false, cx)? {
+                Committed::Renamed { from, to } => Some((from, to)),
+                Committed::Created => None,
+            },
+            _ => {
+                self.drop_name_entry(cx);
+                None
             }
-            (NameCheck::Ok { path, kind, .. }, None) => {
-                if self.try_create_entry(&path, kind, cx) {
-                    self.select_and_open_created(path, kind, false, cx);
-                }
-            }
-            _ => self.drop_name_entry(cx),
         }
-        None
+    }
+
+    fn commit_name_entry(&mut self, take_focus: bool, cx: &mut Context<Self>) -> Option<Committed> {
+        let entry = self.name_entry.as_ref()?;
+        let NameCheck::Ok { path, kind, .. } = entry.check.clone() else {
+            return None;
+        };
+        match entry.renaming.clone() {
+            Some(from) => {
+                if !self.try_rename(&from, &path, cx) {
+                    return None;
+                }
+                self.select_renamed(from.clone(), path.clone(), cx);
+                Some(Committed::Renamed { from, to: path })
+            }
+            None => {
+                if !self.try_create_entry(&path, kind, cx) {
+                    return None;
+                }
+                self.select_and_open_created(path, kind, take_focus, cx);
+                Some(Committed::Created)
+            }
+        }
+    }
+
+    // GPUI drops a click when the element's id changes between the press and the release, as the
+    // ids of the rows under a renamed folder do.
+    fn press_row(
+        &mut self,
+        pressed: &Row,
+        click_count: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let under_renamed = self.name_entry.as_ref().is_some_and(|entry| {
+            entry
+                .renaming
+                .as_ref()
+                .is_some_and(|from| pressed.path.starts_with(from))
+        });
+        if !under_renamed || !self.is_name_field_focused(window) {
+            return;
+        }
+        window.focus(&self.focus_handle, cx);
+        let Some((from, to)) = self.settle_name_entry(cx) else {
+            return;
+        };
+        let mut moved = pressed.clone();
+        if let Some(path) = moved_path(&moved.path, &from, &to) {
+            moved.path = path;
+        }
+        if let Some(index) = self.index_of(&moved) {
+            self.click_row(index, click_count, cx);
+        }
     }
 
     fn try_create_entry(&mut self, path: &Path, kind: EntryKind, cx: &mut Context<Self>) -> bool {
@@ -824,7 +867,7 @@ impl FileTree {
 
     fn show_failure(&mut self, error: io::Error, cx: &mut Context<Self>) {
         if let Some(entry) = &mut self.name_entry {
-            entry.create_error = Some(error.to_string());
+            entry.name_error = Some(error.to_string());
         }
         cx.notify();
     }
@@ -859,15 +902,12 @@ impl FileTree {
         cx.emit(FileTreeEvent::Renamed { from, to });
     }
 
-    /// Moves what is known about `from` and the folders under it to `to`. Returns the folders
-    /// whose entries moved.
     fn move_subtree(&mut self, from: &Path, to: &Path) -> Vec<PathBuf> {
         let moved = |path: PathBuf| moved_path(&path, from, to).unwrap_or(path);
         self.expanded = std::mem::take(&mut self.expanded)
             .into_iter()
             .map(moved)
             .collect();
-        self.stamps.retain(|path, _| !path.starts_with(from));
         let under: Vec<PathBuf> = self
             .dirs
             .keys()
@@ -890,7 +930,6 @@ impl FileTree {
             .collect()
     }
 
-    /// Opens the folders between `top` and `path`, rereads them at once, and selects `path`.
     fn show_and_select(&mut self, top: &Path, path: PathBuf, cx: &mut Context<Self>) {
         let targets: Vec<(PathBuf, bool)> = path
             .ancestors()
@@ -938,8 +977,7 @@ impl FileTree {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let row = index.and_then(|index| self.rows.get(index)).cloned();
-        let mut row = row;
+        let mut row = index.and_then(|index| self.rows.get(index)).cloned();
         if self.is_name_field_focused(window) {
             window.focus(&self.focus_handle, cx);
             if let Some((from, to)) = self.settle_name_entry(cx)
@@ -1187,7 +1225,7 @@ impl FileTree {
             _ => entry.kind,
         };
         let expanded = entry
-            .from
+            .renaming
             .as_ref()
             .is_some_and(|from| self.expanded.contains(from));
         let (chevron, kind_icon) = match kind {
@@ -1212,7 +1250,7 @@ impl FileTree {
             );
         let left = ROW_PADDING_PX + INDENT_PX * depth as f32 + CHEVRON_SLOT_PX;
         div()
-            .id("file-tree-new-entry")
+            .id("file-tree-name-entry")
             .debug_selector(|| "name-entry-row".into())
             .relative()
             .w_full()
@@ -1298,6 +1336,7 @@ impl FileTree {
         };
         let clicked = row.clone();
         let right_clicked = row.clone();
+        let pressed = row.clone();
         div()
             .id(id)
             .w_full()
@@ -1310,6 +1349,12 @@ impl FileTree {
                     this.click_row(index, event.click_count(), cx)
                 }
             }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.press_row(&pressed, event.click_count, window, cx)
+                }),
+            )
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -1351,7 +1396,7 @@ enum Severity {
 }
 
 fn name_entry_message(entry: &NameEntry, cx: &App) -> Option<(Severity, String)> {
-    if let Some(error) = &entry.create_error {
+    if let Some(error) = &entry.name_error {
         return Some((Severity::Error, error.clone()));
     }
     let texts = texts(cx);
@@ -1461,16 +1506,16 @@ impl Render for FileTree {
                 cx.listener(|this, _: &Rename, window, cx| this.rename_selection(window, cx)),
             )
             .on_action(cx.listener(|this, _: &CaretLeft, window, cx| {
-                this.move_caret(TextInput::move_left, window, cx)
+                this.move_caret_or_propagate(TextInput::move_left, window, cx)
             }))
             .on_action(cx.listener(|this, _: &CaretRight, window, cx| {
-                this.move_caret(TextInput::move_right, window, cx)
+                this.move_caret_or_propagate(TextInput::move_right, window, cx)
             }))
             .on_action(cx.listener(|this, _: &CaretStart, window, cx| {
-                this.move_caret(TextInput::move_to_start, window, cx)
+                this.move_caret_or_propagate(TextInput::move_to_start, window, cx)
             }))
             .on_action(cx.listener(|this, _: &CaretEnd, window, cx| {
-                this.move_caret(TextInput::move_to_end, window, cx)
+                this.move_caret_or_propagate(TextInput::move_to_end, window, cx)
             }))
             .on_action(cx.listener(|this, _: &CancelNameEntry, window, cx| {
                 if this.name_entry.is_some() {
@@ -1515,7 +1560,9 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use gpui::InputHandler;
     use ui::test_support::{assert_eventually_in, clipboard_text, draw, is_drawn, project};
+    use ui::text_input::TextInputHandler;
 
     fn open_tree<'a>(
         cx: &'a mut TestAppContext,
@@ -3113,8 +3160,10 @@ mod tests {
         }
     }
 
-    /// What the name field holds and which part of it is selected.
-    fn field(tree: &Entity<FileTree>, cx: &mut VisualTestContext) -> (String, String) {
+    fn field_text_and_selection(
+        tree: &Entity<FileTree>,
+        cx: &mut VisualTestContext,
+    ) -> (String, String) {
         tree.read_with(cx, |tree, cx| {
             let entry = tree.name_entry.as_ref().expect("an entry is being named");
             let input = entry.input.read(cx);
@@ -3140,7 +3189,8 @@ mod tests {
     }
 
     // Summary: F2 puts the field in place of the selected row, with the name up to its extension
-    // selected for a file, and the whole name for a folder or a name that only starts with a dot.
+    // selected for a file, and the whole name for a folder, a name that only starts with a dot or
+    // a file without an extension.
     #[gpui::test]
     fn f2_renames_in_the_row_with_the_stem_selected(cx: &mut TestAppContext) {
         // Arrange: A folder with a dot in its name, and files with and without extensions.
@@ -3165,7 +3215,11 @@ mod tests {
             let mut expected = all.clone();
             expected[index] = String::new();
             assert_eq!(rows_of(&tree, cx), expected, "{name}");
-            assert_eq!(field(&tree, cx), (name.to_owned(), selected.to_owned()));
+            assert_eq!(
+                field_text_and_selection(&tree, cx),
+                (name.to_owned(), selected.to_owned()),
+                "{name}"
+            );
             assert_eq!(
                 name_entry_state(&tree, cx).map(|(_, focused)| focused),
                 Some(true)
@@ -3196,7 +3250,10 @@ mod tests {
         choose(cx, "file-tree-menu-rename");
 
         // Assert: The field holds the name of the file.
-        assert_eq!(field(&tree, cx), ("a.txt".to_owned(), "a".to_owned()));
+        assert_eq!(
+            field_text_and_selection(&tree, cx),
+            ("a.txt".to_owned(), "a".to_owned())
+        );
     }
 
     // Summary: Enter renames, selects the new row, and keeps the folder and the folders under it
@@ -3209,6 +3266,8 @@ mod tests {
         expand(&tree, cx, &root.join("d"));
         expand(&tree, cx, &root.join("d/e"));
         select(&tree, cx, &root.join("d"));
+
+        // Act: Press F2.
         keys(cx, "f2");
 
         // Assert: The rows under the field stay.
@@ -3218,8 +3277,8 @@ mod tests {
         type_name(cx, "m");
         keys(cx, "enter");
 
-        // Assert: The folder moved on disk, the rows are open as before and the new one is
-        // selected.
+        // Assert: The folder moved on disk, the rows are open as before, the new one is selected,
+        // the tree has the focus and the rename was announced.
         assert!(!root.join("d").exists());
         assert!(root.join("m/e/x.txt").is_file());
         assert_eq!(rows_of(&tree, cx), ["m/", "  e/", "    x.txt", "z.txt"]);
@@ -3282,7 +3341,7 @@ mod tests {
             ),
             ("c/", "name-entry-error:This name can't be used"),
         ] {
-            // Act: Type the name over the stem and press Enter.
+            // Act: Press F2, select the whole name, type the new one and press Enter.
             keys(cx, "f2");
             tree.update(cx, |tree, cx| {
                 let input = tree.name_entry.as_ref().unwrap().input.clone();
@@ -3298,9 +3357,11 @@ mod tests {
 
             // Assert: The field stays with the error.
             assert!(is_drawn(cx, error.to_owned()), "{name}");
-            assert_eq!(field(&tree, cx).0, full);
+            assert_eq!(field_text_and_selection(&tree, cx).0, full);
             keys(cx, "escape");
         }
+
+        // Assert: Nothing was renamed.
         assert!(events.borrow().is_empty());
         assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "x");
     }
@@ -3322,10 +3383,14 @@ mod tests {
             assert!(!tree.try_rename(&from, &root.join("b.txt"), cx));
         });
 
-        // Assert: Both files are as they were, and the field is still there.
+        draw(cx);
+
+        // Assert: Both files are as they were, and the field is still there with the failure.
         assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "x");
         assert_eq!(fs::read_to_string(root.join("b.txt")).unwrap(), "theirs");
-        assert_eq!(field(&tree, cx).0, "b.txt");
+        assert_eq!(field_text_and_selection(&tree, cx).0, "b.txt");
+        let failure = io::Error::from(io::ErrorKind::AlreadyExists);
+        assert!(is_drawn(cx, format!("name-entry-error:{failure}")));
     }
 
     // Summary: A change of letter case only renames.
@@ -3360,7 +3425,7 @@ mod tests {
         type_name(cx, "2");
 
         // Assert: The text went where the caret was, and the selected row did not change.
-        assert_eq!(field(&tree, cx).0, "a.tx2t1");
+        assert_eq!(field_text_and_selection(&tree, cx).0, "a.tx2t1");
         assert_eq!(selection(&tree, cx), Some(root.join("a.txt")));
 
         // Act: Jump to the start and type.
@@ -3368,7 +3433,7 @@ mod tests {
         type_name(cx, "0");
 
         // Assert: It went to the start.
-        assert_eq!(field(&tree, cx).0, "0a.tx2t1");
+        assert_eq!(field_text_and_selection(&tree, cx).0, "0a.tx2t1");
     }
 
     // Summary: Escape leaves the name as it was and gives the focus back to the tree.
@@ -3462,5 +3527,109 @@ mod tests {
 
         // Assert: The file is renamed.
         assert!(root.join("g.txt").is_file());
+    }
+
+    // Summary: A click on a row under the folder being renamed renames it and opens that file.
+    #[gpui::test]
+    fn a_click_under_the_renamed_folder_opens_the_file(cx: &mut TestAppContext) {
+        for redraw_during_click in [false, true] {
+            // Arrange: Type a new name for an open folder.
+            let (_dir, root, tree, cx) = open_focused_tree(cx, &["d/x.txt"]);
+            let opened = opened_files(&tree, cx);
+            expand(&tree, cx, &root.join("d"));
+            select(&tree, cx, &root.join("d"));
+            keys(cx, "f2");
+            type_name(cx, "m");
+
+            // Act: Click the file under it.
+            cx.simulate_mouse_down(row_position(1), MouseButton::Left, Modifiers::default());
+            if redraw_during_click {
+                draw(cx);
+            }
+            cx.simulate_mouse_up(row_position(1), MouseButton::Left, Modifiers::default());
+            draw(cx);
+
+            // Assert: The folder is renamed and the file is opened at its new place.
+            assert_eq!(rows_of(&tree, cx), ["m/", "  x.txt"]);
+            assert_eq!(
+                *opened.borrow(),
+                [(root.join("m/x.txt"), true)],
+                "{redraw_during_click}"
+            );
+        }
+    }
+
+    // Summary: Losing the focus during a conversion gives the field up without renaming or
+    // creating.
+    #[gpui::test]
+    fn losing_the_focus_during_a_conversion_gives_up(cx: &mut TestAppContext) {
+        for key in ["f2", "cmd-n"] {
+            // Arrange: Start a conversion in the field.
+            let (_dir, root, tree, cx) = open_focused_tree(cx, &["report.txt"]);
+            select(&tree, cx, &root.join("report.txt"));
+            keys(cx, key);
+            if key == "cmd-n" {
+                type_name(cx, "memo");
+            }
+            let input = tree.read_with(cx, |tree, _| {
+                tree.name_entry.as_ref().unwrap().input.clone()
+            });
+            cx.update(|window, cx| {
+                let mut handler = TextInputHandler { input };
+                handler.replace_and_mark_text_in_range(None, "ほ", None, window, cx);
+            });
+            draw(cx);
+
+            // Act: Move the focus elsewhere.
+            cx.update(|window, cx| {
+                let other = cx.focus_handle();
+                window.focus(&other, cx);
+            });
+            draw(cx);
+
+            // Assert: The field is gone and the folder is as it was.
+            assert_eq!(name_entry_state(&tree, cx), None, "{key}");
+            assert_eq!(rows_of(&tree, cx), ["report.txt"], "{key}");
+            assert!(root.join("report.txt").is_file(), "{key}");
+        }
+    }
+
+    // Summary: A folder still being read when its parent is renamed is read at its new place, and
+    // nothing is kept for the old place.
+    #[gpui::test]
+    fn a_folder_still_loading_is_read_at_its_new_place(cx: &mut TestAppContext) {
+        // Arrange: Start to rename `d`, which holds a folder that has not been read.
+        let (_dir, root, tree, cx) = open_focused_tree(cx, &["d/e/x.txt"]);
+        expand(&tree, cx, &root.join("d"));
+        select(&tree, cx, &root.join("d"));
+        keys(cx, "f2");
+        type_name(cx, "m");
+
+        // Act: Open the inner folder, rename before its read is applied, and apply a read of the
+        // old place.
+        cx.update(|window, cx| {
+            tree.update(cx, |tree, cx| {
+                let index = tree
+                    .rows
+                    .iter()
+                    .position(|row| row.path == root.join("d/e"))
+                    .unwrap();
+                tree.set_expanded(index, true, cx);
+                let targets = vec![(root.join("d/e"), false)];
+                let stamp = tree.stamp_read(&targets);
+                let reads = read_dirs(&root, targets);
+                tree.submit_name_entry(window, cx);
+                tree.finish_read(stamp, reads, cx);
+            })
+        });
+        draw(cx);
+
+        // Assert: The inner folder shows its file, and nothing is kept under the old name.
+        wait_for_rows(cx, &tree, &["m/", "  e/", "    x.txt"]);
+        tree.read_with(cx, |tree, _| {
+            let old = root.join("d");
+            assert!(tree.dirs.keys().all(|dir| !dir.starts_with(&old)));
+            assert!(tree.stamps.keys().all(|dir| !dir.starts_with(&old)));
+        });
     }
 }
