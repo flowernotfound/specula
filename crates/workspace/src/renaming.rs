@@ -547,10 +547,10 @@ mod tests {
         assert!(!sub.exists());
     }
 
-    // Summary: Renaming onto the name of a tab whose file is gone leaves one tab for the path,
-    // unless that tab has unsaved edits, and lists the path once as recent.
+    // Summary: Renaming onto the name of a tab whose file is gone closes that tab, or keeps it with
+    // its edits and a conflict if it has unsaved edits, and lists the path once as recent.
     #[gpui::test]
-    fn a_tab_of_a_missing_file_at_the_new_name_is_closed(cx: &mut TestAppContext) {
+    fn a_rename_onto_a_missing_file_closes_its_tab_unless_edited(cx: &mut TestAppContext) {
         for edited in [false, true] {
             // Arrange: Two open files, one of which is removed from outside.
             let (_fixture, root, _dir) =
@@ -560,7 +560,9 @@ mod tests {
             if edited {
                 input(cx, "X");
             }
+            let old = file(cx, &root.join("b.txt"));
             open_pinned_and_loaded(cx, "a.txt");
+            let renamed = file(cx, &root.join("a.txt"));
             fs::remove_file(root.join("b.txt")).unwrap();
             with_workspace(cx, |workspace, _, cx| {
                 workspace.apply_changes(Changes::Paths(vec![root.join("b.txt")]), cx)
@@ -570,18 +572,40 @@ mod tests {
             });
             assert_tree_rows(cx, &["a.txt"]);
 
-            // Act: Rename the other file to the name of the removed one.
+            // Act: Rename the other file to the name of the removed one, and deliver the
+            // notification of the file that appeared there.
             start_rename(cx, "a.txt");
             input(cx, "b");
             type_keys(cx, "enter");
+            with_workspace(cx, |workspace, _, cx| {
+                workspace.apply_changes(Changes::Paths(vec![root.join("b.txt")]), cx)
+            });
+            cx.run_until_parked();
 
-            // Assert: Only unsaved edits keep the old tab.
+            // Assert: Only unsaved edits keep the old tab, which finds the file there and is in
+            // conflict with it, while the renamed tab is clean.
             let expected: &[&str] = if edited {
-                &["b.txt", "b.txt (Deleted)"]
+                assert_eventually(cx, "the old tab did not take in the new file", |cx| {
+                    old.read_with(cx, |view, _| view.has_conflict())
+                        && titles(cx) == ["b.txt", "b.txt"]
+                });
+                assert_eq!(text(cx, &old), "Xbravo\n");
+                assert!(old.read_with(cx, |view, _| view.is_dirty()));
+                &["b.txt", "b.txt"]
             } else {
+                assert_eq!(file(cx, &root.join("b.txt")), renamed);
                 &["b.txt"]
             };
             assert_eq!(titles(cx), expected, "{edited}");
+            assert_eq!(text(cx, &renamed), "alpha\n", "{edited}");
+            assert!(
+                !renamed.read_with(cx, |view, _| view.is_dirty()),
+                "{edited}"
+            );
+            assert!(
+                !renamed.read_with(cx, |view, _| view.has_conflict()),
+                "{edited}"
+            );
             with_workspace(cx, |workspace, _, _| {
                 assert_eq!(workspace.recent, [root.join("b.txt")], "{edited}");
             });
