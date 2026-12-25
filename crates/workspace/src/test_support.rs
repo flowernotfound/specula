@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AnyWindowHandle, App, AppContext, Context, DisplayId, Entity, EntityId, Global, Hsla,
-    InputEvent, Modifiers, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render, Task,
+    InputEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render, Task,
     TestAppContext, VisualTestContext, Window, WindowBounds, WindowHandle, WindowOptions, point,
     px,
 };
@@ -48,6 +48,11 @@ thread_local! {
     pub static OPENED_WINDOW_PLACEMENTS: std::cell::RefCell<Vec<(Option<WindowBounds>, Option<DisplayId>)>> = const { std::cell::RefCell::new(Vec::new()) };
     pub static TITLE_BAR_OPERATIONS: std::cell::RefCell<Vec<TitleBarPress>> = const { std::cell::RefCell::new(Vec::new()) };
     pub static REVEALED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+    pub static TRASHED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Where the fake of the Trash moves entries to.
+    pub static TRASH_DIR: std::cell::RefCell<PathBuf> = const { std::cell::RefCell::new(PathBuf::new()) };
+    /// The message with which the fake of the Trash fails, moving nothing.
+    pub static TRASH_FAILURE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
     pub static FILE_WATCH_CHANGES: std::cell::RefCell<Vec<(PathBuf, watch::Changes)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -71,6 +76,17 @@ fn record_file_watch_changes(watched: &Path, changes: &watch::Changes) {
 fn record_reveal(path: &Path) -> std::io::Result<()> {
     REVEALED.with(|revealed| revealed.borrow_mut().push(path.to_path_buf()));
     Ok(())
+}
+
+fn fake_trash(path: &Path) -> std::io::Result<()> {
+    if let Some(message) = TRASH_FAILURE.get() {
+        return Err(std::io::Error::other(message));
+    }
+    let count = TRASHED.with(|trashed| {
+        trashed.borrow_mut().push(path.to_path_buf());
+        trashed.borrow().len()
+    });
+    TRASH_DIR.with(|dir| fs::rename(path, dir.borrow().join(count.to_string())))
 }
 
 fn record_title_bar_press(press: TitleBarPress) {
@@ -107,6 +123,7 @@ pub fn setup_without_keys(cx: &mut TestAppContext, script: &str) -> Fixture {
             home: Some(home_path),
             perf: None,
             reveal: record_reveal,
+            trash: fake_trash,
         });
         cx.set_global(OnWindowOptions(record_window_options));
         cx.set_global(OnTitleBarPress(record_title_bar_press));
@@ -117,6 +134,11 @@ pub fn setup_without_keys(cx: &mut TestAppContext, script: &str) -> Fixture {
     TITLE_BAR_OPERATIONS.with(|operations| operations.borrow_mut().clear());
     FILE_WATCH_CHANGES.with(|recorded| recorded.borrow_mut().clear());
     REVEALED.with(|revealed| revealed.borrow_mut().clear());
+    TRASHED.with(|trashed| trashed.borrow_mut().clear());
+    TRASH_FAILURE.set(None);
+    let trash_dir = dir.path().join("trash");
+    fs::create_dir(&trash_dir).unwrap();
+    TRASH_DIR.with(|path| *path.borrow_mut() = trash_dir);
     Fixture {
         log,
         home,
@@ -312,6 +334,29 @@ pub fn send_mouse(cx: &mut TestAppContext, event: impl InputEvent) {
     .unwrap();
     cx.run_until_parked();
     draw_frame(cx);
+}
+
+pub fn right_click(cx: &mut TestAppContext, y: f32) {
+    let position = point(px(60.0), px(y));
+    send_mouse(
+        cx,
+        MouseDownEvent {
+            position,
+            modifiers: Modifiers::none(),
+            button: MouseButton::Right,
+            click_count: 1,
+            first_mouse: false,
+        },
+    );
+    send_mouse(
+        cx,
+        MouseUpEvent {
+            position,
+            modifiers: Modifiers::none(),
+            button: MouseButton::Right,
+            click_count: 1,
+        },
+    );
 }
 
 pub fn click(cx: &mut TestAppContext, x: f32, y: f32, click_count: usize) {

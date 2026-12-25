@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, App, AppContext, Bounds, ClickEvent, ClipboardItem, Context, Div, ElementId, Empty,
-    Entity, EventEmitter, FocusHandle, InteractiveElement, IntoElement, KeyBinding, MouseButton,
-    MouseDownEvent, ParentElement, Pixels, Point, Render, ScrollStrategy, Stateful,
-    StatefulInteractiveElement, Styled, Subscription, UniformListDecoration,
+    Action, AnyElement, App, AppContext, Bounds, ClickEvent, ClipboardItem, Context, Div,
+    ElementId, Empty, Entity, EventEmitter, FocusHandle, InteractiveElement, IntoElement,
+    KeyBinding, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Render, ScrollStrategy,
+    Stateful, StatefulInteractiveElement, Styled, Subscription, UniformListDecoration,
     UniformListScrollHandle, Window, actions, anchored, deferred, div, px, uniform_list,
 };
 use project::{Entry, EntryKind, NameCheck, NameError, NameWarning, moved_path};
@@ -45,6 +45,12 @@ actions!(
     ]
 );
 
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = specula, no_json)]
+pub struct Trash {
+    pub skip_prompt: bool,
+}
+
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("up", SelectPreviousEntry, Some(KEY_CONTEXT)),
@@ -56,6 +62,13 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-cmd-n", NewFolder, Some(KEY_CONTEXT)),
         KeyBinding::new("cmd-n", NewFile, Some(FIELD_KEY_CONTEXT)),
         KeyBinding::new("f2", Rename, Some(KEY_CONTEXT)),
+        KeyBinding::new("backspace", Trash { skip_prompt: false }, Some(KEY_CONTEXT)),
+        KeyBinding::new("delete", Trash { skip_prompt: false }, Some(KEY_CONTEXT)),
+        KeyBinding::new(
+            "cmd-backspace",
+            Trash { skip_prompt: true },
+            Some(KEY_CONTEXT),
+        ),
         KeyBinding::new("left", CaretLeft, Some(FIELD_KEY_CONTEXT)),
         KeyBinding::new("right", CaretRight, Some(FIELD_KEY_CONTEXT)),
         KeyBinding::new("cmd-left", CaretStart, Some(FIELD_KEY_CONTEXT)),
@@ -140,6 +153,11 @@ pub enum FileTreeEvent {
         from: PathBuf,
         to: PathBuf,
     },
+    /// Asks to move the entry to the Trash. The tree keeps its row until `show_trashed`.
+    Trash {
+        path: PathBuf,
+        skip_prompt: bool,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -147,6 +165,7 @@ enum MenuCommand {
     NewFile,
     NewFolder,
     Rename,
+    Trash,
     CopyPath,
     CopyRelativePath,
     Reveal,
@@ -720,6 +739,57 @@ impl FileTree {
         self.begin_rename(row.path.clone(), kind, window, cx);
     }
 
+    fn trash_selection(&mut self, skip_prompt: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_name_field_focused(window) {
+            cx.propagate();
+            return;
+        }
+        if self.menu.is_some() {
+            return;
+        }
+        if let Some(index) = self.selected_index() {
+            cx.emit(FileTreeEvent::Trash {
+                path: self.rows[index].path.clone(),
+                skip_prompt,
+            });
+        }
+    }
+
+    /// The row to select once `path` and what is under it are gone: the next one, or else the
+    /// previous one. `None` when `path` has no row or no other row is left.
+    pub fn neighbor_of(&self, path: &Path) -> Option<PathBuf> {
+        let index = self.rows.iter().position(|row| row.path == path)?;
+        let stays = |row: &&Row| row.is_selectable() && !row.path.starts_with(path);
+        self.rows[index..]
+            .iter()
+            .find(stays)
+            .or_else(|| self.rows[..index].iter().rev().find(stays))
+            .map(|row| row.path.clone())
+    }
+
+    /// Rereads the folder that held `path`, after it was moved to the Trash. Selects `neighbor`,
+    /// the result of `neighbor_of` from before the move, unless the selection has since gone to an
+    /// entry that was not moved.
+    pub fn show_trashed(&mut self, path: &Path, neighbor: Option<PathBuf>, cx: &mut Context<Self>) {
+        if self
+            .selected
+            .as_ref()
+            .is_none_or(|selected| selected.starts_with(path))
+        {
+            self.selected = neighbor;
+        }
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        let targets = vec![(parent.to_path_buf(), self.dir_ignored(parent))];
+        let stamp = self.stamp_read(&targets);
+        let reads = read_dirs(&self.root, targets);
+        self.finish_read(stamp, reads, cx);
+        if let Some(index) = self.selected_index() {
+            self.scroll.scroll_to_item(index, ScrollStrategy::Nearest);
+        }
+    }
+
     fn move_caret_or_propagate(
         &mut self,
         movement: fn(&mut TextInput, &mut Context<TextInput>),
@@ -1029,6 +1099,11 @@ impl FileTree {
                 MenuCommand::Rename,
             ),
             item(
+                "file-tree-menu-trash",
+                texts.tree_move_to_trash,
+                MenuCommand::Trash,
+            ),
+            item(
                 "file-tree-menu-copy-path",
                 texts.tree_copy_path,
                 MenuCommand::CopyPath,
@@ -1052,7 +1127,11 @@ impl FileTree {
         ];
         if target.path == self.root {
             entries.retain(|entry| {
-                !matches!(entry, MenuEntry::Item(item) if matches!(item.value, MenuCommand::Rename))
+                !matches!(
+                    entry,
+                    MenuEntry::Item(item)
+                        if matches!(item.value, MenuCommand::Rename | MenuCommand::Trash)
+                )
             });
         }
         let menu = cx.new(|cx| ContextMenu::new("file-tree-menu", position, entries, window, cx));
@@ -1089,6 +1168,13 @@ impl FileTree {
                     EntryKind::File
                 };
                 self.begin_rename(path.clone(), kind, window, cx);
+            }
+            MenuCommand::Trash => {
+                window.focus(&self.focus_handle, cx);
+                cx.emit(FileTreeEvent::Trash {
+                    path: path.clone(),
+                    skip_prompt: false,
+                });
             }
             MenuCommand::CopyPath => {
                 let text = path.to_string_lossy().into_owned();
@@ -1505,6 +1591,9 @@ impl Render for FileTree {
             .on_action(
                 cx.listener(|this, _: &Rename, window, cx| this.rename_selection(window, cx)),
             )
+            .on_action(cx.listener(|this, trash: &Trash, window, cx| {
+                this.trash_selection(trash.skip_prompt, window, cx)
+            }))
             .on_action(cx.listener(|this, _: &CaretLeft, window, cx| {
                 this.move_caret_or_propagate(TextInput::move_left, window, cx)
             }))
@@ -2224,6 +2313,7 @@ mod tests {
                     "file-tree-menu-new-file-label:New File",
                     "file-tree-menu-new-folder-label:New Folder",
                     "file-tree-menu-rename-label:Rename",
+                    "file-tree-menu-trash-label:Move to Trash",
                     "file-tree-menu-copy-path-label:Copy Path",
                     "file-tree-menu-copy-relative-path-label:Copy Relative Path",
                     "file-tree-menu-reveal-label:Reveal in Finder",
@@ -2236,6 +2326,7 @@ mod tests {
                     "file-tree-menu-new-file-label:新しいファイル",
                     "file-tree-menu-new-folder-label:新しいフォルダ",
                     "file-tree-menu-rename-label:名前を変更",
+                    "file-tree-menu-trash-label:ゴミ箱に入れる",
                     "file-tree-menu-copy-path-label:パスをコピー",
                     "file-tree-menu-copy-relative-path-label:相対パスをコピー",
                     "file-tree-menu-reveal-label:Finder で表示",
@@ -2291,6 +2382,90 @@ mod tests {
         tree.read_with(cx, |tree, _| {
             assert_eq!(tree.selected(), Some(root.join("d/x.txt").as_path()));
         });
+    }
+
+    fn trash_requests(
+        tree: &Entity<FileTree>,
+        cx: &mut VisualTestContext,
+    ) -> std::rc::Rc<std::cell::RefCell<Vec<PathBuf>>> {
+        let requested = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        cx.update(|_, cx| {
+            let requested = requested.clone();
+            cx.subscribe(tree, move |_, event, _| {
+                if let FileTreeEvent::Trash { path, .. } = event {
+                    requested.borrow_mut().push(path.clone());
+                }
+            })
+            .detach();
+        });
+        requested
+    }
+
+    // Summary: The menu offers the Trash on a row and not below the rows.
+    #[gpui::test]
+    fn the_menu_below_the_rows_has_no_trash_item(cx: &mut TestAppContext) {
+        // Arrange: Draw one file.
+        let (_dir, _root, _tree, cx) = open_focused_tree(cx, &["a.txt"]);
+
+        // Act: Open the menu on the file.
+        right_click(cx, row_position(0));
+
+        // Assert: The item is there.
+        assert!(cx.debug_bounds("file-tree-menu-trash").is_some());
+
+        // Act: Open the menu below the rows.
+        keys(cx, "escape");
+        right_click(cx, row_position(10));
+
+        // Assert: The menu has no such item.
+        assert!(cx.debug_bounds("file-tree-menu").is_some());
+        assert!(cx.debug_bounds("file-tree-menu-trash").is_none());
+    }
+
+    // Summary: The keys of the Trash ask for nothing while the menu is open.
+    #[gpui::test]
+    fn the_menu_keeps_the_trash_keys_from_the_tree(cx: &mut TestAppContext) {
+        // Arrange: Open the menu on a file.
+        let (_dir, _root, tree, cx) = open_focused_tree(cx, &["a.txt"]);
+        let requested = trash_requests(&tree, cx);
+        right_click(cx, row_position(0));
+
+        // Act: Press the keys.
+        keys(cx, "backspace delete cmd-backspace");
+
+        // Assert: Nothing is asked for.
+        assert!(requested.borrow().is_empty());
+    }
+
+    // Summary: The row chosen before the move is selected also when a reread has already dropped
+    // the selection, and a selection that has gone to another entry stays.
+    #[gpui::test]
+    fn show_trashed_selects_the_neighbor_unless_the_selection_moved(cx: &mut TestAppContext) {
+        // Arrange: Select the first of three files and note its neighbor.
+        let (_dir, root, tree, cx) = open_tree(cx, &["a.txt", "b.txt", "c.txt"]);
+        let a = root.join("a.txt");
+        select(&tree, cx, &a);
+        let neighbor = tree.read_with(cx, |tree, _| tree.neighbor_of(&a));
+
+        // Act: Remove the file, let the tree reread it, and then report the move.
+        fs::remove_file(&a).unwrap();
+        refresh(&tree, cx, std::slice::from_ref(&a));
+        wait_for_rows(cx, &tree, &["b.txt", "c.txt"]);
+        tree.update(cx, |tree, cx| tree.show_trashed(&a, neighbor, cx));
+
+        // Assert: The neighbor is selected.
+        assert_eq!(selection(&tree, cx), Some(root.join("b.txt")));
+
+        // Act: Note the neighbor of the selection, select another file, and report the move.
+        let b = root.join("b.txt");
+        let neighbor = tree.read_with(cx, |tree, _| tree.neighbor_of(&b));
+        select(&tree, cx, &root.join("c.txt"));
+        fs::remove_file(&b).unwrap();
+        tree.update(cx, |tree, cx| tree.show_trashed(&b, neighbor, cx));
+
+        // Assert: The other file stays selected and the row is gone.
+        assert_eq!(selection(&tree, cx), Some(root.join("c.txt")));
+        assert_eq!(rows_of(&tree, cx), ["c.txt"]);
     }
 
     // Summary: A click on a row while the menu is open only closes the menu.

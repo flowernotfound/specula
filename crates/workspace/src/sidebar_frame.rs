@@ -116,6 +116,9 @@ impl Sidebar {
                     workspace.follow_rename(from, to, window, cx);
                     Workspace::follow_rename_in_other_windows(from, to, window, cx);
                 }
+                FileTreeEvent::Trash { path, skip_prompt } => {
+                    workspace.trash(path.clone(), *skip_prompt, window, cx)
+                }
             },
         );
         let search = cx.new(|cx| SearchPanel::new(folder, cx));
@@ -378,10 +381,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
 
-    use gpui::{
-        AppContext, Hsla, InputHandler, Modifiers, MouseDownEvent, MouseUpEvent, TestAppContext,
-        VisualTestContext, point,
-    };
+    use gpui::{AppContext, Hsla, InputHandler, TestAppContext, VisualTestContext};
     use tempfile::TempDir;
 
     use sidebar::search_panel::{Row, SearchState};
@@ -1575,29 +1575,6 @@ mod tests {
 
         // Assert: The results of searching for the confirmed Japanese word appear.
         assert_eq!(result_lines(cx, "jp.txt"), [1]);
-    }
-
-    fn right_click(cx: &mut TestAppContext, y: f32) {
-        let position = point(px(60.0), px(y));
-        send_mouse(
-            cx,
-            MouseDownEvent {
-                position,
-                modifiers: Modifiers::none(),
-                button: MouseButton::Right,
-                click_count: 1,
-                first_mouse: false,
-            },
-        );
-        send_mouse(
-            cx,
-            MouseUpEvent {
-                position,
-                modifiers: Modifiers::none(),
-                button: MouseButton::Right,
-                click_count: 1,
-            },
-        );
     }
 
     fn choose(cx: &mut TestAppContext, item: &'static str) {

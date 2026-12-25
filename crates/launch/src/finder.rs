@@ -1,4 +1,4 @@
-//! Shows a file or folder in Finder.
+//! Shows a file or folder in Finder, or moves it to the Trash.
 
 use std::io;
 use std::path::Path;
@@ -24,6 +24,24 @@ pub fn reveal(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Moves `path` to the Trash. It can block. Fails with the message of the OS, and never removes the
+/// entry another way.
+#[cfg(target_os = "macos")]
+pub fn trash(path: &Path) -> io::Result<()> {
+    use objc2_foundation::{NSFileManager, NSURL};
+
+    let url = NSURL::from_file_path(path)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a file path"))?;
+    NSFileManager::defaultManager()
+        .trashItemAtURL_resultingItemURL_error(&url, None)
+        .map_err(|error| io::Error::other(error.localizedDescription().to_string()))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn trash(_path: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -37,5 +55,18 @@ mod tests {
         // Assert: It runs `open` with `-R` and the unchanged path.
         assert_eq!(command.get_program(), "/usr/bin/open");
         assert_eq!(command.get_args().collect::<Vec<_>>(), ["-R", "/a b/c.txt"]);
+    }
+
+    // Summary: Moving a path that does not exist to the Trash fails with a message.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn trashing_a_missing_path_fails_with_a_message() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Act: Trash a path under an empty temporary folder, where nothing can be moved.
+        let error = trash(&dir.path().join("missing")).unwrap_err();
+
+        // Assert: The message of the OS is kept.
+        assert!(!error.to_string().is_empty());
     }
 }

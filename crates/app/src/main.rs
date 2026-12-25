@@ -172,6 +172,7 @@ fn main() -> ExitCode {
             home: read_env("HOME").map(Into::into),
             perf,
             reveal: launch::finder::reveal,
+            trash: launch::finder::trash,
         });
         actions::register(cx);
         opening::install_notice_window_opener(cx);
