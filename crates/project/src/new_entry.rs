@@ -1,14 +1,16 @@
 //! Checks the name typed for a new file or folder, and creates it.
 
+use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::EntryKind;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NameCheck {
-    /// The name can be created at the absolute `path`.
+    /// The name can be created at `path`, which is the checked folder joined with the name.
     Ok {
         path: PathBuf,
         kind: EntryKind,
@@ -30,9 +32,10 @@ pub enum NameWarning {
     Whitespace,
 }
 
-/// Checks `name` as typed for an entry under `dir`, looking at the file system. Leading `/` is
-/// dropped, other `/` separate folders, and a trailing `/` makes the kind `Dir` whatever
-/// `requested` is. Surrounding whitespace stays in the path and only adds a warning.
+/// Checks `name` as typed for an entry under `dir`. Leading `/` is dropped. Other `/` separate
+/// folders, and those that exist have their spelling on disk in the path. A trailing `/` makes
+/// the kind `Dir` whatever `requested` is. Surrounding whitespace stays in the path and only adds
+/// a warning.
 pub fn check_name(dir: &Path, name: &str, requested: EntryKind) -> NameCheck {
     if name.is_empty() {
         return NameCheck::Empty;
@@ -58,6 +61,9 @@ pub fn check_name(dir: &Path, name: &str, requested: EntryKind) -> NameCheck {
         if path.symlink_metadata().is_ok() && (is_last || !path.is_dir()) {
             return NameCheck::Error(NameError::Exists);
         }
+        if !is_last && let Some(spelled) = spelling_on_disk(&path) {
+            path.set_file_name(spelled);
+        }
     }
     let kind = if relative.ends_with('/') {
         EntryKind::Dir
@@ -70,6 +76,24 @@ pub fn check_name(dir: &Path, name: &str, requested: EntryKind) -> NameCheck {
         kind,
         warning,
     }
+}
+
+fn spelling_on_disk(path: &Path) -> Option<OsString> {
+    let typed = path.file_name()?;
+    let found = path.symlink_metadata().ok()?;
+    let mut same_file = None;
+    for entry in fs::read_dir(path.parent()?).ok()?.flatten() {
+        if entry.file_name() == typed {
+            return Some(entry.file_name());
+        }
+        if entry
+            .metadata()
+            .is_ok_and(|other| (other.dev(), other.ino()) == (found.dev(), found.ino()))
+        {
+            same_file = Some(entry.file_name());
+        }
+    }
+    same_file
 }
 
 /// Creates the missing parent folders, then an empty file or a folder at `path`. Returns
@@ -180,13 +204,15 @@ mod tests {
         }
     }
 
-    // Summary: A slash in the middle names folders on the way, and a trailing slash makes a folder.
+    // Summary: A slash in the middle names folders on the way, and a trailing slash or a requested
+    // folder makes a folder.
     #[test]
     fn slashes_name_folders() {
         // Arrange: Make a folder.
         let (_temp, root) = folder();
 
-        // Act & Assert: A nested file, a nested name under an existing folder, and a folder.
+        // Act & Assert: Nested names give nested files, and `new/` or a requested folder gives a
+        // folder.
         assert_eq!(
             check_name(&root, "a/b.txt", EntryKind::File),
             ok(root.join("a/b.txt"), EntryKind::File, None)
@@ -203,6 +229,25 @@ mod tests {
             check_name(&root, "new", EntryKind::Dir),
             ok(root.join("new"), EntryKind::Dir, None)
         );
+    }
+
+    // Summary: A folder on the way typed in another case has its spelling on disk, where the
+    // volume ignores case.
+    #[test]
+    fn folders_on_the_way_keep_their_spelling() {
+        // Arrange: Make a folder, and see whether the volume ignores case.
+        let (_temp, root) = folder();
+        let spelled = if root.join("SUB").is_dir() {
+            "sub/b.txt"
+        } else {
+            "SUB/b.txt"
+        };
+
+        // Act: Check a name under the folder in upper case.
+        let check = check_name(&root, "SUB/b.txt", EntryKind::File);
+
+        // Assert: The path has the folder as it is on disk.
+        assert_eq!(check, ok(root.join(spelled), EntryKind::File, None));
     }
 
     // Summary: A name is taken when its path exists, or when a part on the way is not a folder.

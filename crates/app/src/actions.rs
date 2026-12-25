@@ -241,7 +241,9 @@ fn menus(current_theme: ThemeName, language: Language) -> Vec<Menu> {
 mod tests {
     use std::fs;
 
-    use gpui::{Hsla, OwnedMenuItem, TestAppContext};
+    use gpui::{
+        Hsla, OwnedMenuItem, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px,
+    };
     use settings::Settings;
 
     use crate::test_support::*;
@@ -1128,6 +1130,39 @@ mod tests {
 
         // Assert: No window opens.
         assert_eq!(window_count(cx), 2);
+    }
+
+    // Summary: Cmd+N opens no window while the name field with the focus is scrolled out of sight.
+    #[gpui::test]
+    fn cmd_n_stays_in_a_name_field_scrolled_out_of_sight(cx: &mut TestAppContext) {
+        // Arrange: Name a file above more files than fit in the window, and scroll to the end.
+        let _fixture = setup(cx);
+        let (_dir, root) = project_with_entries();
+        for index in 0..200 {
+            std::fs::write(root.join(format!("f{index:03}")), "").unwrap();
+        }
+        open_active_window(cx, Some(&root));
+        assert_eventually(cx, "the files were not listed", |cx| {
+            tree_rows(cx).len() > 200
+        });
+        type_keys(cx, "cmd-shift-e cmd-n");
+        send_mouse(
+            cx,
+            ScrollEvent {
+                position: point(px(60.0), px(row_y(2))),
+                delta: ScrollDelta::Pixels(point(px(0.0), px(-100_000.0))),
+                ..Default::default()
+            },
+        );
+        let window = cx.windows()[0];
+        let visual = VisualTestContext::from_window(window, cx).into_mut();
+        assert!(visual.debug_bounds("new-entry-row").is_none());
+
+        // Act: Press Cmd+N.
+        type_keys(cx, "cmd-n");
+
+        // Assert: No window opens.
+        assert_eq!(window_count(cx), 1);
     }
 
     // Summary: The registered keys include the ones of the context menu.

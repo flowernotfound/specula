@@ -100,9 +100,16 @@ impl Sidebar {
             &tree,
             window,
             |workspace, _, event: &FileTreeEvent, window, cx| match event {
-                FileTreeEvent::Open { path, preview } => {
-                    workspace.open_file(path.clone(), *preview, None, None, window, cx)
-                }
+                FileTreeEvent::Open {
+                    path,
+                    preview,
+                    take_focus: true,
+                } => workspace.open_file(path.clone(), *preview, None, None, window, cx),
+                FileTreeEvent::Open {
+                    path,
+                    take_focus: false,
+                    ..
+                } => workspace.open_file_behind_focus(path.clone(), window, cx),
                 FileTreeEvent::Reveal { path } => workspace.reveal(path.clone(), cx),
                 FileTreeEvent::OpenTerminal { dir } => workspace.open_terminal(dir, window, cx),
             },
@@ -1693,5 +1700,88 @@ mod tests {
 
         // Assert: The terminal has the focus again.
         assert!(focused_terminal_has_focus(cx));
+    }
+
+    fn type_new_name(cx: &mut TestAppContext, name: &str) {
+        type_keys(cx, "cmd-shift-e cmd-n");
+        let window = cx.windows()[0];
+        cx.simulate_input(window, name);
+        cx.run_until_parked();
+        draw_frame(cx);
+    }
+
+    // Summary: A new file made by clicking the terminal opens without taking the focus from it.
+    #[gpui::test]
+    fn a_file_made_by_clicking_the_terminal_leaves_the_focus_there(cx: &mut TestAppContext) {
+        // Arrange: Type a name for a new file.
+        let (_fixture, _dir, root) = menu_window(cx);
+        let pane = focused_pane_id(cx);
+        type_new_name(cx, "new.txt");
+
+        // Act: Click the terminal.
+        let rect = pane_rect(cx, pane);
+        click(cx, rect.x + rect.width / 2.0, rect.y + rect.height / 2.0, 1);
+
+        // Assert: The file is open in a tab, and the terminal keeps the focus.
+        assert!(root.join("sub/new.txt").is_file());
+        let opened = file_panes(cx);
+        assert_eq!(opened.len(), 1);
+        assert_eq!(file_tabs(cx, opened[0]), [("new.txt".to_owned(), false)]);
+        assert!(focused_terminal_has_focus(cx));
+    }
+
+    // Summary: A new file does not cover the terminal that was clicked in the pane for files.
+    #[gpui::test]
+    fn a_file_made_by_clicking_a_terminal_in_the_file_pane_stays_behind_it(
+        cx: &mut TestAppContext,
+    ) {
+        // Arrange: Put a terminal tab in front of the file tab, and type a name for a new file.
+        let (fixture, _dir, root) = menu_window(cx);
+        open_pinned(cx, "a.txt");
+        let pane = file_panes(cx)[0];
+        dispatch(cx, NewTab);
+        started(&fixture, 2);
+        assert_eq!(focused_pane_id(cx), pane);
+        type_new_name(cx, "new.txt");
+
+        // Act: Click the terminal.
+        let rect = pane_rect(cx, pane);
+        click(cx, rect.x + rect.width / 2.0, rect.y + rect.height / 2.0, 1);
+
+        // Assert: The file has a tab, and the terminal stays in front with the focus.
+        assert!(root.join("new.txt").is_file());
+        assert_eq!(file_tabs(cx, pane).len(), 2);
+        assert_eq!(active_tab(cx), 1);
+        assert!(focused_terminal_has_focus(cx));
+    }
+
+    // Summary: A right click while naming leaves the focus in the menu, and Escape closes it.
+    #[gpui::test]
+    fn a_right_click_while_naming_leaves_the_menu_with_the_focus(cx: &mut TestAppContext) {
+        // Arrange: Type a name for a new file.
+        let (_fixture, _dir, root) = menu_window(cx);
+        type_new_name(cx, "new.txt");
+
+        // Act: Right click below the rows.
+        right_click(cx, row_y(10));
+
+        // Assert: The file is open, and the tree, which holds the menu, has the focus.
+        assert!(root.join("sub/new.txt").is_file());
+        assert_eq!(file_panes(cx).len(), 1);
+        assert!(tree_has_focus_now(cx));
+
+        // Act: Press Escape.
+        type_keys(cx, "escape");
+
+        // Assert: The menu closes and the tree keeps the focus.
+        assert!(!menu_is_drawn(cx));
+        assert!(tree_has_focus_now(cx));
+    }
+
+    fn menu_is_drawn(cx: &mut TestAppContext) -> bool {
+        draw_frame(cx);
+        let window = cx.windows()[0];
+        let visual = VisualTestContext::from_window(window, cx).into_mut();
+        visual.debug_bounds("file-tree-menu").is_some()
     }
 }
