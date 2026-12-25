@@ -456,16 +456,16 @@ unsafe fn exec_in_child(launch: &Launch, slave: RawFd, report: RawFd) -> ! {
     }
 }
 
-/// Opens and closes `/dev/tty`, and ends the child through `fail_exec` when it cannot be opened.
-///
 /// # Safety
 ///
 /// Call this in the child right after `fork`, once it has a controlling terminal, while `report`
 /// remains valid.
 unsafe fn keep_unread_output_after_exit(report: RawFd) {
-    // XNU discards unread output about 0.6 s after the last close. Once a session leader has opened
-    // `/dev/tty`, its exit instead waits without a time limit until the output is read.
+    // XNU discards unread output about 0.6 s after the last close of a terminal. A session leader
+    // that opened `/dev/tty` instead waits on exit until the output is read or the master is closed.
+    // Seen on xnu-11215 (macOS 15). Remove this once the last close keeps unread output.
     // SAFETY: The path is a NUL-terminated string. `open` and `close` are async-signal-safe.
+    // `report` remains valid by the caller's contract, as `fail_exec` requires.
     unsafe {
         let tty = libc::open(
             c"/dev/tty".as_ptr(),

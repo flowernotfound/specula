@@ -144,7 +144,8 @@ impl Child {
 
     /// Terminates the child process. Sends nothing to a child that has already been reaped. Sends
     /// SIGHUP, and if the child has not exited after waiting up to about 200ms, sends SIGKILL. When
-    /// SIGKILL has been sent, returns without reaping.
+    /// SIGKILL has been sent, returns without reaping. A child with unread output does not end even
+    /// after SIGKILL until the output is read or the master is closed.
     pub fn kill(&mut self) -> io::Result<()> {
         if self.exit_status.is_some() {
             return Ok(());
@@ -1005,6 +1006,47 @@ mod tests {
         assert_eq!((waited, waited_errno), (-1, Some(libc::ECHILD)));
     }
 
+    // Summary: A start where the child cannot open `/dev/tty` gives Err with PermissionDenied.
+    #[test]
+    #[ignore = "needs a sandbox that denies /dev/tty; spawn_reports_a_dev_tty_open_failure runs it"]
+    fn spawn_without_access_to_dev_tty_is_permission_denied() {
+        // Act: Start a program.
+        let result = Pty::spawn(&Command::new("/usr/bin/true").cwd("/"), 80, 24);
+
+        // Assert: The result is Err with PermissionDenied.
+        assert_eq!(
+            result.err().map(|error| error.kind()),
+            Some(io::ErrorKind::PermissionDenied)
+        );
+    }
+
+    // Summary: A failure to open `/dev/tty` in the child is reported as a failure to start it.
+    #[test]
+    fn spawn_reports_a_dev_tty_open_failure() {
+        // Arrange: Prepare a run of only the ignored test that expects the failure, in this test
+        // binary, under a sandbox that denies `/dev/tty`.
+        let mut sandboxed = std::process::Command::new("/usr/bin/sandbox-exec");
+        sandboxed
+            .arg("-p")
+            .arg(r#"(version 1)(allow default)(deny file-read* file-write* (literal "/dev/tty"))"#)
+            .arg(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("tests::spawn_without_access_to_dev_tty_is_permission_denied")
+            .arg("--ignored");
+
+        // Act: Run it.
+        let run = sandboxed.output().unwrap();
+
+        // Assert: Exactly one test ran, and it passed.
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        assert!(
+            run.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed;"),
+            "{}\n{stdout}\n{}",
+            run.status,
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+
     fn assert_all_reaped(pids: &[libc::pid_t]) {
         let mut pending: Vec<libc::pid_t> = pids.to_vec();
         let reaped = test_wait::wait_until(|| {
@@ -1052,10 +1094,10 @@ mod tests {
         assert_eq!(output, b"kept\r\n");
     }
 
-    // Summary: Reads reach EOF when the child exits while a process it left behind keeps the PTY
-    // open.
+    // Summary: Reads reach EOF, and the child exits, while a process it left behind is still
+    // running.
     #[test]
-    fn reader_reaches_eof_while_a_background_process_holds_the_pty() {
+    fn reader_reaches_eof_while_a_process_left_by_the_child_is_running() {
         // Arrange: Start an sh that leaves behind a sleep that ignores SIGHUP and lasts longer than
         // `test_wait::TIMEOUT`, prints the sleep's pid, and exits.
         let command = Command::new("/bin/sh")
@@ -1066,12 +1108,13 @@ mod tests {
         // Act: Read the output to the end.
         let output = String::from_utf8(read_all(&mut pty)).unwrap();
 
-        // Assert: EOF arrives while the sleep is still alive.
+        // Assert: EOF arrives while the sleep is still alive, and the child exits successfully.
         let sleeper: libc::pid_t = output.parse().unwrap();
         let alive = process_exists(sleeper);
         // SAFETY: Sends SIGKILL to the sleep that this test's child started.
         unsafe { libc::kill(sleeper, libc::SIGKILL) };
         assert!(alive);
+        assert!(wait_or_kill(&mut pty.child).success);
     }
 
     fn wait_for_output(master: libc::c_int) -> bool {
