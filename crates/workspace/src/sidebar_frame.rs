@@ -112,6 +112,10 @@ impl Sidebar {
                 } => workspace.open_file_behind_focus(path.clone(), window, cx),
                 FileTreeEvent::Reveal { path } => workspace.reveal(path.clone(), cx),
                 FileTreeEvent::OpenTerminal { dir } => workspace.open_terminal(dir, window, cx),
+                FileTreeEvent::Renamed { from, to } => {
+                    workspace.follow_rename(from, to, window, cx);
+                    Workspace::follow_rename_in_other_windows(from, to, window, cx);
+                }
             },
         );
         let search = cx.new(|cx| SearchPanel::new(folder, cx));
