@@ -554,7 +554,7 @@ impl Render for Workspace {
         if self.banner_visible(cx) {
             root = root.child(self.render_settings_banner(cx));
         }
-        root = root.children(ui::toast::render_toasts(cx));
+        root = root.children(ui::toast::render_toasts(window, cx));
         if let Some(open) = &self.finder {
             root = root.child(
                 div()
@@ -1686,10 +1686,10 @@ mod tests {
         let show = |cx: &mut TestAppContext| {
             let counted = calls.clone();
             let button =
-                ui::toast::ToastButton::new("Go", move |_, _| counted.set(counted.get() + 1));
+                ui::toast::ToastButton::new(|_| "Go", move |_, _| counted.set(counted.get() + 1));
             let toast = ui::toast::Toast {
                 id: ui::toast::ToastId("layer"),
-                message: "message".into(),
+                message: Box::new(|_| "message".into()),
                 buttons: vec![button],
             };
             cx.update(|cx| ui::toast::show(toast, cx));

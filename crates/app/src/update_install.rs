@@ -156,15 +156,18 @@ pub(crate) fn offer(release: Release, cx: &mut App) {
 }
 
 fn show_ready_toast(version: &str, notes_url: String, cx: &mut App) {
-    let texts = toasts(cx);
-    let restart = ToastButton::primary(restart_to_update_label(cx), |window, cx| {
+    let version = version.to_owned();
+    let restart = ToastButton::primary(restart_to_update_label, |window, cx| {
         window.dispatch_action(Box::new(RestartToUpdate), cx)
     });
-    let release_notes = ToastButton::new(texts.release_notes, move |_, cx| cx.open_url(&notes_url));
+    let release_notes = ToastButton::new(
+        |cx| toasts(cx).release_notes,
+        move |_, cx| cx.open_url(&notes_url),
+    );
     ui::toast::show(
         Toast {
             id: READY_TOAST,
-            message: (texts.update_ready)(version).into(),
+            message: Box::new(move |cx| (toasts(cx).update_ready)(&version).into()),
             buttons: vec![restart, release_notes],
         },
         cx,
@@ -1053,7 +1056,7 @@ mod tests {
             cx,
             Language::En,
             [
-                "Specula 0.1.0 is ready to install",
+                "Specula 0.1.0 is ready",
                 "Restart to update",
                 "Release notes",
             ],
@@ -1073,6 +1076,62 @@ mod tests {
                 "リリースノート",
             ],
         );
+    }
+
+    // Summary: A toast that is up is drawn in Japanese once the language is switched.
+    #[gpui::test]
+    fn the_ready_toast_follows_a_language_switch(cx: &mut TestAppContext) {
+        // Arrange: Two windows showing the toast in English.
+        let (_fixture, _fake) = open_two_windows_with_an_update_ready(cx);
+        assert!(drawn_in(cx, 0, RESTART_BUTTON));
+
+        // Act: Switch to Japanese.
+        cx.update(|cx| use_language(cx, Language::Ja));
+
+        // Assert: The message and both buttons are Japanese in both windows.
+        for window in 0..2 {
+            for selector in [
+                "toast-update-ready-message:Specula 0.1.0 の準備ができました",
+                "toast-update-ready-button:再起動して更新",
+                "toast-update-ready-button:リリースノート",
+            ] {
+                assert!(drawn_in(cx, window, selector), "{window}: {selector}");
+            }
+        }
+    }
+
+    // Summary: The toast stays up as time passes.
+    #[gpui::test]
+    fn the_ready_toast_does_not_go_away_on_its_own(cx: &mut TestAppContext) {
+        // Arrange: Two windows showing the toast.
+        let (_fixture, _fake) = open_two_windows_with_an_update_ready(cx);
+
+        // Act: Let ten minutes pass.
+        advance(cx, Duration::from_secs(600));
+
+        // Assert: The toast is drawn.
+        assert!(drawn_in(cx, 0, TOAST));
+    }
+
+    // Summary: With an unsaved edit, the restart button of the toast asks about it and does not
+    // restart.
+    #[gpui::test]
+    fn the_restart_button_of_the_toast_asks_about_unsaved_edits(cx: &mut TestAppContext) {
+        // Arrange: A ready update and an edited file.
+        let _fixture = open_viewer_window(cx);
+        let fake = Fake::new();
+        install_fake(cx, &fake, Some(TARGET));
+        start_auto(cx);
+        edit_file_tab(cx, "a.txt");
+        assert!(!cx.has_pending_prompt());
+
+        // Act: Press the button.
+        click_in(cx, 0, RESTART_BUTTON);
+
+        // Assert: A prompt is up, and nothing was restarted or quit.
+        assert!(cx.has_pending_prompt());
+        assert!(fake.restarts.lock().unwrap().is_empty());
+        assert_eq!(fake.quits.load(Ordering::SeqCst), 0);
     }
 
     // Summary: The restart button of the toast starts the helper, quits, and removes the toast from
@@ -1121,7 +1180,7 @@ mod tests {
         assert!(!drawn_in(cx, 1, TOAST));
     }
 
-    // Summary: A window opened later draws the toast, and closing it in one window removes it from
+    // Summary: A window opened later draws the toast, and closing the toast in one window removes it from
     // all of them while the title-bar button stays.
     #[gpui::test]
     fn closing_the_toast_removes_it_from_every_window(cx: &mut TestAppContext) {
@@ -1178,11 +1237,7 @@ mod tests {
         assert_eventually(cx, "the key did not arrive", |_| log() == "ready\na");
 
         // Act: Click the message of the toast, and type.
-        click_in(
-            cx,
-            0,
-            "toast-update-ready-message:Specula 0.1.0 is ready to install",
-        );
+        click_in(cx, 0, "toast-update-ready-message:Specula 0.1.0 is ready");
         type_keys(cx, "b");
 
         // Assert: The terminal keeps the focus and receives the key.
@@ -1193,7 +1248,7 @@ mod tests {
         click_in(cx, 0, CLOSE_BUTTON);
         type_keys(cx, "c");
 
-        // Assert: The terminal keeps the focus and receives the key.
+        // Assert: The toast is gone, and the terminal keeps the focus and receives the key.
         assert!(!drawn_in(cx, 0, TOAST));
         assert!(focused_terminal_has_focus(cx));
         assert_eventually(cx, "the key did not arrive", |_| log() == "ready\nabc");

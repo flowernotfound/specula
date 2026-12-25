@@ -7,7 +7,6 @@ use settings::{Language, Setting};
 
 pub struct Texts {
     pub close_notice: &'static str,
-    /// The name of the button that closes a toast.
     pub close_toast: &'static str,
 
     pub find_placeholder: &'static str,

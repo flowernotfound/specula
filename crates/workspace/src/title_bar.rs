@@ -62,7 +62,6 @@ pub(crate) fn window_options(folder: Option<&Path>) -> WindowOptions {
     }
 }
 
-/// The label of the button that restarts into an installed update.
 pub fn restart_to_update_label(cx: &App) -> &'static str {
     texts(cx).update_restart
 }
