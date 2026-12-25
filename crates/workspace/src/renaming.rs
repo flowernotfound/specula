@@ -580,6 +580,7 @@ mod tests {
             with_workspace(cx, |workspace, _, cx| {
                 workspace.apply_changes(Changes::Paths(vec![root.join("b.txt")]), cx)
             });
+            cx.run_until_parked();
 
             // Assert: Only unsaved edits keep the old tab, which finds the file there and is in
             // conflict with it, while the renamed tab is clean.
@@ -592,6 +593,7 @@ mod tests {
                 assert!(old.read_with(cx, |view, _| view.is_dirty()));
                 &["b.txt", "b.txt"]
             } else {
+                assert_eq!(file(cx, &root.join("b.txt")), renamed);
                 &["b.txt"]
             };
             assert_eq!(titles(cx), expected, "{edited}");
