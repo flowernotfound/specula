@@ -2,9 +2,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use file_view::SavedPosition;
-use gpui::{App, Bounds, Context, Pixels, Window, WindowBounds, WindowOptions, point, px, size};
+use gpui::{
+    App, Bounds, Context, DisplayId, Pixels, PlatformDisplay, Window, WindowBounds, WindowOptions,
+    point, px, size,
+};
 use highlight::Language;
 
 use crate::pane_tree::{Axis, Node, PaneId, PaneTree, Rect, Split};
@@ -283,27 +287,42 @@ fn sane_ratios(ratios: &[f32], children: usize) -> (Vec<f32>, bool) {
     }
 }
 
-/// Makes `options` open the window where `saved` says, moved and shrunk into the visible area of
-/// its display. Leaves `options` as they are when that display is not connected or `saved` holds no
-/// usable frame.
-pub(super) fn place_window(options: &mut WindowOptions, saved: &restore::Bounds, cx: &App) {
-    let Some(display) = cx.displays().into_iter().find(|display| {
+/// Makes `options` open a restored window where `saved` says. When `saved` gives no place, the
+/// window opens windowed in the default frame of the primary display, and `options` stay as they
+/// are only when there is no primary display. Naming the frame keeps GPUI from taking over the kind
+/// of the active window's bounds, fullscreen included.
+pub(super) fn place_window(options: &mut WindowOptions, saved: Option<&restore::Bounds>, cx: &App) {
+    let placed = saved
+        .and_then(|saved| placement(saved, &cx.displays()))
+        .or_else(|| {
+            let primary = cx.primary_display()?;
+            let frame = WindowBounds::Windowed(primary.default_bounds());
+            Some((primary.id(), frame))
+        });
+    if let Some((display, bounds)) = placed {
+        options.display_id = Some(display);
+        options.window_bounds = Some(bounds);
+    }
+}
+
+/// The display `saved` names and the saved frame, moved and shrunk into the visible area of that
+/// display. `None` when that display is not among `displays` or `saved` holds no usable frame.
+fn placement(
+    saved: &restore::Bounds,
+    displays: &[Rc<dyn PlatformDisplay>],
+) -> Option<(DisplayId, WindowBounds)> {
+    let display = displays.iter().find(|display| {
         display
             .uuid()
             .is_ok_and(|uuid| uuid.to_string() == saved.display)
-    }) else {
-        return;
-    };
-    let Some(frame) = saved_frame(saved) else {
-        return;
-    };
-    let frame = fit(frame, display.visible_bounds());
-    options.display_id = Some(display.id());
-    options.window_bounds = Some(if saved.fullscreen {
+    })?;
+    let frame = fit(saved_frame(saved)?, display.visible_bounds());
+    let bounds = if saved.fullscreen {
         WindowBounds::Fullscreen(frame)
     } else {
         WindowBounds::Windowed(frame)
-    });
+    };
+    Some((display.id(), bounds))
 }
 
 fn saved_frame(saved: &restore::Bounds) -> Option<Bounds<Pixels>> {
@@ -468,7 +487,10 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use gpui::TestAppContext;
+    use uuid::Uuid;
 
     use super::*;
     use crate::tabs::{StartFailure, StartFailureKind};
@@ -756,6 +778,7 @@ mod tests {
     fn fit_keeps_a_frame_in_the_visible_area() {
         let screen = frame(0.0, 0.0, 1920.0, 1080.0);
         let below_menu_bar = frame(0.0, 25.0, 1920.0, 1000.0);
+        let right_of_dock = frame(70.0, 0.0, 1850.0, 1080.0);
         let cases = [
             (
                 "inside",
@@ -799,6 +822,18 @@ mod tests {
                 frame(100.0, 0.0, 800.0, 1080.0),
                 frame(100.0, 25.0, 800.0, 1000.0),
             ),
+            (
+                "left of an area that does not start at x 0",
+                right_of_dock,
+                frame(0.0, 50.0, 800.0, 600.0),
+                frame(70.0, 50.0, 800.0, 600.0),
+            ),
+            (
+                "right of an area that does not start at x 0",
+                right_of_dock,
+                frame(1500.0, 50.0, 800.0, 600.0),
+                frame(1120.0, 50.0, 800.0, 600.0),
+            ),
         ];
 
         for (name, visible, saved, expected) in cases {
@@ -808,6 +843,73 @@ mod tests {
             // Assert: It is the expected frame.
             assert_eq!(fitted, expected, "{name}");
         }
+    }
+
+    #[derive(Debug)]
+    struct FakeDisplay {
+        id: u64,
+        bounds: Bounds<Pixels>,
+        visible: Bounds<Pixels>,
+    }
+
+    impl PlatformDisplay for FakeDisplay {
+        fn id(&self) -> DisplayId {
+            DisplayId::new(self.id)
+        }
+
+        fn uuid(&self) -> gpui::Result<Uuid> {
+            Ok(Uuid::from_u128(u128::from(self.id)))
+        }
+
+        fn bounds(&self) -> Bounds<Pixels> {
+            self.bounds
+        }
+
+        fn visible_bounds(&self) -> Bounds<Pixels> {
+            self.visible
+        }
+
+        fn refresh_interval(&self) -> Option<Duration> {
+            None
+        }
+    }
+
+    // Summary: A saved frame is placed on the display with its UUID, inside the visible area of that
+    // display, and no place is given for a UUID that no display has.
+    #[test]
+    fn placement_fits_into_the_visible_area_of_the_saved_display() {
+        // Arrange: Two displays whose visible areas start right of and below their full areas, and
+        // saved bounds at the top left of the second one and on a display that is not there.
+        let displays: [Rc<dyn PlatformDisplay>; 2] = [
+            Rc::new(FakeDisplay {
+                id: 1,
+                bounds: frame(0.0, 0.0, 1920.0, 1080.0),
+                visible: frame(40.0, 30.0, 1880.0, 1050.0),
+            }),
+            Rc::new(FakeDisplay {
+                id: 2,
+                bounds: frame(0.0, 0.0, 2560.0, 1440.0),
+                visible: frame(70.0, 25.0, 2490.0, 1380.0),
+            }),
+        ];
+        let saved = |uuid: u128| restore::Bounds {
+            display: Uuid::from_u128(uuid).to_string(),
+            x: 0.0,
+            y: 0.0,
+            width: 800.0,
+            height: 600.0,
+            fullscreen: false,
+        };
+
+        // Act: Place both.
+        let placed = placement(&saved(2), &displays);
+        let missing = placement(&saved(3), &displays);
+
+        // Assert: The first is moved into the visible area of the second display, and the other
+        // has no place.
+        let expected = WindowBounds::Windowed(frame(70.0, 25.0, 800.0, 600.0));
+        assert_eq!(placed, Some((DisplayId::new(2), expected)));
+        assert_eq!(missing, None);
     }
 
     // Summary: Saved values give no frame when a side is not a positive finite number or the

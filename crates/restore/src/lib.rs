@@ -375,7 +375,7 @@ mod tests {
         );
     }
 
-    // Summary: A session with the bounds of a window is written as the documented JSON and reads
+    // Summary: A session with the bounds of a window is written as the expected JSON and reads
     // back equal.
     #[test]
     fn a_session_with_window_bounds_reads_back_equal() {

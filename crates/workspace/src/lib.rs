@@ -159,8 +159,8 @@ fn open_window_with(
     after_open: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
 ) -> Task<gpui::Result<WindowHandle<Workspace>>> {
     let mut options = window_options(folder.as_deref());
-    if let Some(bounds) = saved.as_ref().and_then(|saved| saved.bounds.as_ref()) {
-        restoring::place_window(&mut options, bounds, cx);
+    if let Some(saved) = &saved {
+        restoring::place_window(&mut options, saved.bounds.as_ref(), cx);
     }
     if let Some(observe) = cx.try_global::<OnWindowOptions>().map(|observe| observe.0) {
         observe(&options);

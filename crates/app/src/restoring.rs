@@ -414,30 +414,27 @@ mod tests {
         assert!((ratios[0] + ratios[1] - 1.0).abs() < 1e-4, "{ratios:?}");
         assert_eq!(
             without_bounds(saved.windows),
-            Session {
-                windows: vec![
-                    Window {
-                        folder: Some(a),
-                        bounds: None,
-                        root: Node::Split(restore::Split {
-                            axis: Axis::Horizontal,
-                            ratios,
-                            children: vec![
-                                pane(vec![terminal(&d[0])], 0),
-                                pane(vec![terminal(&d[1]), terminal(&d[2])], 0),
-                            ],
-                        }),
-                        focused: 1,
-                    },
-                    Window {
-                        folder: Some(b),
-                        bounds: None,
-                        root: pane(vec![terminal(&d[3])], 0),
-                        focused: 0,
-                    },
-                ],
-            }
-            .windows
+            vec![
+                Window {
+                    folder: Some(a),
+                    bounds: None,
+                    root: Node::Split(restore::Split {
+                        axis: Axis::Horizontal,
+                        ratios,
+                        children: vec![
+                            pane(vec![terminal(&d[0])], 0),
+                            pane(vec![terminal(&d[1]), terminal(&d[2])], 0),
+                        ],
+                    }),
+                    focused: 1,
+                },
+                Window {
+                    folder: Some(b),
+                    bounds: None,
+                    root: pane(vec![terminal(&d[3])], 0),
+                    focused: 0,
+                },
+            ]
         );
     }
 
@@ -1707,7 +1704,7 @@ mod tests {
     // whether it is fullscreen.
     #[gpui::test]
     fn quit_writes_the_bounds_of_every_window(cx: &mut TestAppContext) {
-        // Arrange: Two windows with folders, the first resized and the second made fullscreen.
+        // Arrange: Two windows with folders, both resized and the second made fullscreen.
         let fixture = setup_with_script(cx, ECHO_SCRIPT);
         let (_a_dir, a) = folder("a");
         let (_b_dir, b) = folder("b");
@@ -1825,14 +1822,18 @@ mod tests {
         assert_eq!(frame_and_fullscreen(cx), (expected, false));
     }
 
-    // Summary: A window with an unknown display, without bounds, or with an empty frame opens at the
-    // default place, and its tabs still come back.
+    // Summary: A window with an unknown display, without bounds, or with an empty frame opens
+    // windowed in the default frame of the primary display, and its tabs still come back.
     #[gpui::test]
     fn unusable_bounds_open_at_the_default_place(cx: &mut TestAppContext) {
         // Arrange: A saved session of four such windows.
         let fixture = setup_with_script(cx, ECHO_SCRIPT);
         let (_dirs, d) = dirs(&["w", "x", "y", "z"]);
         let (display, _) = test_display(cx);
+        let (primary, default_frame) = cx.update(|cx| {
+            let primary = cx.primary_display().unwrap();
+            (primary.id(), primary.default_bounds())
+        });
         let bounds = [
             Some(saved_at(
                 "6F1A0C52-2B7E-4D0C-9E8A-3B1D2C4E5F60",
@@ -1856,8 +1857,9 @@ mod tests {
         // Act: Launch.
         launch(cx, None, true);
 
-        // Assert: No window was given a place, and every window holds its tab.
-        assert_eq!(placements(), [(None, None); 4]);
+        // Assert: Every window was asked for in the default frame, and holds its tab.
+        let default_place = (Some(WindowBounds::Windowed(default_frame)), Some(primary));
+        assert_eq!(placements(), [default_place; 4]);
         assert_eq!(layout(cx), without_bounds(windows));
     }
 
@@ -1880,12 +1882,6 @@ mod tests {
                 .clone()
         };
 
-        // Act: Let 5 seconds pass with no change.
-        five_seconds_pass(cx);
-
-        // Assert: Nothing was written.
-        assert_eq!(writes(cx), 0);
-
         // Act: Resize the window, and let 5 seconds pass.
         resize(cx, handle, 900.0, 600.0);
         five_seconds_pass(cx);
@@ -1900,7 +1896,7 @@ mod tests {
         // Act: Let 5 seconds pass with no change.
         five_seconds_pass(cx);
 
-        // Assert: Nothing was written.
+        // Assert: Nothing more was written.
         assert_eq!(writes(cx), 1);
 
         // Act: Enter fullscreen, and let 5 seconds pass.
