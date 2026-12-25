@@ -25,9 +25,24 @@ pub struct Session {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Window {
     pub folder: Option<PathBuf>,
+    /// `None` when the display of the window was not known.
+    pub bounds: Option<Bounds>,
     pub root: Node,
     /// The number of the focused pane, counted from the left of the tree.
     pub focused: usize,
+}
+
+/// Where a window was, in logical pixels from the top left of its display.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Bounds {
+    /// The UUID of the display.
+    pub display: String,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    /// When set, the position and size are the ones the window returns to on leaving fullscreen.
+    pub fullscreen: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -222,6 +237,7 @@ mod tests {
             windows: vec![
                 Window {
                     folder: Some("/repo".into()),
+                    bounds: None,
                     root: Node::Split(Split {
                         axis: Axis::Horizontal,
                         ratios: vec![0.25, 0.75],
@@ -238,6 +254,7 @@ mod tests {
                 },
                 Window {
                     folder: None,
+                    bounds: None,
                     root: pane(&["/"], 0),
                     focused: 0,
                 },
@@ -280,6 +297,7 @@ mod tests {
         let session = Session {
             windows: vec![Window {
                 folder: None,
+                bounds: None,
                 root: Node::Pane(Pane {
                     tabs: vec![
                         Tab::File(FileTab {
@@ -355,6 +373,80 @@ mod tests {
                 }}
             ])
         );
+    }
+
+    // Summary: A session with the bounds of a window is written as the expected JSON and reads
+    // back equal.
+    #[test]
+    fn a_session_with_window_bounds_reads_back_equal() {
+        // Arrange: A window with bounds, a window without, and the whole text of their file.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        let window = |bounds| Window {
+            folder: None,
+            bounds,
+            root: Node::Pane(Pane {
+                tabs: Vec::new(),
+                active: 0,
+            }),
+            focused: 0,
+        };
+        let session = Session {
+            windows: vec![
+                window(Some(Bounds {
+                    display: "6F1A0C52-2B7E-4D0C-9E8A-3B1D2C4E5F60".into(),
+                    x: 120.0,
+                    y: 64.0,
+                    width: 1280.0,
+                    height: 820.5,
+                    fullscreen: true,
+                })),
+                window(None),
+            ],
+        };
+        let text = r#"{
+  "version": 1,
+  "windows": [
+    {
+      "folder": null,
+      "bounds": {
+        "display": "6F1A0C52-2B7E-4D0C-9E8A-3B1D2C4E5F60",
+        "x": 120.0,
+        "y": 64.0,
+        "width": 1280.0,
+        "height": 820.5,
+        "fullscreen": true
+      },
+      "root": {
+        "pane": {
+          "tabs": [],
+          "active": 0
+        }
+      },
+      "focused": 0
+    },
+    {
+      "folder": null,
+      "bounds": null,
+      "root": {
+        "pane": {
+          "tabs": [],
+          "active": 0
+        }
+      },
+      "focused": 0
+    }
+  ]
+}"#;
+
+        // Act: Write the session, then read the literal text.
+        write(&path, &session).unwrap();
+        let written = fs::read_to_string(&path).unwrap();
+        let read_back = parse(text).unwrap();
+
+        // Assert: The file is the literal text, and the text reads as the session.
+        assert_eq!(written, text);
+        assert_eq!(read_back, session);
     }
 
     // Summary: Input that is not a session of this version is refused with the matching error.

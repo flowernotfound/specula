@@ -40,6 +40,7 @@ watch = { path = "../watch" }
 gpui = { version = "0.3", features = ["test-support"] }
 tempfile = "3"
 test_wait = { path = "../test_wait" }
+uuid = "1"
 file_view = { path = "../file_view", features = ["test-support"] }
 markdown_view = { path = "../markdown_view", features = ["test-support"] }
 sidebar = { path = "../sidebar", features = ["test-support"] }

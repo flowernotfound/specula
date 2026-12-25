@@ -6,9 +6,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyWindowHandle, App, AppContext, Context, Entity, EntityId, Global, Hsla, InputEvent,
-    Modifiers, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render, Task, TestAppContext,
-    VisualTestContext, Window, WindowHandle, WindowOptions, point, px,
+    AnyWindowHandle, App, AppContext, Context, DisplayId, Entity, EntityId, Global, Hsla,
+    InputEvent, Modifiers, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render, Task,
+    TestAppContext, VisualTestContext, Window, WindowBounds, WindowHandle, WindowOptions, point,
+    px,
 };
 use session::Command;
 use tempfile::TempDir;
@@ -44,6 +45,7 @@ pub struct Fixture {
 
 thread_local! {
     pub static OPENED_WINDOW_OPTIONS: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    pub static OPENED_WINDOW_PLACEMENTS: std::cell::RefCell<Vec<(Option<WindowBounds>, Option<DisplayId>)>> = const { std::cell::RefCell::new(Vec::new()) };
     pub static TITLE_BAR_OPERATIONS: std::cell::RefCell<Vec<TitleBarPress>> = const { std::cell::RefCell::new(Vec::new()) };
     pub static REVEALED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
     pub static FILE_WATCH_CHANGES: std::cell::RefCell<Vec<(PathBuf, watch::Changes)>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -51,6 +53,11 @@ thread_local! {
 
 fn record_window_options(options: &WindowOptions) {
     OPENED_WINDOW_OPTIONS.with(|opened| *opened.borrow_mut() = format!("{options:?}"));
+    OPENED_WINDOW_PLACEMENTS.with(|opened| {
+        opened
+            .borrow_mut()
+            .push((options.window_bounds, options.display_id))
+    });
 }
 
 fn record_file_watch_changes(watched: &Path, changes: &watch::Changes) {
@@ -106,6 +113,7 @@ pub fn setup_without_keys(cx: &mut TestAppContext, script: &str) -> Fixture {
         cx.set_global(OnFileWatchBatch(record_file_watch_changes));
     });
     OPENED_WINDOW_OPTIONS.with(|opened| opened.borrow_mut().clear());
+    OPENED_WINDOW_PLACEMENTS.with(|opened| opened.borrow_mut().clear());
     TITLE_BAR_OPERATIONS.with(|operations| operations.borrow_mut().clear());
     FILE_WATCH_CHANGES.with(|recorded| recorded.borrow_mut().clear());
     REVEALED.with(|revealed| revealed.borrow_mut().clear());
