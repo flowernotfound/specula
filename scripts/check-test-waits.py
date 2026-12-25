@@ -18,6 +18,8 @@ EXCLUDED = ("crates/test_wait/",)
 ALLOWED = [
     ("crates/http/src/lib.rs", "slow_response_is_cut_off_by_the_timeout", 1,
      "Builds a server that answers late. The delay is the input"),
+    ("crates/pty/src/lib.rs", "output_of_an_exited_child_reaches_a_late_reader", 1,
+     "The delay before reading is the input. It is longer than the time the OS keeps unread output"),
     ("crates/session/src/lib.rs", "rapid_resizes_are_coalesced_and_end_with_last_size", 1,
      "Keeps sending resizes at 5 ms intervals, shorter than the coalesce period. The interval is the input"),
     ("crates/session/src/lib.rs", "child_resize_waits_for_terminal_lock", 1,

@@ -89,6 +89,8 @@ impl Child {
         Ok(self.exit_status.clone())
     }
 
+    /// Blocks until the child exits. A child does not exit while its output is unread, so keep
+    /// reading the output while waiting.
     pub fn wait(&mut self) -> io::Result<ExitStatus> {
         if let Some(status) = &self.exit_status {
             return Ok(status.clone());
@@ -200,6 +202,7 @@ mod tests {
     use std::ptr;
     use std::sync::mpsc;
     use std::thread;
+    use std::time::Duration;
 
     use super::*;
 
@@ -1031,6 +1034,79 @@ mod tests {
 
         // Assert: All the children have exited and can be reaped.
         assert_all_reaped(&pids);
+    }
+
+    // Summary: The output of a child that is not a shell reaches a reader that starts 1 second after
+    // the child was started.
+    #[test]
+    fn output_of_an_exited_child_reaches_a_late_reader() {
+        // Arrange: Start echo, which prints and exits, and leave its output unread for 1 second.
+        // XNU discards unread output about 0.6 seconds after the last close of a terminal.
+        let mut pty = Pty::spawn(&Command::new("/bin/echo").arg("kept"), 80, 24).unwrap();
+        thread::sleep(Duration::from_secs(1));
+
+        // Act: Read the output to the end.
+        let output = read_all(&mut pty);
+
+        // Assert: All of the output arrives before EOF.
+        assert_eq!(output, b"kept\r\n");
+    }
+
+    // Summary: Reads reach EOF when the child exits while a process it left behind keeps the PTY
+    // open.
+    #[test]
+    fn reader_reaches_eof_while_a_background_process_holds_the_pty() {
+        // Arrange: Start an sh that leaves behind a sleep that ignores SIGHUP and lasts longer than
+        // `test_wait::TIMEOUT`, prints the sleep's pid, and exits.
+        let command = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("trap '' HUP; sleep 30 & printf '%s' $!");
+        let mut pty = Pty::spawn(&command, 80, 24).unwrap();
+
+        // Act: Read the output to the end.
+        let output = String::from_utf8(read_all(&mut pty)).unwrap();
+
+        // Assert: EOF arrives while the sleep is still alive.
+        let sleeper: libc::pid_t = output.parse().unwrap();
+        let alive = process_exists(sleeper);
+        // SAFETY: Sends SIGKILL to the sleep that this test's child started.
+        unsafe { libc::kill(sleeper, libc::SIGKILL) };
+        assert!(alive);
+    }
+
+    fn wait_for_output(master: libc::c_int) -> bool {
+        let mut poll = libc::pollfd {
+            fd: master,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let limit = test_wait::TIMEOUT.as_millis() as libc::c_int;
+        // SAFETY: `poll` is one `pollfd` that stays alive for the duration of the call.
+        unsafe { libc::poll(&mut poll, 1, limit) == 1 }
+    }
+
+    // Summary: A child whose output nobody reads exits and can be reaped after the Pty is dropped.
+    #[test]
+    fn dropping_a_pty_that_was_never_read_lets_the_child_exit() {
+        // Arrange: Start echo and wait for its output to arrive, without reading it.
+        let pty = Pty::spawn(&Command::new("/bin/echo").arg("unread"), 80, 24).unwrap();
+        let pid = pty.child.pid;
+        assert!(wait_for_output(pty.child.master.as_raw_fd()));
+
+        // Act: Drop the Pty and wait for the child's exit.
+        drop(pty);
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = sender.send(posix::wait(pid));
+        });
+        let status = receiver.recv_timeout(test_wait::TIMEOUT);
+        if status.is_err() {
+            // SAFETY: Sends SIGKILL to our own child that did not exit.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+
+        // Assert: The child was reaped.
+        assert!(matches!(status, Ok(Ok(_))), "{status:?}");
     }
 
     // Summary: Even when the number of open fds exceeds what one query returns, no fd outside 0, 1,
