@@ -33,7 +33,7 @@ def make_dmg(root, name, files):
         write_file(os.path.join(source, relative), content)
     dmg = os.path.join(root, name + ".dmg")
     subprocess.run(
-        ["hdiutil", "create", "-quiet", "-volname", "Specula", "-srcfolder", source, "-format", "UDZO", dmg],
+        ["hdiutil", "create", "-quiet", "-volname", "Specula", "-srcfolder", source, "-fs", "HFS+", "-format", "UDZO", dmg],
         check=True,
     )
     return dmg
