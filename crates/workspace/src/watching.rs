@@ -124,9 +124,9 @@ impl Workspace {
             .collect();
         match changes {
             Changes::Paths(mut paths) => {
+                sidebar.tree.update(cx, |tree, cx| tree.refresh(&paths, cx));
                 paths.retain(|path| !project::is_hidden_path(folder, path));
                 self.file_list.stale |= !paths.is_empty();
-                sidebar.tree.update(cx, |tree, cx| tree.refresh(&paths, cx));
                 for file in files {
                     if paths
                         .iter()
@@ -155,7 +155,10 @@ mod tests {
     use gpui::TestAppContext;
     use watch::Changes;
 
-    use ui::test_support::assert_eventually;
+    use sidebar::file_tree::GitCommand;
+    use sidebar::git_test_support::TestRepo;
+    use ui::test_support::{assert_eventually, is_drawn_in_first_window};
+    use ui::theme::{Color, Theme};
 
     use super::super::tabs::Tab;
     use super::super::test_support::*;
@@ -631,5 +634,48 @@ mod tests {
         // Assert: One watcher is gone, and the one that remains belongs to the `y.txt` tab.
         assert_eq!(live_watches(), watches_before - 1);
         assert_eq!(watched_file_tabs(cx), 1);
+    }
+
+    fn assert_label_color_eventually(cx: &mut TestAppContext, name: &str, color: Color) {
+        let selector = format!("tree-label:{name}:{:06x}", color.hex());
+        assert_eventually(cx, "the row did not get the color", |cx| {
+            is_drawn_in_first_window(cx, selector.clone())
+        });
+    }
+
+    // Summary: With the real watcher, the row colors follow rewriting a file, creating one,
+    // removing one from the index, and committing.
+    #[gpui::test]
+    fn row_colors_follow_real_git_operations(cx: &mut TestAppContext) {
+        // Arrange: Open a repository with one committed file.
+        let _fixture = setup(cx);
+        let repo = TestRepo::new();
+        repo.write("a.txt", "base\n");
+        repo.commit_all();
+        cx.update(|cx| cx.set_global(GitCommand(repo.git())));
+        open_active_window(cx, Some(&repo.root().to_path_buf()));
+        assert_tree_rows(cx, &["a.txt"]);
+        assert_label_color_eventually(cx, "a.txt", Theme::DUSK.text.primary);
+
+        // Act: Rewrite the file and create another.
+        repo.write("a.txt", "changed\n");
+        repo.write("b.txt", "new\n");
+
+        // Assert: Both rows get their colors.
+        assert_label_color_eventually(cx, "a.txt", Theme::DUSK.git.modified);
+        assert_label_color_eventually(cx, "b.txt", Theme::DUSK.git.created);
+
+        // Act: Remove the file from the index only.
+        repo.run(&["rm", "-q", "--cached", "-f", "a.txt"]);
+
+        // Assert: The row has the deleted color.
+        assert_label_color_eventually(cx, "a.txt", Theme::DUSK.git.deleted);
+
+        // Act: Add everything and commit.
+        repo.commit_all();
+
+        // Assert: Both rows have the plain color.
+        assert_label_color_eventually(cx, "a.txt", Theme::DUSK.text.primary);
+        assert_label_color_eventually(cx, "b.txt", Theme::DUSK.text.primary);
     }
 }

@@ -187,6 +187,15 @@ pub struct StatusColors {
     pub find_current: Color,
 }
 
+/// Text colors of file names by their git status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GitColors {
+    pub created: Color,
+    pub modified: Color,
+    pub deleted: Color,
+    pub conflict: Color,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Look {
     pub color: Color,
@@ -315,6 +324,7 @@ pub struct Theme {
     pub accent: Accents,
     pub selection: Selections,
     pub status: StatusColors,
+    pub git: GitColors,
     pub syntax: Syntax,
     pub terminal: TerminalColors,
     pub markdown: MarkdownColors,
@@ -429,6 +439,12 @@ impl Theme {
                 conflict_surface: Color::rgb(0x2e271d),
                 find_match: Color::rgb(0x4a3a22),
                 find_current: Color::rgb(0x9a5a1f),
+            },
+            git: GitColors {
+                created: STRING,
+                modified: TYPE,
+                deleted: RED,
+                conflict: Color::rgb(0xf0b44c),
             },
             syntax: Syntax {
                 keyword: KEYWORD,
@@ -559,6 +575,12 @@ impl Theme {
                 conflict_surface: Color::rgb(0xfbefd9),
                 find_match: Color::rgb(0xf6e3b0),
                 find_current: Color::rgb(0xf2b866),
+            },
+            git: GitColors {
+                created: STRING,
+                modified: TYPE,
+                deleted: RED,
+                conflict: Color::rgb(0x8f5a00),
             },
             syntax: Syntax {
                 keyword: KEYWORD,
@@ -1489,6 +1511,32 @@ mod tests {
             dawn.syntax.comment,
         ] {
             assert!(contrast(color, selected) >= 3.0, "{:06x}", color.hex());
+        }
+    }
+
+    // Summary: In every theme, each git status color is the palette color of its meaning and
+    // differs from the plain text color.
+    #[test]
+    fn git_colors_follow_the_status_colors() {
+        for theme in [Theme::DUSK, Theme::DAWN] {
+            // Act: Read the four colors.
+            let git = theme.git;
+
+            // Assert: They are green, yellow, red, and the conflict color.
+            assert_eq!(
+                [git.created, git.modified, git.deleted, git.conflict],
+                [
+                    theme.status.ok,
+                    theme.status.warning,
+                    theme.status.error,
+                    theme.status.conflict
+                ]
+            );
+            assert!(
+                [git.created, git.modified, git.deleted, git.conflict]
+                    .iter()
+                    .all(|color| *color != theme.text.primary)
+            );
         }
     }
 }
