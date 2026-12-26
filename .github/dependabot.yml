@@ -4,7 +4,9 @@ updates:
   - package-ecosystem: cargo
     directory: /
     schedule:
-      interval: weekly
+      interval: daily
+      time: "09:00"
+      timezone: Asia/Tokyo
     groups:
       # The GPUI crates must stay on the same version.
       gpui:
@@ -21,7 +23,9 @@ updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
-      interval: weekly
+      interval: daily
+      time: "09:00"
+      timezone: Asia/Tokyo
     groups:
       github-actions:
         update-types:
