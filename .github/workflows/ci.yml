@@ -43,6 +43,7 @@ jobs:
               scripts/check-arch.py | scripts/vendor-libghostty-vt.py) return 1 ;;
               *.md | LICENSE-* | .gitignore | .gitleaks.toml | .gitleaksignore | lefthook.yml) return 0 ;;
               scripts/*) return 0 ;;
+              .github/dependabot.yml) return 0 ;;
               *) return 1 ;;
             esac
           }
