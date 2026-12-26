@@ -365,6 +365,16 @@ mod tests {
         assert_eq!(map.get(Path::new("a/other")), None);
     }
 
+    // Summary: A later, stronger entry upgrades the folders above the parent of its file too.
+    #[test]
+    fn a_stronger_entry_upgrades_every_folder_above_it() {
+        // Act: Parse a new file and then a deleted file, two folders deep.
+        let map = StatusMap::parse(b"?? a/d/new\0 D a/d/gone\0", b"");
+
+        // Assert: Both folders are deleted.
+        assert_eq!(statuses(&map, &["a", "a/d"]), [Some(GitStatus::Deleted); 2]);
+    }
+
     // Summary: In a work tree, each changed file has its status and other files have none.
     #[test]
     fn status_reads_every_kind_of_change() {
@@ -518,7 +528,7 @@ mod tests {
     }
 
     // Summary: Files and folders are found by their decomposed names, also below a root with a
-    // decomposed name.
+    // decomposed name, whether or not git composes the names it prints.
     #[test]
     fn status_finds_decomposed_names() {
         // Arrange: Create a file and a folder named with a base letter and a combining mark.
@@ -528,16 +538,26 @@ mod tests {
         repo.write(file, "x\n");
         repo.write(&format!("{folder}/{file}"), "x\n");
 
-        // Act: Read the status of the top and of the folder.
-        let top = read(&repo.git(), repo.root());
-        let below = read(&repo.git(), &repo.root().join(folder));
+        // Arrange: Set whether git composes the names it prints.
+        for precompose in ["true", "false"] {
+            repo.run(&["config", "core.precomposeunicode", precompose]);
 
-        // Assert: Each decomposed name has its status.
-        assert_eq!(
-            statuses(&top, &[file, folder, &format!("{folder}/{file}")]),
-            [Some(GitStatus::Created); 3]
-        );
-        assert_eq!(statuses(&below, &[file]), [Some(GitStatus::Created)]);
+            // Act: Read the status of the top and of the folder.
+            let top = read(&repo.git(), repo.root());
+            let below = read(&repo.git(), &repo.root().join(folder));
+
+            // Assert: Each decomposed name has its status.
+            assert_eq!(
+                statuses(&top, &[file, folder, &format!("{folder}/{file}")]),
+                [Some(GitStatus::Created); 3],
+                "core.precomposeunicode={precompose}"
+            );
+            assert_eq!(
+                statuses(&below, &[file]),
+                [Some(GitStatus::Created)],
+                "core.precomposeunicode={precompose}"
+            );
+        }
     }
 
     // Summary: A file added with intent only is created.
