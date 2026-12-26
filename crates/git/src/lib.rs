@@ -195,13 +195,15 @@ impl Git {
     /// The search runs once per process and blocks.
     pub fn system() -> &'static Git {
         static SYSTEM: OnceLock<Git> = OnceLock::new();
-        SYSTEM.get_or_init(|| {
-            let program = Search::system().find();
-            if program.is_none() {
-                log::info!("git not found; files are not colored by their git status");
-            }
-            Git::new(program)
-        })
+        SYSTEM.get_or_init(|| Git::from_search(&Search::system()))
+    }
+
+    fn from_search(search: &Search) -> Git {
+        let program = search.find();
+        if program.is_none() {
+            log::info!("git not found; files are not colored by their git status");
+        }
+        Git::new(program)
     }
 
     /// Blocks until git exits. Returns `Ok(None)` when there is no git, when neither `root` nor a
@@ -239,7 +241,7 @@ impl Git {
         Ok(Some(StatusMap::parse(&status.stdout, prefix)))
     }
 
-    fn run(&self, program: &Path, root: &Path, args: &[&str]) -> Result<Output, GitError> {
+    fn command(&self, program: &Path, root: &Path, args: &[&str]) -> Command {
         let mut command = Command::new(program);
         // `git status` may rewrite `.git/index` unless optional locks are turned off, and runs the
         // command that the repository's `core.fsmonitor` names.
@@ -254,7 +256,14 @@ impl Git {
             command.env_remove(name);
         }
         command.envs(self.env.iter().map(|(key, value)| (key, value)));
-        let output = command.output().map_err(GitError::Spawn)?;
+        command
+    }
+
+    fn run(&self, program: &Path, root: &Path, args: &[&str]) -> Result<Output, GitError> {
+        let output = self
+            .command(program, root, args)
+            .output()
+            .map_err(GitError::Spawn)?;
         if !output.status.success() {
             return Err(GitError::Failed {
                 code: output.status.code(),
@@ -619,10 +628,30 @@ mod tests {
         assert_eq!((code, stderr.as_str()), (Some(128), "fatal: broken\n"));
     }
 
-    // Summary: Without any git, the search finds nothing and the status is none.
+    // Summary: The command for git removes the variables that point git at another repository.
+    #[test]
+    fn the_command_removes_the_repository_variables() {
+        // Act: Build a command.
+        let command = Git::new(None).command(Path::new("git"), Path::new("/"), &["status"]);
+
+        // Assert: Each variable is marked as removed.
+        let envs: Vec<_> = command.get_envs().collect();
+        for name in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+        ] {
+            assert!(envs.contains(&(OsStr::new(name), None)), "{name}: {envs:?}");
+        }
+    }
+
+    // Summary: Without any git, the search finds nothing and a repository has no status.
     #[test]
     fn without_a_git_there_is_no_status() {
-        // Arrange: Point every candidate at a missing file.
+        // Arrange: Make a repository with a change, and point every candidate at a missing file.
+        let repo = TestRepo::new();
+        repo.write("a.txt", "x\n");
         let dir = tempfile::tempdir().unwrap();
         let search = Search {
             xcode_select: dir.path().join("xcode-select"),
@@ -630,11 +659,14 @@ mod tests {
         };
 
         // Act: Search and read the status with the result.
-        let program = search.find();
-        let result = Git::new(program.clone()).status(dir.path());
+        let git = Git {
+            env: repo.git().env,
+            ..Git::from_search(&search)
+        };
+        let result = git.status(repo.root());
 
         // Assert: There is no program and no map.
-        assert_eq!(program, None);
+        assert_eq!(git.program, None);
         assert!(matches!(result, Ok(None)), "{result:?}");
     }
 

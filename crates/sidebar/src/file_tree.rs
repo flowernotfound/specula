@@ -4218,4 +4218,25 @@ mod tests {
         assert_eq!(fake.runs() - before, 1);
         assert_label_color(cx, "a.txt", Theme::DUSK.git.modified);
     }
+
+    // Summary: When the folder is no longer in a repository, the colors are gone.
+    #[gpui::test]
+    fn leaving_the_repository_clears_the_colors(cx: &mut TestAppContext) {
+        // Arrange: Open a folder where git reports a change, then remove its `.git`.
+        let (_dir, root) = project(&[("a.txt", "x"), (".git/HEAD", "")]);
+        let fake = FakeGit::new();
+        fake.set_status(" M a.txt\0");
+        let (tree, cx) = open_tree_with_git(cx, &root, fake.git());
+        assert_label_color(cx, "a.txt", Theme::DUSK.git.modified);
+        fs::remove_dir_all(root.join(".git")).unwrap();
+
+        // Act: Read again.
+        tree.update(cx, |tree, cx| tree.refresh_git_status(cx));
+        assert_eventually_in(&tree, cx, "the status was not read", |tree| {
+            !tree.git_refresh.running
+        });
+
+        // Assert: The name has the plain color.
+        assert_label_color(cx, "a.txt", Theme::DUSK.text.primary);
+    }
 }
