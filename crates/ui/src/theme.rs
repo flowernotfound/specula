@@ -154,8 +154,8 @@ pub struct Accents {
 pub struct Selections {
     pub row: Color,
     pub row_unfocused: Color,
-    /// Background of the line the cursor is on in the file view, while nothing is selected.
-    pub line: Color,
+    /// Background of the cursor's line in the file view. Opaque, painted under the text.
+    pub cursor_line: Color,
     /// Selection of text in the file, the preview, and input fields. It has opacity so the
     /// background shows through.
     pub text: Color,
@@ -417,7 +417,7 @@ impl Theme {
             selection: Selections {
                 row: Color::rgb_with_alpha_percent(ACCENT, 13),
                 row_unfocused: HOVER,
-                line: PANEL,
+                cursor_line: PANEL,
                 text: Color::rgb_with_alpha_percent(0x4a3a6a, 70),
                 terminal_text: Color::rgb(0x3a2e53),
             },
@@ -547,7 +547,7 @@ impl Theme {
             selection: Selections {
                 row: Color::rgb_with_alpha_percent(ACCENT, 14),
                 row_unfocused: HOVER,
-                line: PANEL,
+                cursor_line: PANEL,
                 text: Color::rgb_with_alpha_percent(0x9b7fe0, 28),
                 terminal_text: Color::rgb(0xe0d6ee),
             },
@@ -1437,9 +1437,9 @@ mod tests {
             // Arrange: Look up the theme by name.
             let theme = Theme::named(name);
 
-            // Act & Assert: It is opaque and is another color than the base.
-            assert_eq!(theme.selection.line.alpha(), 1.0, "{name:?}");
-            assert_ne!(theme.selection.line, theme.surface.base, "{name:?}");
+            // Act & Assert: The line background is opaque and differs from `surface.base`.
+            assert_eq!(theme.selection.cursor_line.alpha(), 1.0, "{name:?}");
+            assert_ne!(theme.selection.cursor_line, theme.surface.base, "{name:?}");
         }
     }
 
