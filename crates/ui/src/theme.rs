@@ -187,7 +187,6 @@ pub struct StatusColors {
     pub find_current: Color,
 }
 
-/// Text colors of file names by their git status.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GitColors {
     pub created: Color,
@@ -578,7 +577,7 @@ impl Theme {
             },
             git: GitColors {
                 created: STRING,
-                modified: TYPE,
+                modified: Color::rgb(0x6b6b00),
                 deleted: RED,
                 conflict: Color::rgb(0x8f5a00),
             },
@@ -1514,11 +1513,46 @@ mod tests {
         }
     }
 
-    // Summary: In every theme, each git status color is the palette color of its meaning and
-    // differs from the plain text color.
+    // Summary: In both themes, a color channel of `git.modified` and `git.conflict` differs by 32
+    // or more.
+    #[test]
+    fn modified_and_conflict_can_be_told_apart() {
+        for theme in [Theme::DUSK, Theme::DAWN] {
+            // Act: Take the largest difference between the channels of the two colors.
+            let difference = theme
+                .git
+                .modified
+                .0
+                .to_be_bytes()
+                .into_iter()
+                .zip(theme.git.conflict.0.to_be_bytes())
+                .map(|(modified, conflict)| modified.abs_diff(conflict))
+                .max()
+                .unwrap();
+
+            // Assert: It is at least 32.
+            assert!(difference >= 32, "{difference}");
+        }
+    }
+
+    // Summary: In Dawn, `git.modified` has a contrast ratio of at least 4.5 on `surface.panel`.
+    #[test]
+    fn dawn_modified_reads_on_the_sidebar() {
+        // Act: Measure the color on the panel.
+        let ratio = contrast(Theme::DAWN.git.modified, Theme::DAWN.surface.panel);
+
+        // Assert: It is at least 4.5.
+        assert!(ratio >= 4.5, "{ratio}");
+    }
+
+    // Summary: In every theme, each git status color is the status color of its meaning,
+    // except Dawn's olive modified color, and differs from the plain text color.
     #[test]
     fn git_colors_follow_the_status_colors() {
-        for theme in [Theme::DUSK, Theme::DAWN] {
+        for (theme, modified) in [
+            (Theme::DUSK, Theme::DUSK.status.warning),
+            (Theme::DAWN, Color::rgb(0x6b6b00)),
+        ] {
             // Act: Read the four colors.
             let git = theme.git;
 
@@ -1527,7 +1561,7 @@ mod tests {
                 [git.created, git.modified, git.deleted, git.conflict],
                 [
                     theme.status.ok,
-                    theme.status.warning,
+                    modified,
                     theme.status.error,
                     theme.status.conflict
                 ]

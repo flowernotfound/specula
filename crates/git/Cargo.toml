@@ -12,6 +12,7 @@ test-support = ["dep:tempfile"]
 [dependencies]
 log = "0.4"
 tempfile = { version = "3", optional = true }
+unicode-normalization = "0.1"
 
 [dev-dependencies]
 tempfile = "3"

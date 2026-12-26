@@ -7,13 +7,12 @@ use tempfile::TempDir;
 
 use crate::{Git, REPOSITORY_VARIABLES, Search};
 
-/// Writes `script` to `path` and makes it executable.
 pub fn write_program(path: &Path, script: &str) {
     fs::write(path, script).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-/// A temporary work tree whose git reads no configuration of the user.
+/// A temporary folder whose git reads no configuration of the user.
 pub struct TestRepo {
     root: PathBuf,
     git: Git,
@@ -35,10 +34,10 @@ impl TestRepo {
         fs::create_dir(&root).unwrap();
         let config = base.join("gitconfig");
         fs::write(&config, "").unwrap();
-        // git reads the ignore file under `XDG_CONFIG_HOME` whatever `GIT_CONFIG_GLOBAL` is.
         let git = Git::new(Search::system().find())
             .env("GIT_CONFIG_GLOBAL", config)
             .env("GIT_CONFIG_NOSYSTEM", "1")
+            // An empty GIT_CONFIG_GLOBAL leaves git's default ignore file under XDG_CONFIG_HOME in use.
             .env("XDG_CONFIG_HOME", base.join("xdg"))
             .env("GIT_AUTHOR_NAME", "test")
             .env("GIT_AUTHOR_EMAIL", "test@example.com")
@@ -138,7 +137,7 @@ exit 1
         Git::new(Some(self.dir.path().join("git")))
     }
 
-    /// `porcelain` is the output of the next run.
+    /// `porcelain` is the output of the following runs.
     pub fn set_status(&self, porcelain: &str) {
         fs::write(self.dir.path().join("status"), porcelain).unwrap();
     }

@@ -93,7 +93,8 @@ const GITIGNORE_NAME: &str = ".gitignore";
 const PATHS_WITHOUT_STATUS_CHANGES: [&str; 3] =
     [".git/objects", ".git/logs", ".git/fsmonitor--daemon"];
 
-/// The git that `FileTree` runs. Without this global it runs the one `git::status` finds.
+/// The git that `FileTree` runs. Without this global it runs
+/// `git::Git::system`, and none in test builds.
 pub struct GitCommand(pub git::Git);
 
 impl Global for GitCommand {}
@@ -105,8 +106,7 @@ struct RefreshSchedule {
 }
 
 impl RefreshSchedule {
-    /// Returns true when the caller has to start a run.
-    fn request(&mut self) -> bool {
+    fn request_starts_run(&mut self) -> bool {
         if self.running {
             self.again = true;
             return false;
@@ -115,11 +115,20 @@ impl RefreshSchedule {
         true
     }
 
-    /// Returns true when a request arrived during the run and the caller has to start another.
-    fn finish(&mut self) -> bool {
+    fn finish_starts_next(&mut self) -> bool {
         self.running = std::mem::take(&mut self.again);
         self.running
     }
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+fn status_without_command(root: &Path) -> Result<Option<StatusMap>, GitError> {
+    git::status(root)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn status_without_command(root: &Path) -> Result<Option<StatusMap>, GitError> {
+    git::Git::new(None).status(root)
 }
 
 fn may_change_git_status(root: &Path, path: &Path) -> bool {
@@ -569,7 +578,7 @@ impl FileTree {
     }
 
     fn refresh_git_status(&mut self, cx: &mut Context<Self>) {
-        if self.git_refresh.request() {
+        if self.git_refresh.request_starts_run() {
             self.run_git_status(cx);
         }
     }
@@ -585,7 +594,7 @@ impl FileTree {
                 .spawn(async move {
                     match command {
                         Some(git) => git.status(&root),
-                        None => git::status(&root),
+                        None => status_without_command(&root),
                     }
                 })
                 .await;
@@ -602,24 +611,24 @@ impl FileTree {
     ) {
         match result {
             Ok(status) => {
-                self.git_status = status.unwrap_or_default();
-                cx.notify();
+                let status = status.unwrap_or_default();
+                if status != self.git_status {
+                    self.git_status = status;
+                    cx.notify();
+                }
             }
             Err(error) => log::warn!(
                 "failed to read the git status of {}: {error}",
                 self.root.display()
             ),
         }
-        if self.git_refresh.finish() {
+        if self.git_refresh.finish_starts_next() {
             self.run_git_status(cx);
         }
     }
 
-    /// Rereads those parent directories of `changed` that have been read before. When `.gitignore`
-    /// changed, rereads everything that has been read under its directory. For the rows, ignores
-    /// paths for which `is_hidden_path` is true, paths outside root, and changes in directories
-    /// that were never read. The git status is read again for any path under root, including
-    /// hidden ones, except git's objects, logs and file system monitor.
+    /// Rereads the directories and the git status that `changed` affects. Pass every changed path
+    /// unfiltered, including those under `.git`.
     pub fn refresh(&mut self, changed: &[PathBuf], cx: &mut Context<Self>) {
         let dirs = self.dirs_to_reload(changed);
         self.reload(dirs, cx);
@@ -1544,7 +1553,6 @@ impl FileTree {
                         let label = label.clone();
                         move || format!("tree-label:{label}:{:06x}", color.hex())
                     })
-                    .text_color(color)
                     .child(label),
             )
         };
@@ -4016,7 +4024,7 @@ mod tests {
         }
     }
 
-    // Summary: An ignored row stays faint even when the status map has a status for it.
+    // Summary: `label_color` gives an ignored file the faint color even with a git status.
     #[test]
     fn ignored_wins_over_the_git_status() {
         // Arrange: Use the default theme.
@@ -4029,11 +4037,55 @@ mod tests {
         assert_eq!(color, theme.text.faint);
     }
 
+    // Summary: `label_color` gives an unreadable row the error color even with a git status.
+    #[test]
+    fn unreadable_wins_over_the_git_status() {
+        // Arrange: Use the default theme.
+        let theme = Theme::DUSK;
+
+        // Act: Ask for the color of an unreadable row with a modified status.
+        let color = label_color(
+            &theme,
+            &RowKind::Unreadable,
+            false,
+            Some(GitStatus::Modified),
+        );
+
+        // Assert: It is the error color.
+        assert_eq!(color, theme.status.error);
+    }
+
+    // Summary: A read with the same result as the one before does not notify.
+    #[gpui::test]
+    fn an_unchanged_status_does_not_notify(cx: &mut TestAppContext) {
+        // Arrange: Open a folder where git reports a change, and count the notifications.
+        let (_dir, root) = project(&[("a.txt", "x"), (".git/HEAD", "")]);
+        let fake = FakeGit::new();
+        fake.set_status(" M a.txt\0");
+        let (tree, cx) = open_tree_with_git(cx, &root, fake.git());
+        let count = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counted = count.clone();
+        let _subscription =
+            cx.update(|_, cx| cx.observe(&tree, move |_, _| counted.set(counted.get() + 1)));
+        let before = fake.runs();
+
+        // Act: Read again.
+        tree.update(cx, |tree, cx| tree.refresh_git_status(cx));
+        assert_eventually_in(&tree, cx, "the status was not read", |tree| {
+            !tree.git_refresh.running
+        });
+
+        // Assert: git ran and nothing was notified.
+        assert_eq!(fake.runs() - before, 1);
+        assert_eq!(count.get(), 0);
+    }
+
     // Summary: A closed folder is drawn in the strongest status of the files below it, including a
     // deleted file that has no row.
     #[gpui::test]
     fn closed_folders_are_colored_by_their_contents(cx: &mut TestAppContext) {
-        // Arrange: Change a deep file in `deep/` and delete the only changed file of `gone/`.
+        // Arrange: Change a deep file in `deep/`, create `deep/a/new.txt`, and delete the only
+        // changed file of `gone/`.
         let repo = TestRepo::new();
         for name in ["deep/a/b/f.txt", "gone/kept.txt", "gone/removed.txt"] {
             repo.write(name, "base\n");
@@ -4078,8 +4130,8 @@ mod tests {
         assert_label_color(cx, "a.txt", Theme::DUSK.text.primary);
     }
 
-    // Summary: Git's objects, logs and file system monitor, and paths outside the root, do not
-    // change the status.
+    // Summary: A file, the index, `HEAD` and the refs may change the status, while git's objects,
+    // logs and file system monitor, and paths outside the root, do not.
     #[test]
     fn only_some_paths_may_change_the_git_status() {
         for (path, expected) in [
@@ -4105,13 +4157,13 @@ mod tests {
     fn requests_during_a_run_make_one_more_run() {
         // Arrange: Start a run.
         let mut schedule = RefreshSchedule::default();
-        let mut runs = usize::from(schedule.request());
+        let mut runs = usize::from(schedule.request_starts_run());
 
         // Act: Request three times during it, then finish runs until none follows.
         for _ in 0..3 {
-            runs += usize::from(schedule.request());
+            runs += usize::from(schedule.request_starts_run());
         }
-        while schedule.finish() {
+        while schedule.finish_starts_next() {
             runs += 1;
         }
 
@@ -4123,7 +4175,7 @@ mod tests {
     #[gpui::test]
     fn the_tree_coalesces_status_reads(cx: &mut TestAppContext) {
         // Arrange: Open a folder with a git whose output changes after its next run.
-        let (_dir, root) = project(&[("a.txt", "x")]);
+        let (_dir, root) = project(&[("a.txt", "x"), (".git/HEAD", "")]);
         let fake = FakeGit::new();
         let (tree, cx) = open_tree_with_git(cx, &root, fake.git());
         fake.set_status("?? a.txt\0");
@@ -4149,7 +4201,7 @@ mod tests {
     #[gpui::test]
     fn a_failed_read_keeps_the_colors(cx: &mut TestAppContext) {
         // Arrange: Open a folder where git reports a change, then make git fail.
-        let (_dir, root) = project(&[("a.txt", "x")]);
+        let (_dir, root) = project(&[("a.txt", "x"), (".git/HEAD", "")]);
         let fake = FakeGit::new();
         fake.set_status(" M a.txt\0");
         let (tree, cx) = open_tree_with_git(cx, &root, fake.git());

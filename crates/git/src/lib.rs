@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::OnceLock;
 
+use unicode_normalization::UnicodeNormalization;
+
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 
@@ -17,7 +19,8 @@ const FALLBACK_PROGRAMS: [&str; 2] = ["/opt/homebrew/bin/git", "/usr/local/bin/g
 // Without the developer tools, this macOS stub opens a dialog that asks to install them.
 const STUB_PROGRAM: &str = "/usr/bin/git";
 
-// git takes the repository from these variables instead of from the directory given with `-C`.
+// These variables override the repository, work tree or index that git finds from the `-C`
+// directory.
 const REPOSITORY_VARIABLES: [&str; 4] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -45,7 +48,7 @@ impl GitStatus {
             | (b'A', b'A')
             | (b'U', b'U') => GitStatus::Conflict,
             (b'D', _) | (_, b'D') => GitStatus::Deleted,
-            (b'?', b'?') | (b'A', _) => GitStatus::Created,
+            (b'?', b'?') | (b'A', _) | (b' ', b'A') => GitStatus::Created,
             _ => GitStatus::Modified,
         }
     }
@@ -58,9 +61,11 @@ pub struct StatusMap {
 
 impl StatusMap {
     /// `relative` is a file or a folder, relative to the root given to `status`. A folder has the
-    /// strongest status of everything below it. `None` means unchanged.
+    /// strongest status of everything below it. `None` means unchanged, ignored or outside the root.
     pub fn get(&self, relative: &Path) -> Option<GitStatus> {
-        self.entries.get(relative).copied()
+        self.entries
+            .get(&composed(relative.as_os_str().as_bytes()))
+            .copied()
     }
 
     fn insert(&mut self, relative: &Path, status: GitStatus) {
@@ -68,29 +73,48 @@ impl StatusMap {
             if path.as_os_str().is_empty() {
                 break;
             }
-            self.entries
-                .entry(path.to_path_buf())
-                .and_modify(|current| *current = status.max(*current))
-                .or_insert(status);
+            match self.entries.get_mut(path) {
+                Some(current) if *current >= status => break,
+                Some(current) => *current = status,
+                None => {
+                    self.entries.insert(path.to_path_buf(), status);
+                }
+            }
         }
     }
 
     fn parse(porcelain: &[u8], prefix: &[u8]) -> StatusMap {
         let mut map = StatusMap::default();
+        let prefix = composed(prefix);
         for entry in porcelain.split(|byte| *byte == 0) {
             let [index, work_tree, b' ', path @ ..] = entry else {
                 continue;
             };
-            let Some(relative) = path.strip_prefix(prefix) else {
+            let path = composed(path);
+            let Ok(relative) = path.strip_prefix(&prefix) else {
                 continue;
             };
-            map.insert(
-                Path::new(OsStr::from_bytes(relative)),
-                GitStatus::from_porcelain(*index, *work_tree),
-            );
+            map.insert(relative, GitStatus::from_porcelain(*index, *work_tree));
         }
         map
     }
+}
+
+// With `core.precomposeunicode`, git on macOS prints composed (NFC) names, while the file system
+// can hold the same names decomposed.
+fn composed(path: &[u8]) -> PathBuf {
+    match std::str::from_utf8(path) {
+        Ok(path) => PathBuf::from(path.nfc().collect::<String>()),
+        Err(_) => PathBuf::from(OsStr::from_bytes(path)),
+    }
+}
+
+fn is_in_repository(folder: &Path) -> bool {
+    folder.canonicalize().is_ok_and(|folder| {
+        folder
+            .ancestors()
+            .any(|ancestor| ancestor.join(".git").symlink_metadata().is_ok())
+    })
 }
 
 #[derive(Debug)]
@@ -148,7 +172,6 @@ impl Search {
     }
 }
 
-/// The git program to run and the environment variables added for it.
 #[derive(Clone, Debug)]
 pub struct Git {
     program: Option<PathBuf>,
@@ -169,8 +192,7 @@ impl Git {
         self
     }
 
-    /// The git of the developer tools or of Homebrew. It is searched for once per process, and the
-    /// search blocks.
+    /// The search runs once per process and blocks.
     pub fn system() -> &'static Git {
         static SYSTEM: OnceLock<Git> = OnceLock::new();
         SYSTEM.get_or_init(|| {
@@ -182,20 +204,21 @@ impl Git {
         })
     }
 
-    /// Blocks until git exits. Returns `Ok(None)` when `root` is not inside a work tree or there is
-    /// no git, and `Err` when git cannot be started or fails inside a work tree.
+    /// Blocks until git exits. Returns `Ok(None)` when there is no git, when neither `root` nor a
+    /// folder above it has a `.git` entry, or when `root` is not inside a work tree. Returns `Err`
+    /// when there is such an entry and git cannot be started or fails.
     pub fn status(&self, root: &Path) -> Result<Option<StatusMap>, GitError> {
         let Some(program) = &self.program else {
             return Ok(None);
         };
+        if !is_in_repository(root) {
+            return Ok(None);
+        }
         let position = self.run(
             program,
             root,
             &["rev-parse", "--is-inside-work-tree", "--show-prefix"],
         )?;
-        if !position.status.success() {
-            return Ok(None);
-        }
         let Some(prefix) = position.stdout.strip_prefix(b"true\n") else {
             return Ok(None);
         };
@@ -213,20 +236,16 @@ impl Git {
                 ".",
             ],
         )?;
-        if !status.status.success() {
-            return Err(GitError::Failed {
-                code: status.status.code(),
-                stderr: String::from_utf8_lossy(&status.stderr).into_owned(),
-            });
-        }
         Ok(Some(StatusMap::parse(&status.stdout, prefix)))
     }
 
     fn run(&self, program: &Path, root: &Path, args: &[&str]) -> Result<Output, GitError> {
         let mut command = Command::new(program);
-        // `git status` rewrites `.git/index` unless optional locks are turned off.
+        // `git status` may rewrite `.git/index` unless optional locks are turned off, and runs the
+        // command that the repository's `core.fsmonitor` names.
         command
             .arg("--no-optional-locks")
+            .args(["-c", "core.fsmonitor=false"])
             .arg("-C")
             .arg(root)
             .args(args)
@@ -235,11 +254,17 @@ impl Git {
             command.env_remove(name);
         }
         command.envs(self.env.iter().map(|(key, value)| (key, value)));
-        command.output().map_err(GitError::Spawn)
+        let output = command.output().map_err(GitError::Spawn)?;
+        if !output.status.success() {
+            return Err(GitError::Failed {
+                code: output.status.code(),
+                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            });
+        }
+        Ok(output)
     }
 }
 
-/// `Git::status` with `Git::system`.
 pub fn status(root: &Path) -> Result<Option<StatusMap>, GitError> {
     Git::system().status(root)
 }
@@ -261,7 +286,7 @@ mod tests {
         git.status(root).unwrap().unwrap()
     }
 
-    // Summary: Each pair of porcelain characters maps to its status.
+    // Summary: Each listed pair of porcelain characters maps to its status.
     #[test]
     fn porcelain_characters_map_to_a_status() {
         use GitStatus::{Conflict, Created, Deleted, Modified};
@@ -281,6 +306,7 @@ mod tests {
             (b"??", Created),
             (b"A ", Created),
             (b"AM", Created),
+            (b" A", Created),
             (b" M", Modified),
             (b"M ", Modified),
             (b"MM", Modified),
@@ -297,7 +323,7 @@ mod tests {
         }
     }
 
-    // Summary: A folder has the strongest status below it, in whichever order the files are listed.
+    // Summary: A folder with a deleted and a new file is deleted, whichever order they are listed.
     #[test]
     fn folders_take_the_strongest_status_below_them() {
         for porcelain in [&b"?? d/new\0 D d/gone\0"[..], &b" D d/gone\0?? d/new\0"[..]] {
@@ -452,7 +478,8 @@ mod tests {
         assert!(matches!(result, Ok(None)), "{result:?}");
     }
 
-    // Summary: Reading the status leaves `.git/index` as it was, even when its file times are stale.
+    // Summary: Reading the status leaves `.git/index` as it was, even when a file's
+    // modification time differs from the one in the index.
     #[test]
     fn status_does_not_rewrite_the_index() {
         // Arrange: Commit a file and move its modification time away from the one in the index.
@@ -481,15 +508,109 @@ mod tests {
         assert_eq!(state(), before);
     }
 
-    // Summary: A git that fails inside a work tree is an error with its exit code and stderr.
+    // Summary: Files and folders are found by their decomposed names, also below a root with a
+    // decomposed name.
     #[test]
-    fn a_failing_git_is_an_error() {
-        // Arrange: Make a git whose `status` fails.
-        let fake = FakeGit::new();
-        fake.fail_status();
+    fn status_finds_decomposed_names() {
+        // Arrange: Create a file and a folder named with a base letter and a combining mark.
+        let repo = TestRepo::new();
+        let file = "\u{304b}\u{3099}.txt";
+        let folder = "\u{304d}\u{3099}";
+        repo.write(file, "x\n");
+        repo.write(&format!("{folder}/{file}"), "x\n");
+
+        // Act: Read the status of the top and of the folder.
+        let top = read(&repo.git(), repo.root());
+        let below = read(&repo.git(), &repo.root().join(folder));
+
+        // Assert: Each decomposed name has its status.
+        assert_eq!(
+            statuses(&top, &[file, folder, &format!("{folder}/{file}")]),
+            [Some(GitStatus::Created); 3]
+        );
+        assert_eq!(statuses(&below, &[file]), [Some(GitStatus::Created)]);
+    }
+
+    // Summary: A file added with intent only is created.
+    #[test]
+    fn status_reads_an_intent_to_add_as_created() {
+        // Arrange: Add a new file with intent only.
+        let repo = TestRepo::new();
+        repo.write("a.txt", "x\n");
+        repo.run(&["add", "-N", "a.txt"]);
 
         // Act: Read the status.
-        let result = fake.git().status(Path::new("/"));
+        let map = read(&repo.git(), repo.root());
+
+        // Assert: The file is created.
+        assert_eq!(map.get(Path::new("a.txt")), Some(GitStatus::Created));
+    }
+
+    // Summary: Reading the status does not run the file system monitor command of the repository.
+    #[test]
+    fn status_does_not_run_the_file_system_monitor() {
+        // Arrange: Configure a monitor command that leaves a marker, and see that it does when run.
+        let repo = TestRepo::new();
+        repo.write("a.txt", "x\n");
+        repo.commit_all();
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("marker");
+        let monitor = dir.path().join("monitor");
+        write_program(
+            &monitor,
+            &format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+        );
+        repo.run(&["config", "core.fsmonitor", monitor.to_str().unwrap()]);
+        assert!(Command::new(&monitor).status().unwrap().success());
+        assert!(marker.exists());
+        fs::remove_file(&marker).unwrap();
+
+        // Act: Read the status.
+        read(&repo.git(), repo.root());
+
+        // Assert: There is no marker.
+        assert!(!marker.exists());
+    }
+
+    // Summary: A repository that git cannot read is an error.
+    #[test]
+    fn a_broken_repository_config_is_an_error() {
+        // Arrange: Break the config of a repository.
+        let repo = TestRepo::new();
+        repo.write(".git/config", "[broken\n");
+
+        // Act: Read the status.
+        let result = repo.git().status(repo.root());
+
+        // Assert: It is an error from git.
+        assert!(matches!(result, Err(GitError::Failed { .. })), "{result:?}");
+    }
+
+    // Summary: Outside a repository git is not started.
+    #[test]
+    fn git_is_not_started_outside_a_repository() {
+        // Arrange: Make a folder without a repository and a git that cannot be started.
+        let folder = TestRepo::without_repository();
+        let git = Git::new(Some(folder.root().join("missing")));
+
+        // Act: Read the status.
+        let result = git.status(folder.root());
+
+        // Assert: There is no map and no error.
+        assert!(matches!(result, Ok(None)), "{result:?}");
+    }
+
+    // Summary: A `status` that fails inside a repository is an error with its exit code and stderr.
+    #[test]
+    fn a_failing_git_is_an_error() {
+        // Arrange: Make a git whose `status` fails, and a folder with a `.git` entry.
+        let fake = FakeGit::new();
+        fake.fail_status();
+        let folder = tempfile::tempdir().unwrap();
+        fs::create_dir(folder.path().join(".git")).unwrap();
+
+        // Act: Read the status.
+        let result = fake.git().status(folder.path());
 
         // Assert: The error has the exit code and the message.
         let Err(GitError::Failed { code, stderr }) = result else {
