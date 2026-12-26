@@ -487,6 +487,13 @@ pub struct SavedPosition {
     pub top_line: f32,
 }
 
+#[cfg(test)]
+#[derive(Debug)]
+struct PaintedLineNumber {
+    line_index: usize,
+    color: Hsla,
+}
+
 pub struct FileView {
     path: PathBuf,
     state: FileState,
@@ -524,6 +531,8 @@ pub struct FileView {
     drag: Option<Drag>,
     autoscroll: Option<Task<()>>,
     geometry: Rc<Cell<Geometry>>,
+    #[cfg(test)]
+    painted_line_numbers: std::cell::RefCell<Vec<PaintedLineNumber>>,
     focus_handle: FocusHandle,
 }
 
@@ -603,6 +612,8 @@ impl FileView {
             drag: None,
             autoscroll: None,
             geometry: Rc::new(Cell::new(Geometry::default())),
+            #[cfg(test)]
+            painted_line_numbers: Default::default(),
             focus_handle: cx.focus_handle(),
         };
         view.reload(cx);
@@ -1551,6 +1562,9 @@ impl FileView {
                     *range != (base + start.byte..base + end.byte)
                 })
         });
+        let highlighted_line = self.cursor.is_empty().then_some(self.cursor.head.line);
+        #[cfg(test)]
+        self.painted_line_numbers.borrow_mut().clear();
         let caret = self.caret_visible && self.caret_active(window) && self.marked.is_none();
         let mut content_width = px(0.0);
         let digits = file
@@ -1563,6 +1577,17 @@ impl FileView {
             - px(GUTTER_PADDING_PX);
         for index in first..(first + count).min(file.line_count()) {
             let y = top + line_height * (index - first) as f32;
+            if highlighted_line == Some(index) {
+                window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(bounds.left(), y),
+                            size(bounds.size.width, line_height),
+                        ),
+                        self.theme.selection.cursor_line,
+                    ));
+                });
+            }
             let (text, display, runs) = self
                 .composing_layout(file, index)
                 .unwrap_or_else(|| line_layout(&self.theme, self.spans(), file, index));
@@ -1640,14 +1665,26 @@ impl FileView {
                 },
             );
             let number = (index + 1).to_string();
+            let number_color = if index == self.cursor.head.line {
+                self.theme.text.primary
+            } else {
+                self.theme.text.muted
+            };
             let number_run = TextRun {
                 len: number.len(),
                 font: font(&self.theme, false, false),
-                color: Hsla::from(self.theme.text.muted),
+                color: Hsla::from(number_color),
                 background_color: None,
                 underline: None,
                 strikethrough: None,
             };
+            #[cfg(test)]
+            self.painted_line_numbers
+                .borrow_mut()
+                .push(PaintedLineNumber {
+                    line_index: index,
+                    color: number_run.color,
+                });
             let number_line = window.text_system().shape_line(
                 SharedString::from(number),
                 px(self.metrics.font_size),
@@ -4432,6 +4469,261 @@ mod tests {
             view.scroll_to(target, cx)
         });
         draw(cx);
+    }
+
+    fn give_line_background_a_unique_color(cx: &mut VisualTestContext) -> Hsla {
+        let color = cx.update(|_, cx| {
+            let theme = cx.global_mut::<Theme>();
+            theme.selection.cursor_line = theme.accent.secondary;
+            Hsla::from(theme.selection.cursor_line)
+        });
+        draw(cx);
+        color
+    }
+
+    fn quads_of(cx: &mut VisualTestContext, color: Hsla) -> Vec<gpui::Quad> {
+        cx.update(|window, _| {
+            window
+                .painted_quads()
+                .into_iter()
+                .filter(|quad| quad.background.as_solid() == Some(color))
+                .collect()
+        })
+    }
+
+    fn visible_bounds_of(cx: &mut VisualTestContext, color: Hsla) -> Vec<Bounds<Pixels>> {
+        let scale = cx.update(|window, _| window.scale_factor());
+        let logical = |value: gpui::ScaledPixels| px(value.0 / scale);
+        quads_of(cx, color)
+            .iter()
+            .map(|quad| {
+                let visible = quad.bounds.intersect(&quad.content_mask.bounds);
+                Bounds::new(
+                    point(logical(visible.origin.x), logical(visible.origin.y)),
+                    size(logical(visible.size.width), logical(visible.size.height)),
+                )
+            })
+            .collect()
+    }
+
+    fn row_bounds_at_top_scroll(
+        view: &Entity<FileView>,
+        cx: &VisualTestContext,
+        line: usize,
+    ) -> Bounds<Pixels> {
+        let (bounds, _) = view.read_with(cx, |view, _| view.viewport());
+        Bounds::new(
+            point(bounds.left(), bounds.top() + px(LINE_HEIGHT * line as f32)),
+            size(bounds.size.width, px(LINE_HEIGHT)),
+        )
+    }
+
+    fn assert_numbers_muted_except(
+        view: &Entity<FileView>,
+        cx: &mut VisualTestContext,
+        expected_primary_lines: &[usize],
+    ) {
+        view.read_with(cx, |view, cx| {
+            let theme = Theme::of(cx);
+            let numbers = view.painted_line_numbers.borrow();
+            assert!(numbers.len() > 1, "{numbers:?}");
+            for number in numbers.iter() {
+                let expected = if expected_primary_lines.contains(&number.line_index) {
+                    theme.text.primary
+                } else {
+                    theme.text.muted
+                };
+                assert_eq!(number.color, color(expected), "{number:?}");
+            }
+            for &line in expected_primary_lines {
+                assert!(
+                    numbers.iter().any(|number| number.line_index == line),
+                    "{line}: {numbers:?}"
+                );
+            }
+        });
+    }
+
+    // Summary: With nothing selected, only the cursor's line has a background across the whole
+    // width of the view and only its number is in `text.primary`, and both follow the cursor.
+    #[gpui::test]
+    fn the_cursor_line_is_highlighted_and_follows_the_cursor(cx: &mut TestAppContext) {
+        // Arrange: Open a three-line file.
+        let (_dir, view, cx) = open_view(cx, b"first\nsecond\nthird");
+        let background = give_line_background_a_unique_color(cx);
+
+        // Assert: The first line's row is filled, and its number is in `text.primary`.
+        assert_eq!(
+            visible_bounds_of(cx, background),
+            [row_bounds_at_top_scroll(&view, cx, 0)]
+        );
+        assert_numbers_muted_except(&view, cx, &[0]);
+
+        // Act: Move the cursor down.
+        cx.simulate_keystrokes("down");
+        draw(cx);
+
+        // Assert: The background and the number are those of the second line.
+        assert_eq!(
+            visible_bounds_of(cx, background),
+            [row_bounds_at_top_scroll(&view, cx, 1)]
+        );
+        assert_numbers_muted_except(&view, cx, &[1]);
+    }
+
+    // Summary: With a selection, within a line or across lines, no line has the background, and
+    // the number of the line with the selection's head stays in `text.primary`.
+    #[gpui::test]
+    fn a_selection_removes_the_line_background(cx: &mut TestAppContext) {
+        // Arrange: Open a three-line file.
+        let (_dir, view, cx) = open_view(cx, b"first\nsecond\nthird");
+        let background = give_line_background_a_unique_color(cx);
+
+        // Act: Select one character.
+        cx.simulate_keystrokes("shift-right");
+        draw(cx);
+
+        // Assert: Nothing has the background, and the first number is in `text.primary`.
+        assert_eq!(visible_bounds_of(cx, background), []);
+        assert_numbers_muted_except(&view, cx, &[0]);
+
+        // Act: Extend the selection to the next line.
+        cx.simulate_keystrokes("shift-down");
+        draw(cx);
+
+        // Assert: Nothing has the background, and the number of the head's line is in
+        // `text.primary`.
+        assert_eq!(visible_bounds_of(cx, background), []);
+        assert_numbers_muted_except(&view, cx, &[1]);
+
+        // Act: Select backward from the third line to the second.
+        cx.simulate_keystrokes("right down shift-up");
+        draw(cx);
+
+        // Assert: Nothing has the background, and only the upper number is in `text.primary`.
+        assert_eq!(visible_bounds_of(cx, background), []);
+        assert_numbers_muted_except(&view, cx, &[1]);
+    }
+
+    // GPUI lists overlapping quads in the order they were painted.
+    // Summary: The cursor's line has one background, one find match and one caret, with the
+    // background painted before the other two, and a selected find match removes the background.
+    #[gpui::test]
+    fn the_line_background_is_under_the_matches_and_the_caret(cx: &mut TestAppContext) {
+        // Arrange: Open a file with "alpha" on the second line.
+        let (_dir, view, cx) = open_view(cx, b"first\nbeta alpha");
+        let background = give_line_background_a_unique_color(cx);
+
+        // Act: Search for "alpha", which selects the match.
+        cx.simulate_keystrokes("cmd-f");
+        draw(cx);
+        type_find(&view, cx, "alpha");
+
+        // Assert: While the match is selected, nothing has the background.
+        assert_eq!(visible_bounds_of(cx, background), []);
+
+        // Act: Click on the same line outside the match.
+        let target = point_of(&view, cx, 1, 1);
+        cx.simulate_click(target, Modifiers::none());
+        draw(cx);
+
+        // Assert: There is one of each, and the background comes before the match and the caret.
+        let (find_match, find_current, caret) = view.read_with(cx, |_, cx| {
+            let theme = Theme::of(cx);
+            (
+                color(theme.status.find_match),
+                color(theme.status.find_current),
+                color(theme.text.primary),
+            )
+        });
+        let painted: Vec<Hsla> = cx.update(|window, _| {
+            window
+                .painted_quads()
+                .iter()
+                .filter_map(|quad| quad.background.as_solid())
+                .collect()
+        });
+        let places = |wanted: &[Hsla]| -> Vec<usize> {
+            (0..painted.len())
+                .filter(|&place| wanted.contains(&painted[place]))
+                .collect()
+        };
+        let line = places(&[background]);
+        let matches = places(&[find_match, find_current]);
+        let caret = places(&[caret]);
+        assert_eq!((line.len(), matches.len(), caret.len()), (1, 1, 1));
+        assert!(line[0] < matches[0], "{line:?} {matches:?}");
+        assert!(line[0] < caret[0], "{line:?} {caret:?}");
+    }
+
+    // Summary: Without focus, the cursor's line keeps its background and its number stays in
+    // `text.primary`.
+    #[gpui::test]
+    fn the_cursor_line_is_highlighted_without_focus(cx: &mut TestAppContext) {
+        // Arrange: Put the cursor on the second line.
+        let (_dir, view, cx) = open_view(cx, b"first\nsecond\nthird");
+        cx.simulate_keystrokes("down");
+        let background = give_line_background_a_unique_color(cx);
+
+        // Act: Take the focus away from the view.
+        cx.update(|window, cx| window.blur(cx));
+        draw(cx);
+
+        // Assert: The view has no focus, and the second line keeps its background and its number is
+        // in `text.primary`.
+        assert!(!view_has_focus(&view, cx));
+        assert_eq!(
+            visible_bounds_of(cx, background),
+            [row_bounds_at_top_scroll(&view, cx, 1)]
+        );
+        assert_numbers_muted_except(&view, cx, &[1]);
+    }
+
+    // Summary: While text is being composed, the cursor's line keeps its background.
+    #[gpui::test]
+    fn the_cursor_line_is_highlighted_while_composing(cx: &mut TestAppContext) {
+        // Arrange: Open a three-line file and put the cursor on the second line.
+        let (_dir, view, cx) = open_view(cx, b"first\nsecond\nthird");
+        cx.simulate_keystrokes("down");
+        let background = give_line_background_a_unique_color(cx);
+
+        // Act: Compose a character.
+        mark(&view, cx, "a");
+        draw(cx);
+
+        // Assert: The text is still being composed, and the second line's row is filled.
+        assert!(view.read_with(cx, |view, _| view.marked.is_some()));
+        assert_eq!(
+            visible_bounds_of(cx, background),
+            [row_bounds_at_top_scroll(&view, cx, 1)]
+        );
+    }
+
+    // Summary: The background of a line scrolled partly above the view is clipped to the view.
+    #[gpui::test]
+    fn the_line_background_is_clipped_to_the_view(cx: &mut TestAppContext) {
+        // Arrange: Open a 100-line file with the cursor on the first line, and make a conflict
+        // whose bar puts the text below the top of the window.
+        let (dir, view, cx) = open_view(cx, numbered_lines(100).as_bytes());
+        cx.simulate_input("x");
+        write_and_reload(&dir, &view, cx, &numbered_lines(90));
+        assert_eventually_in(&view, cx, "no conflict arose", |view| view.has_conflict());
+        let background = give_line_background_a_unique_color(cx);
+
+        // Act: Scroll down by half a line.
+        view.update(cx, |view, cx| {
+            view.scroll_to(point(px(0.0), view.line_height() / 2.0), cx)
+        });
+        draw(cx);
+
+        // Assert: The row starts above the view and is clipped at its top edge.
+        let quads = quads_of(cx, background);
+        assert_eq!(quads.len(), 1);
+        let (bounds, _) = view.read_with(cx, |view, _| view.viewport());
+        let top = f32::from(bounds.top()) * cx.update(|window, _| window.scale_factor());
+        assert!(top > 0.0);
+        assert!(quads[0].bounds.origin.y.0 < top);
+        assert!((quads[0].content_mask.bounds.origin.y.0 - top).abs() < 0.5);
     }
 
     // Summary: Cmd plus F opens the bar and moves focus to the input, and a one-line range selected
