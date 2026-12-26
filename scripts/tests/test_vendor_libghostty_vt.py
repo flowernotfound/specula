@@ -132,17 +132,19 @@ class VendorTest(unittest.TestCase):
 
     # Summary: Without the completion marker, the extraction is treated as interrupted and everything is extracted again.
     def test_missing_marker_extracts_again(self):
-        # Arrange: Complete a run, then corrupt the marker and the contents of one directory.
+        # Arrange: Complete a run, then remove the marker and corrupt the contents of both directories.
         self.run_vendor()
         os.remove(os.path.join(self.vendor_dir, f"{SOURCE_NAME}.ok"))
         os.remove(os.path.join(self.vendor_dir, DEPS_NAME, "dep.txt"))
+        pathlib.Path(self.vendor_dir, SOURCE_NAME, "build.zig").write_text("corrupted", encoding="utf-8")
 
         # Act: Call vendor again.
         downloaded = self.run_vendor()
 
-        # Assert: The corrupted contents are restored from the cache and the marker is written.
+        # Assert: The contents are restored from the cache, the download count does not grow and the marker is written.
         self.assertTrue(downloaded)
         self.assertEqual(len(self.downloader.urls), 2)
+        self.assertEqual(self.read(SOURCE_NAME, "build.zig"), "source")
         self.assertEqual(self.read(DEPS_NAME, "dep.txt"), "deps")
         self.assertTrue(os.path.isfile(os.path.join(self.vendor_dir, f"{SOURCE_NAME}.ok")))
 
@@ -167,8 +169,8 @@ class VendorTest(unittest.TestCase):
     def test_checksum_mismatch_fails_and_leaves_nothing(self):
         wrong = "0" * 64
         cases = [
-            ("source", wrong, sha256(DEPS_TARBALL), SOURCE_URL, sha256(SOURCE_TARBALL)),
-            ("deps", sha256(SOURCE_TARBALL), wrong, DEPS_URL, sha256(DEPS_TARBALL)),
+            (SOURCE_NAME, wrong, sha256(DEPS_TARBALL), SOURCE_URL, sha256(SOURCE_TARBALL)),
+            (DEPS_NAME, sha256(SOURCE_TARBALL), wrong, DEPS_URL, sha256(DEPS_TARBALL)),
         ]
         for name, source_sha256, deps_sha256, bad_url, actual in cases:
             with self.subTest(name=name):
@@ -180,8 +182,9 @@ class VendorTest(unittest.TestCase):
                 with self.assertRaises(vendor_script.VendorError) as raised:
                     self.run_vendor()
 
-                # Assert: The message has the URL, the expected value and the actual value, and vendor stays empty.
+                # Assert: The message names the tarball, the URL and both values, and vendor stays empty.
                 message = str(raised.exception)
+                self.assertIn(f"of the {name} tarball", message)
                 self.assertIn(bad_url, message)
                 self.assertIn(wrong, message)
                 self.assertIn(actual, message)
@@ -204,7 +207,7 @@ class VendorTest(unittest.TestCase):
 
     # Summary: When already vendored, main prints that it does not download and exits with 0.
     def test_main_reports_when_nothing_to_download(self):
-        # Arrange: Complete a run, then replace vendor with a version that passes the lock, vendor_dir and downloader.
+        # Arrange: Complete a run, then replace vendor with one that records cache_dir and uses the temporary paths.
         self.run_vendor()
         original = vendor_script.vendor
         cache_dirs = []
@@ -226,7 +229,6 @@ class VendorTest(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertIn("Nothing to download", output.getvalue())
         self.assertEqual(len(self.downloader.urls), 2)
-
 
     # Summary: A tarball missing from the cache is downloaded and stored in the cache under its sha256.
     def test_download_is_stored_in_cache(self):
@@ -278,6 +280,29 @@ class VendorTest(unittest.TestCase):
         self.assertEqual(self.read_cache(SOURCE_TARBALL), SOURCE_TARBALL)
         self.assertEqual(self.read(SOURCE_NAME, "build.zig"), "source")
 
+    # Summary: A cache file replaced with the right tarball while it is being checked is not removed.
+    def test_cache_file_replaced_during_check_is_kept(self):
+        # Arrange: Cache a broken source tarball, replace it right after it is hashed, and make downloads fail.
+        self.write_cache(SOURCE_TARBALL, b"broken")
+        original = vendor_script.sha256_of
+
+        def hash_then_replace(path):
+            digest = original(path)
+            if path == self.cache_path(SOURCE_TARBALL):
+                self.write_cache(SOURCE_TARBALL, SOURCE_TARBALL)
+            return digest
+
+        def fail(url, destination):
+            raise vendor_script.VendorError("offline")
+
+        # Act: Call vendor.
+        with unittest.mock.patch.object(vendor_script, "sha256_of", hash_then_replace):
+            with self.assertRaises(vendor_script.VendorError):
+                self.run_vendor(fail)
+
+        # Assert: The replaced file is still in the cache.
+        self.assertEqual(self.read_cache(SOURCE_TARBALL), SOURCE_TARBALL)
+
     # Summary: A download whose sha256 differs from the lock is not stored in the cache.
     def test_checksum_mismatch_is_not_cached(self):
         # Arrange: Make the downloader return other contents for the source.
@@ -305,8 +330,9 @@ class VendorTest(unittest.TestCase):
         # Assert: The cache is empty.
         self.assertEqual(os.listdir(self.cache_dir), [])
 
-    # Summary: With a cache directory that cannot be written, it warns and vendors without the cache.
+    # Summary: With a cache directory that cannot store the tarballs, it warns and vendors without the cache.
     def test_unwritable_cache_is_skipped(self):
+        # Arrange: Make cache paths that cannot store the tarballs.
         read_only = os.path.join(self.temp_dir, "read-only")
         os.mkdir(read_only, 0o500)
         self.addCleanup(os.chmod, read_only, 0o700)
@@ -357,21 +383,51 @@ class NotFoundHandler(http.server.BaseHTTPRequestHandler):
         pass
 
 
+class RedirectHandler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/moved.tar.gz":
+            self.send_response(302)
+            self.send_header("Location", "/target.tar.gz")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(SOURCE_TARBALL)))
+        self.end_headers()
+        self.wfile.write(SOURCE_TARBALL)
+
+    def log_message(self, format, *args):
+        pass
+
+
 class DownloadTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.temp_dir = temp.name
         self.destination = os.path.join(temp.name, "downloaded")
-        # curl reads .curlrc under CURL_HOME and HOME, and sends requests to the proxy variables.
+        # curl reads the first config file found under CURL_HOME, XDG_CONFIG_HOME, HOME and the account's home directory.
+        # curl sends requests to the proxy that the proxy variables name, except for hosts in no_proxy.
+        pathlib.Path(temp.name, ".curlrc").touch()
         environment = unittest.mock.patch.dict(
-            os.environ, {"CURL_HOME": temp.name, "HOME": temp.name, "no_proxy": "*"}
+            os.environ,
+            {"CURL_HOME": temp.name, "XDG_CONFIG_HOME": temp.name, "HOME": temp.name, "no_proxy": "*"},
         )
         environment.start()
         self.addCleanup(environment.stop)
 
     def file_url(self, name):
         return pathlib.Path(self.temp_dir, name).as_uri()
+
+    def start_server(self, handler):
+        """Returns the base URL of a local server that runs until the test ends."""
+        server = http.server.HTTPServer(("127.0.0.1", 0), handler)
+        self.addCleanup(server.server_close)
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_port}"
 
     # Summary: It copies the contents of the URL to the destination with curl.
     def test_downloads_url_to_destination(self):
@@ -401,13 +457,7 @@ class DownloadTest(unittest.TestCase):
     # Summary: An HTTP error status fails the download.
     def test_http_error_fails(self):
         # Arrange: Start a local server that answers every request with 404.
-        server = http.server.HTTPServer(("127.0.0.1", 0), NotFoundHandler)
-        self.addCleanup(server.server_close)
-        thread = threading.Thread(target=server.serve_forever)
-        thread.start()
-        self.addCleanup(thread.join)
-        self.addCleanup(server.shutdown)
-        url = f"http://127.0.0.1:{server.server_port}/missing.tar.gz"
+        url = f"{self.start_server(NotFoundHandler)}/missing.tar.gz"
 
         # Act: Download from the server.
         with self.assertRaises(vendor_script.VendorError) as raised:
@@ -418,16 +468,30 @@ class DownloadTest(unittest.TestCase):
         self.assertIn("404", str(raised.exception))
         self.assertFalse(os.path.exists(self.destination))
 
-    # Summary: Without curl, it fails and asks to install curl.
+    # Summary: A redirect is followed and the contents of its target are saved.
+    def test_redirect_is_followed(self):
+        # Arrange: Start a local server that redirects one path to another.
+        url = f"{self.start_server(RedirectHandler)}/moved.tar.gz"
+
+        # Act: Download the redirected path.
+        vendor_script.download(url, self.destination)
+
+        # Assert: The destination has the contents of the target.
+        self.assertEqual(pathlib.Path(self.destination).read_bytes(), SOURCE_TARBALL)
+
+    # Summary: Without curl, a readable URL is not downloaded in another way, and it fails and asks to install curl.
     def test_missing_curl_fails(self):
-        # Arrange: Set PATH to a directory without curl.
+        # Arrange: Write a source file and set PATH to a directory without curl.
+        pathlib.Path(self.temp_dir, "source").write_bytes(b"contents")
         with unittest.mock.patch.dict(os.environ, {"PATH": self.temp_dir}):
-            # Act: Download a file URL.
+            # Act: Download its file URL.
             with self.assertRaises(vendor_script.VendorError) as raised:
                 vendor_script.download(self.file_url("source"), self.destination)
 
-        # Assert: The message asks to install curl.
+        # Assert: The message says curl was not found and asks to install it, and nothing is written.
+        self.assertIn("curl was not found", str(raised.exception))
         self.assertIn("Install curl", str(raised.exception))
+        self.assertFalse(os.path.exists(self.destination))
 
 
 class DefaultCacheDirTest(unittest.TestCase):

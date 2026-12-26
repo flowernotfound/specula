@@ -1,8 +1,5 @@
 #!/usr/bin/env python3
-"""Downloads the libghostty-vt release tarballs with curl, verifies their sha256 and extracts them into vendor/.
-
-The verified tarballs are kept in a cache directory of the machine and reused by other checkouts.
-"""
+"""Downloads the libghostty-vt release tarballs with curl, verifies their sha256 and extracts them into vendor/."""
 
 import hashlib
 import os
@@ -56,7 +53,6 @@ def default_cache_dir(platform=sys.platform, environ=os.environ):
 
 
 def download(url, destination):
-    # curl verifies certificates against the trust settings of the OS, including a CA added by an HTTPS proxy.
     command = [
         "curl",
         "--fail",
@@ -105,16 +101,14 @@ def warn_cache(path, error):
 
 
 def is_cached(path, expected):
-    """Returns True if path holds the expected contents. Removes a file with other contents."""
+    """Returns True if path holds the expected contents."""
     if not os.path.isfile(path):
         return False
     try:
-        if sha256_of(path) == expected:
-            return True
-        os.remove(path)
+        return sha256_of(path) == expected
     except OSError as error:
         warn_cache(path, error)
-    return False
+        return False
 
 
 def create_cache_temp(cache_dir):
@@ -142,7 +136,6 @@ def download_and_verify(name, url, expected, archive, fetch):
 
 
 def fetch_and_verify(name, url, expected, work_dir, fetch, cache_dir):
-    """Returns the path of a tarball with the expected sha256, in cache_dir if it can be used and in work_dir if not."""
     cached = None if cache_dir is None else os.path.join(cache_dir, f"{expected}.tar.gz")
     if cached is not None and is_cached(cached, expected):
         print(f"Using cached: {cached}")
