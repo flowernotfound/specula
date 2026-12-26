@@ -37,6 +37,7 @@ LAYERS = {
     "markdown": LEAF,
     "project": LEAF,
     "watch": LEAF,
+    "git": LEAF,
     "locale": LEAF,
     "specula-http": LEAF,
     "settings": LEAF,

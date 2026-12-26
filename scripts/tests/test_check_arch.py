@@ -19,6 +19,7 @@ DEPENDENCIES = {
     "markdown": [],
     "project": [],
     "watch": [("notify", None)],
+    "git": [],
     "locale": [("libc", None)],
     "specula-http": [("gpui_http_client", None)],
     "settings": [],
