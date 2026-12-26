@@ -1,13 +1,16 @@
-//! Reads the release manifest `latest.json` and compares versions (independent of GPUI).
+//! Reads the release manifest `latest.json`, compares versions, and keeps the marker of an
+//! installed update (independent of GPUI).
 
 use std::fmt;
 
 use serde_json::Value;
 
 mod install;
+mod marker;
 mod verify;
 
 pub use install::{InstallError, can_install_into, install};
+pub use marker::{Updated, read_updated_marker, updated_marker_path, write_updated_marker};
 pub use verify::{PUBLIC_KEY, VerifyError, verify, verify_with};
 
 pub const MANIFEST_URL: &str =
