@@ -1,6 +1,9 @@
 import json
 import os
+import pty
+import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -14,6 +17,12 @@ NEW_MARKER = "new build\n"
 OLD_MARKER = "old build\n"
 RESTART_HINT = "Specula is running. Restart it to use the new version."
 START_DEADLINE_SECONDS = 30
+TERMINAL_DEADLINE_SECONDS = 60
+BOLD = "\x1b[1m"
+DIM = "\x1b[2m"
+BLUE = "\x1b[1;34m"
+GREEN = "\x1b[32m"
+RESET = "\x1b[0m"
 
 
 def write_file(path, content):
@@ -37,6 +46,33 @@ def make_dmg(root, name, files):
         check=True,
     )
     return dmg
+
+
+def expected_output(install_dir, dmg_name, replaced=False, color=False):
+    bold, dim, blue, green, reset = (BOLD, DIM, BLUE, GREEN, RESET) if color else ("",) * 5
+    target = install_dir + "/Specula.app"
+
+    def step(text):
+        return f"{blue}==>{reset} {bold}{text}{reset}"
+
+    def detail(text):
+        return f"    {dim}{text}{reset}"
+
+    lines = [
+        step("Checking the latest version"),
+        detail("Specula 1.2.3"),
+        step("Downloading " + dmg_name),
+        step("Installing to " + install_dir),
+        *([detail("Replaced the existing Specula.app")] if replaced else []),
+        "",
+        f"{green}✔ Specula 1.2.3 is installed in {bold}{target}{reset}",
+        "",
+        "Next steps:",
+        f'  Open Specula:       open "{target}"',
+        '  Command line tool:  in Specula, choose Install Shell Command "specula"',
+        "                      from the Specula menu, then run: specula .",
+    ]
+    return "".join(line + "\n" for line in lines)
 
 
 @unittest.skipUnless(sys.platform == "darwin", "install.sh needs macOS tools (hdiutil, plutil, ditto)")
@@ -64,21 +100,91 @@ class InstallShTest(unittest.TestCase):
         write_file(path, json.dumps({"version": "1.2.3", "platforms": {"darwin-aarch64": {"url": dmg_url}}}))
         return "file://" + path
 
-    def run_install(self, manifest_url, path_prefix=None):
+    def install_env(self, manifest_url):
         env = dict(os.environ)
         env["SPECULA_INSTALL_DIR"] = self.install_dir
         env["SPECULA_MANIFEST_URL"] = manifest_url
         env["TMPDIR"] = self.tmp_dir
+        return env
+
+    def run_install(self, manifest_url, path_prefix=None):
+        env = self.install_env(manifest_url)
         if path_prefix:
             env["PATH"] = path_prefix + os.pathsep + env["PATH"]
         return subprocess.run(["sh", INSTALL_SH], env=env, capture_output=True, text=True)
+
+    def run_on_terminal(self, stdout_tty=True, stderr_tty=True, extra_env=None):
+        env = self.install_env(self.manifest("file://" + self.good_dmg))
+        env.pop("NO_COLOR", None)
+        env["TERM"] = "xterm-256color"
+        env.update(extra_env or {})
+        output = self.run_and_capture(env, (stdout_tty, stderr_tty))
+        stdout, stderr = (data.decode("utf-8") for data in output[:2])
+        # A terminal turns each line feed into a carriage return and a line feed.
+        if stdout_tty:
+            stdout = stdout.replace("\r\n", "\n")
+        self.assertEqual(output[2], 0, stderr)
+        return stdout, stderr
+
+    def run_and_capture(self, env, ttys):
+        readers, open_fds, process, finished = [], set(), None, False
+        try:
+            writers = []
+            for is_tty in ttys:
+                reader, writer = pty.openpty() if is_tty else os.pipe()
+                open_fds.update((reader, writer))
+                readers.append(reader)
+                writers.append(writer)
+            # A new session lets the cleanup signal the installer together with the commands it started.
+            process = subprocess.Popen(
+                ["sh", INSTALL_SH],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=writers[0],
+                stderr=writers[1],
+                start_new_session=True,
+            )
+            for writer in writers:
+                os.close(writer)
+                open_fds.remove(writer)
+            output = {reader: b"" for reader in readers}
+            open_readers = list(readers)
+            deadline = time.monotonic() + TERMINAL_DEADLINE_SECONDS
+            while open_readers:
+                ready = select.select(open_readers, [], [], max(0, deadline - time.monotonic()))[0]
+                if not ready:
+                    self.fail("the installer did not finish in time: " + repr(list(output.values())))
+                for reader in ready:
+                    chunk = os.read(reader, 4096)
+                    if chunk:
+                        output[reader] += chunk
+                    else:
+                        open_readers.remove(reader)
+            returncode = process.wait(timeout=max(0, deadline - time.monotonic()))
+            finished = True
+            return (*output.values(), returncode)
+        finally:
+            if process and not finished:
+                self.stop_process_group(process)
+            for fd in open_fds:
+                os.close(fd)
+
+    def stop_process_group(self, process):
+        # TERM comes first so that the installer's own cleanup can detach the disk image.
+        for sent in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(process.pid, sent)
+                process.wait(timeout=5)
+            except (ProcessLookupError, subprocess.TimeoutExpired):
+                pass
+        process.wait()
 
     def installed_marker(self):
         return read_file(os.path.join(self.install_dir, "Specula.app", "marker"))
 
     def assert_failed_cleanly(self, result):
         self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertTrue(result.stderr.strip(), "an error message is expected on stderr")
+        self.assertIn("install.sh: ", result.stderr)
         self.assertEqual(os.listdir(self.tmp_dir), [], "temporary files were left behind")
 
     def put_old_app(self):
@@ -95,6 +201,86 @@ class InstallShTest(unittest.TestCase):
         self.assertEqual(self.installed_marker(), NEW_MARKER)
         self.assertEqual(os.listdir(self.install_dir), ["Specula.app"])
         self.assertEqual(os.listdir(self.tmp_dir), [])
+
+    # Summary: A fresh install with piped output prints the steps, the result and the next steps as plain text.
+    def test_piped_fresh_install_prints_plain_steps(self):
+        # Arrange: Use an install directory with a space in its name.
+        self.install_dir = os.path.join(self.root, "my apps")
+
+        # Act: Run the installer with both outputs piped.
+        result = self.run_install(self.manifest("file://" + self.good_dmg))
+
+        # Assert: Standard output is exactly the plain lines, without the replaced line.
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, expected_output(self.install_dir, "good.dmg"))
+
+        # Assert: Standard error is empty, so no progress bar is drawn.
+        self.assertEqual(result.stderr, "")
+
+    # Summary: Replacing an existing install adds the replaced line to the output.
+    def test_replacing_an_install_says_so(self):
+        # Arrange: Put an old build in the install directory.
+        self.put_old_app()
+
+        # Act: Run the installer.
+        result = self.run_install(self.manifest("file://" + self.good_dmg))
+
+        # Assert: Standard output holds the replaced line after the install step.
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, expected_output(self.install_dir, "good.dmg", replaced=True))
+
+    # Summary: On a terminal the output is colored and only the dmg download draws a progress bar.
+    def test_terminal_output_has_colors_and_a_progress_bar(self):
+        # Act: Run the installer with both outputs on a terminal.
+        stdout, stderr = self.run_on_terminal()
+
+        # Assert: Standard output is the colored lines.
+        self.assertEqual(stdout, expected_output(self.install_dir, "good.dmg", color=True))
+
+        # Assert: Standard error holds one finished progress bar.
+        self.assertIn("#", stderr)
+        self.assertIn("100.0%", stderr)
+        self.assertEqual(stderr.count("\n"), 1, repr(stderr))
+
+    # Summary: NO_COLOR and a dumb terminal each turn the colors off.
+    def test_no_color_and_dumb_terminal_print_plain_text(self):
+        for name, extra_env in (("NO_COLOR", {"NO_COLOR": "1"}), ("TERM=dumb", {"TERM": "dumb"})):
+            with self.subTest(name):
+                # Arrange: Start from an empty install directory.
+                shutil.rmtree(self.install_dir)
+                os.makedirs(self.install_dir)
+
+                # Act: Run the installer on a terminal with the variable set.
+                stdout, _ = self.run_on_terminal(extra_env=extra_env)
+
+                # Assert: Standard output is the plain lines.
+                self.assertEqual(stdout, expected_output(self.install_dir, "good.dmg"))
+
+    # Summary: A NO_COLOR that is set but empty leaves the colors on.
+    def test_empty_no_color_keeps_the_colors(self):
+        # Act: Run the installer on a terminal with NO_COLOR set to an empty string.
+        stdout, _ = self.run_on_terminal(extra_env={"NO_COLOR": ""})
+
+        # Assert: Standard output is the colored lines.
+        self.assertEqual(stdout, expected_output(self.install_dir, "good.dmg", color=True))
+
+    # Summary: Colors follow standard output being a terminal, not standard error.
+    def test_piped_stdout_is_plain_while_stderr_draws_progress(self):
+        # Act: Run the installer with only standard error on a terminal.
+        stdout, stderr = self.run_on_terminal(stdout_tty=False)
+
+        # Assert: Standard output is plain and standard error holds the progress bar.
+        self.assertEqual(stdout, expected_output(self.install_dir, "good.dmg"))
+        self.assertIn("#", stderr)
+
+    # Summary: The progress bar follows standard error being a terminal, not standard output.
+    def test_piped_stderr_has_no_progress_while_stdout_is_colored(self):
+        # Act: Run the installer with only standard output on a terminal.
+        stdout, stderr = self.run_on_terminal(stderr_tty=False)
+
+        # Assert: Standard output is colored and standard error is empty.
+        self.assertEqual(stdout, expected_output(self.install_dir, "good.dmg", color=True))
+        self.assertEqual(stderr, "")
 
     # Summary: An existing install is replaced, and the staging and backup directories are removed.
     def test_existing_install_is_replaced_without_leftovers(self):
@@ -118,8 +304,9 @@ class InstallShTest(unittest.TestCase):
         # Act: Run the installer.
         result = self.run_install(self.manifest("file://" + missing))
 
-        # Assert: It fails cleanly and the old build is untouched.
+        # Assert: It fails cleanly with curl's reason and the old build is untouched.
         self.assert_failed_cleanly(result)
+        self.assertIn("curl: (", result.stderr)
         self.assertEqual(self.installed_marker(), OLD_MARKER)
         self.assertEqual(os.listdir(self.install_dir), ["Specula.app"])
 
@@ -192,10 +379,13 @@ class InstallShTest(unittest.TestCase):
         # Act: Run the installer.
         result = self.run_install(self.manifest("file://" + self.good_dmg))
 
-        # Assert: It installs the new build and prints the hint.
+        # Assert: It installs the new build and prints the hint between the success line and the next steps.
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.installed_marker(), NEW_MARKER)
         self.assertIn(RESTART_HINT, result.stdout)
+        hint = result.stdout.index(RESTART_HINT)
+        self.assertLess(result.stdout.index("is installed in"), hint)
+        self.assertLess(hint, result.stdout.index("Next steps:"))
 
     # Summary: The restart hint is not printed when only a specula process from another directory is running.
     def test_hint_is_not_printed_for_a_process_from_another_directory(self):

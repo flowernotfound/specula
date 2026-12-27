@@ -11,6 +11,33 @@ staging=""
 old=""
 target=""
 
+bold=""
+dim=""
+blue=""
+green=""
+reset=""
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-}" != dumb ]; then
+  esc="$(printf '\033')"
+  bold="${esc}[1m"
+  dim="${esc}[2m"
+  blue="${esc}[1;34m"
+  green="${esc}[32m"
+  reset="${esc}[0m"
+fi
+
+progress=-s
+if [ -t 2 ]; then
+  progress=--progress-bar
+fi
+
+step() {
+  printf '%s\n' "${blue}==>${reset} ${bold}$*${reset}"
+}
+
+detail() {
+  printf '%s\n' "    ${dim}$*${reset}"
+}
+
 fail() {
   echo "install.sh: $*" >&2
   exit 1
@@ -56,16 +83,20 @@ fi
 
 work_dir="$(mktemp -d "${TMPDIR:-/tmp}/specula-install.XXXXXX")" || fail "Could not create a temporary directory."
 
+step "Checking the latest version"
 manifest="${work_dir}/latest.json"
 curl -fsSL -o "${manifest}" "${manifest_url}" || fail "Could not download ${manifest_url}."
 dmg_url="$(plutil -extract platforms.darwin-aarch64.url raw -o - "${manifest}" 2>/dev/null)" ||
   fail "The manifest has no download URL for darwin-aarch64."
 version="$(plutil -extract version raw -o - "${manifest}" 2>/dev/null)" ||
   fail "The manifest has no version."
+detail "Specula ${version}"
 
+step "Downloading ${dmg_url##*/}"
 dmg="${work_dir}/Specula.dmg"
-curl -fsSL -o "${dmg}" "${dmg_url}" || fail "Could not download ${dmg_url}."
+curl -fSL "${progress}" -o "${dmg}" "${dmg_url}" || fail "Could not download ${dmg_url}."
 
+step "Installing to ${install_dir}"
 mkdir "${work_dir}/mount"
 hdiutil attach -nobrowse -readonly -quiet -mountpoint "${work_dir}/mount" "${dmg}" </dev/null >/dev/null ||
   fail "Could not open the downloaded disk image."
@@ -92,7 +123,16 @@ staging=""
 rm -rf "${old}"
 old=""
 
-echo "Installed Specula ${version} to ${target}."
+if [ "${replaced}" = yes ]; then
+  detail "Replaced the existing Specula.app"
+fi
+
+printf '\n%s\n' "${green}✔ Specula ${version} is installed in ${bold}${target}${reset}"
 if [ "${replaced}" = yes ] && [ "${running}" = yes ]; then
   echo "Specula is running. Restart it to use the new version."
 fi
+
+printf '\n%s\n' "Next steps:"
+printf '%s\n' "  Open Specula:       open \"${target}\""
+printf '%s\n' "  Command line tool:  in Specula, choose Install Shell Command \"specula\""
+printf '%s\n' "                      from the Specula menu, then run: specula ."
