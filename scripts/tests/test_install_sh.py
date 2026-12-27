@@ -3,6 +3,7 @@ import os
 import pty
 import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -16,6 +17,7 @@ NEW_MARKER = "new build\n"
 OLD_MARKER = "old build\n"
 RESTART_HINT = "Specula is running. Restart it to use the new version."
 START_DEADLINE_SECONDS = 30
+TERMINAL_DEADLINE_SECONDS = 60
 BOLD = "\x1b[1m"
 DIM = "\x1b[2m"
 BLUE = "\x1b[1;34m"
@@ -63,7 +65,7 @@ def expected_output(install_dir, dmg_name, replaced=False, color=False):
         step("Installing to " + install_dir),
         *([detail("Replaced the existing Specula.app")] if replaced else []),
         "",
-        f"{green}✔{reset} Specula 1.2.3 is installed in {bold}{target}{reset}",
+        f"{green}✔ Specula 1.2.3 is installed in {bold}{target}{reset}",
         "",
         "Next steps:",
         f'  Open Specula:       open "{target}"',
@@ -116,32 +118,66 @@ class InstallShTest(unittest.TestCase):
         env.pop("NO_COLOR", None)
         env["TERM"] = "xterm-256color"
         env.update(extra_env or {})
-        readers, writers = [], []
-        for is_tty in (stdout_tty, stderr_tty):
-            reader, writer = pty.openpty() if is_tty else os.pipe()
-            readers.append(reader)
-            writers.append(writer)
-        process = subprocess.Popen(
-            ["sh", INSTALL_SH], env=env, stdin=subprocess.DEVNULL, stdout=writers[0], stderr=writers[1]
-        )
-        for writer in writers:
-            os.close(writer)
-        output = {reader: b"" for reader in readers}
-        open_readers = list(readers)
-        while open_readers:
-            for reader in select.select(open_readers, [], [])[0]:
-                chunk = os.read(reader, 4096)
-                if chunk:
-                    output[reader] += chunk
-                else:
-                    open_readers.remove(reader)
-                    os.close(reader)
-        stdout, stderr = (output[reader].decode("utf-8") for reader in readers)
+        output = self.run_and_capture(env, (stdout_tty, stderr_tty))
+        stdout, stderr = (data.decode("utf-8") for data in output[:2])
         # A terminal turns each line feed into a carriage return and a line feed.
         if stdout_tty:
             stdout = stdout.replace("\r\n", "\n")
-        self.assertEqual(process.wait(), 0, stderr)
+        self.assertEqual(output[2], 0, stderr)
         return stdout, stderr
+
+    def run_and_capture(self, env, ttys):
+        readers, open_fds, process, finished = [], set(), None, False
+        try:
+            writers = []
+            for is_tty in ttys:
+                reader, writer = pty.openpty() if is_tty else os.pipe()
+                open_fds.update((reader, writer))
+                readers.append(reader)
+                writers.append(writer)
+            # A new session lets the cleanup signal the installer together with the commands it started.
+            process = subprocess.Popen(
+                ["sh", INSTALL_SH],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=writers[0],
+                stderr=writers[1],
+                start_new_session=True,
+            )
+            for writer in writers:
+                os.close(writer)
+                open_fds.remove(writer)
+            output = {reader: b"" for reader in readers}
+            open_readers = list(readers)
+            deadline = time.monotonic() + TERMINAL_DEADLINE_SECONDS
+            while open_readers:
+                ready = select.select(open_readers, [], [], max(0, deadline - time.monotonic()))[0]
+                if not ready:
+                    self.fail("the installer did not finish in time: " + repr(list(output.values())))
+                for reader in ready:
+                    chunk = os.read(reader, 4096)
+                    if chunk:
+                        output[reader] += chunk
+                    else:
+                        open_readers.remove(reader)
+            returncode = process.wait(timeout=max(0, deadline - time.monotonic()))
+            finished = True
+            return (*output.values(), returncode)
+        finally:
+            if process and not finished:
+                self.stop_process_group(process)
+            for fd in open_fds:
+                os.close(fd)
+
+    def stop_process_group(self, process):
+        # TERM comes first so that the installer's own cleanup can detach the disk image.
+        for sent in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(process.pid, sent)
+                process.wait(timeout=5)
+            except (ProcessLookupError, subprocess.TimeoutExpired):
+                pass
+        process.wait()
 
     def installed_marker(self):
         return read_file(os.path.join(self.install_dir, "Specula.app", "marker"))
@@ -220,6 +256,14 @@ class InstallShTest(unittest.TestCase):
                 # Assert: Standard output is the plain lines.
                 self.assertEqual(stdout, expected_output(self.install_dir, "good.dmg"))
 
+    # Summary: A NO_COLOR that is set but empty leaves the colors on.
+    def test_empty_no_color_keeps_the_colors(self):
+        # Act: Run the installer on a terminal with NO_COLOR set to an empty string.
+        stdout, _ = self.run_on_terminal(extra_env={"NO_COLOR": ""})
+
+        # Assert: Standard output is the colored lines.
+        self.assertEqual(stdout, expected_output(self.install_dir, "good.dmg", color=True))
+
     # Summary: Colors follow standard output being a terminal, not standard error.
     def test_piped_stdout_is_plain_while_stderr_draws_progress(self):
         # Act: Run the installer with only standard error on a terminal.
@@ -260,8 +304,9 @@ class InstallShTest(unittest.TestCase):
         # Act: Run the installer.
         result = self.run_install(self.manifest("file://" + missing))
 
-        # Assert: It fails cleanly and the old build is untouched.
+        # Assert: It fails cleanly with curl's reason and the old build is untouched.
         self.assert_failed_cleanly(result)
+        self.assertIn("curl: (", result.stderr)
         self.assertEqual(self.installed_marker(), OLD_MARKER)
         self.assertEqual(os.listdir(self.install_dir), ["Specula.app"])
 
@@ -334,10 +379,13 @@ class InstallShTest(unittest.TestCase):
         # Act: Run the installer.
         result = self.run_install(self.manifest("file://" + self.good_dmg))
 
-        # Assert: It installs the new build and prints the hint.
+        # Assert: It installs the new build and prints the hint between the success line and the next steps.
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.installed_marker(), NEW_MARKER)
         self.assertIn(RESTART_HINT, result.stdout)
+        hint = result.stdout.index(RESTART_HINT)
+        self.assertLess(result.stdout.index("is installed in"), hint)
+        self.assertLess(hint, result.stdout.index("Next steps:"))
 
     # Summary: The restart hint is not printed when only a specula process from another directory is running.
     def test_hint_is_not_printed_for_a_process_from_another_directory(self):

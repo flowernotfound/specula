@@ -127,7 +127,7 @@ if [ "${replaced}" = yes ]; then
   detail "Replaced the existing Specula.app"
 fi
 
-printf '\n%s\n' "${green}✔${reset} Specula ${version} is installed in ${bold}${target}${reset}"
+printf '\n%s\n' "${green}✔ Specula ${version} is installed in ${bold}${target}${reset}"
 if [ "${replaced}" = yes ] && [ "${running}" = yes ]; then
   echo "Specula is running. Restart it to use the new version."
 fi
