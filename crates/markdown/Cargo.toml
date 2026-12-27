@@ -9,4 +9,4 @@ license.workspace = true
 [dependencies]
 pulldown-cmark = { version = "0.13.6", default-features = false }
 linkify = "0.10"
-merman = { version = "=0.12.4", default-features = false, features = ["diagram-flowchart", "diagram-sequence", "diagram-class", "diagram-state", "diagram-er", "diagram-gantt", "diagram-pie", "layout-dagre", "layout-cytoscape", "svg"] }
+merman = { version = "=0.13.1", default-features = false, features = ["diagram-flowchart", "diagram-sequence", "diagram-class", "diagram-state", "diagram-er", "diagram-gantt", "diagram-pie", "layout-dagre", "layout-cytoscape", "svg"] }
