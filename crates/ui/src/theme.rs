@@ -188,6 +188,14 @@ pub struct StatusColors {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GitColors {
+    pub created: Color,
+    pub modified: Color,
+    pub deleted: Color,
+    pub conflict: Color,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Look {
     pub color: Color,
     pub bold: bool,
@@ -315,6 +323,7 @@ pub struct Theme {
     pub accent: Accents,
     pub selection: Selections,
     pub status: StatusColors,
+    pub git: GitColors,
     pub syntax: Syntax,
     pub terminal: TerminalColors,
     pub markdown: MarkdownColors,
@@ -429,6 +438,12 @@ impl Theme {
                 conflict_surface: Color::rgb(0x2e271d),
                 find_match: Color::rgb(0x4a3a22),
                 find_current: Color::rgb(0x9a5a1f),
+            },
+            git: GitColors {
+                created: STRING,
+                modified: TYPE,
+                deleted: RED,
+                conflict: Color::rgb(0xf0b44c),
             },
             syntax: Syntax {
                 keyword: KEYWORD,
@@ -559,6 +574,12 @@ impl Theme {
                 conflict_surface: Color::rgb(0xfbefd9),
                 find_match: Color::rgb(0xf6e3b0),
                 find_current: Color::rgb(0xf2b866),
+            },
+            git: GitColors {
+                created: STRING,
+                modified: Color::rgb(0x6b6b00),
+                deleted: RED,
+                conflict: Color::rgb(0x8f5a00),
             },
             syntax: Syntax {
                 keyword: KEYWORD,
@@ -1489,6 +1510,67 @@ mod tests {
             dawn.syntax.comment,
         ] {
             assert!(contrast(color, selected) >= 3.0, "{:06x}", color.hex());
+        }
+    }
+
+    // Summary: In both themes, a color channel of `git.modified` and `git.conflict` differs by 32
+    // or more.
+    #[test]
+    fn modified_and_conflict_can_be_told_apart() {
+        for theme in [Theme::DUSK, Theme::DAWN] {
+            // Act: Take the largest difference between the channels of the two colors.
+            let difference = theme
+                .git
+                .modified
+                .0
+                .to_be_bytes()
+                .into_iter()
+                .zip(theme.git.conflict.0.to_be_bytes())
+                .map(|(modified, conflict)| modified.abs_diff(conflict))
+                .max()
+                .unwrap();
+
+            // Assert: It is at least 32.
+            assert!(difference >= 32, "{difference}");
+        }
+    }
+
+    // Summary: In Dawn, `git.modified` has a contrast ratio of at least 4.5 on `surface.panel`.
+    #[test]
+    fn dawn_modified_reads_on_the_sidebar() {
+        // Act: Measure the color on the panel.
+        let ratio = contrast(Theme::DAWN.git.modified, Theme::DAWN.surface.panel);
+
+        // Assert: It is at least 4.5.
+        assert!(ratio >= 4.5, "{ratio}");
+    }
+
+    // Summary: In every theme, each git status color is the status color of its meaning,
+    // except Dawn's olive modified color, and differs from the plain text color.
+    #[test]
+    fn git_colors_follow_the_status_colors() {
+        for (theme, modified) in [
+            (Theme::DUSK, Theme::DUSK.status.warning),
+            (Theme::DAWN, Color::rgb(0x6b6b00)),
+        ] {
+            // Act: Read the four colors.
+            let git = theme.git;
+
+            // Assert: They are green, yellow, red, and the conflict color.
+            assert_eq!(
+                [git.created, git.modified, git.deleted, git.conflict],
+                [
+                    theme.status.ok,
+                    modified,
+                    theme.status.error,
+                    theme.status.conflict
+                ]
+            );
+            assert!(
+                [git.created, git.modified, git.deleted, git.conflict]
+                    .iter()
+                    .all(|color| *color != theme.text.primary)
+            );
         }
     }
 }

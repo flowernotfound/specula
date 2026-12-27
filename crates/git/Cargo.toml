@@ -1,0 +1,18 @@
+[package]
+name = "git"
+description = "Finds git and reads the status of a work tree (confines running the git command)"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[features]
+test-support = ["dep:tempfile"]
+
+[dependencies]
+log = "0.4"
+tempfile = { version = "3", optional = true }
+unicode-normalization = "0.1"
+
+[dev-dependencies]
+tempfile = "3"
