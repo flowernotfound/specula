@@ -103,9 +103,10 @@ resource "aws_lambda_function" "monitor" {
 // Summary: The loop names of `for` expressions and `dynamic` blocks lead to their collections.
 #[test]
 fn loop_names_lead_to_the_collection() {
-    // Arrange: A `for` expression over a list and a `dynamic` block over a map.
+    // Arrange: A `for` expression and two `dynamic` blocks, one of them with a renamed iterator.
     let main = r#"resource "aws_sns_topic" "news" {}
 resource "aws_s3_bucket" "covers" {}
+resource "aws_sqs_queue" "orders" {}
 locals {
   topics  = [aws_sns_topic.news]
   buckets = { covers = aws_s3_bucket.covers }
@@ -120,18 +121,26 @@ resource "aws_lambda_function" "digest" {
       arn = file_system_config.value.arn
     }
   }
+  dynamic "dead_letter_config" {
+    for_each = [aws_sqs_queue.orders]
+    iterator = queue
+    content {
+      target_arn = queue.value.arn
+    }
+  }
 }
 "#;
 
     // Act: Analyze the file.
     let result = analyze_files(&[("main.tf", main)]);
 
-    // Assert: Both collections are reached from the line that uses the loop name.
+    // Assert: Each collection is reached from the line that uses the loop name.
     assert_eq!(
         dependencies(&result),
         [
-            "aws_lambda_function.digest -> aws_s3_bucket.covers | Reference main.tf:14",
-            "aws_lambda_function.digest -> aws_sns_topic.news | Reference main.tf:9",
+            "aws_lambda_function.digest -> aws_s3_bucket.covers | Reference main.tf:15",
+            "aws_lambda_function.digest -> aws_sns_topic.news | Reference main.tf:10",
+            "aws_lambda_function.digest -> aws_sqs_queue.orders | Reference main.tf:22",
         ]
     );
 }
@@ -328,4 +337,130 @@ resource "aws_lambda_function" "shipping" {
             ]
         )
     );
+}
+
+// Summary: A key of a map made by `merge`, `tomap` or `for` leads to the references in its keys.
+#[test]
+fn keys_of_a_made_map_lead_to_their_references() {
+    let cases: &[(&str, &str, &[&str])] = &[
+        (
+            "merge",
+            r#"resource "aws_s3_bucket" "covers" {}
+resource "aws_s3_bucket" "scans" {}
+resource "aws_lambda_function" "resize" {
+  for_each = merge({ "${aws_s3_bucket.covers.id}" = 1 }, { "${aws_s3_bucket.scans.id}" = 2 })
+  handler  = each.key
+}"#,
+            &[
+                "aws_lambda_function.resize -> aws_s3_bucket.covers | Reference main.tf:5",
+                "aws_lambda_function.resize -> aws_s3_bucket.scans | Reference main.tf:5",
+            ],
+        ),
+        (
+            "tomap",
+            r#"resource "aws_s3_bucket" "covers" {}
+resource "aws_lambda_function" "resize" {
+  for_each = tomap({ "${aws_s3_bucket.covers.id}" = 1 })
+  handler  = each.key
+}"#,
+            &["aws_lambda_function.resize -> aws_s3_bucket.covers | Reference main.tf:4"],
+        ),
+        (
+            "a for expression",
+            r#"resource "aws_s3_bucket" "covers" {}
+resource "aws_lambda_function" "resize" {
+  for_each = { for size in ["small"] : aws_s3_bucket.covers.id => size }
+  handler  = each.key
+}"#,
+            &["aws_lambda_function.resize -> aws_s3_bucket.covers | Reference main.tf:4"],
+        ),
+    ];
+    for &(name, main, expected) in cases {
+        // Arrange: The file of the case.
+        let files = [("main.tf", main)];
+
+        // Act: Analyze it.
+        let result = analyze_files(&files);
+
+        // Assert: The resources in the keys are dependencies.
+        assert_eq!(dependencies(&result), expected, "{name}");
+    }
+}
+
+// Summary: A key of a collection whose keys cannot be told leads nowhere.
+#[test]
+fn unknown_keys_lead_nowhere() {
+    let stock = r#"resource "aws_dynamodb_table" "books" {}
+output "table_name" {
+  value = aws_dynamodb_table.books.name
+}
+"#;
+    let cases: &[(&str, &str)] = &[
+        (
+            "the result of another function",
+            r#"resource "aws_sqs_queue" "orders" {}
+resource "aws_lambda_function" "shipping" {
+  for_each = setunion([aws_sqs_queue.orders.arn], [])
+  handler  = each.key
+}"#,
+        ),
+        (
+            "the index of a list",
+            r#"resource "aws_sqs_queue" "orders" {}
+resource "aws_lambda_function" "shipping" {
+  handler = join(",", [for index, queue in [aws_sqs_queue.orders.arn] : index])
+}"#,
+        ),
+        (
+            "a resource",
+            r#"resource "aws_sqs_queue" "orders" {}
+resource "aws_lambda_function" "shipping" {
+  for_each = aws_sqs_queue.orders
+  handler  = each.key
+}"#,
+        ),
+        (
+            "an output of an external module",
+            r#"module "books" {
+  source = "terraform-aws-modules/dynamodb-table/aws"
+}
+resource "aws_lambda_function" "shipping" {
+  for_each = module.books.dynamodb_table_replicas
+  handler  = each.key
+}"#,
+        ),
+        (
+            "a whole local module",
+            r#"module "stock" {
+  source = "./stock"
+}
+resource "aws_lambda_function" "shipping" {
+  for_each = module.stock
+  handler  = each.key
+}"#,
+        ),
+        (
+            "a policy document",
+            r#"resource "aws_sqs_queue" "orders" {}
+data "aws_iam_policy_document" "shipping" {
+  statement {
+    resources = [aws_sqs_queue.orders.arn]
+  }
+}
+resource "aws_lambda_function" "shipping" {
+  for_each = data.aws_iam_policy_document.shipping
+  handler  = each.key
+}"#,
+        ),
+    ];
+    for &(name, main) in cases {
+        // Arrange: The file of the case and a module with a table.
+        let files = [("main.tf", main), ("stock/main.tf", stock)];
+
+        // Act: Analyze them.
+        let result = analyze_files(&files);
+
+        // Assert: Reading the key makes no dependency.
+        assert_eq!(dependencies(&result), Vec::<String>::new(), "{name}");
+    }
 }

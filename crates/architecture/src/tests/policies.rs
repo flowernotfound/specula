@@ -381,3 +381,105 @@ resource "aws_iam_role_policy" "shipping" {
         ["aws_lambda_function.shipping -> aws_sqs_queue.orders | IamPolicy main.tf:4"]
     );
 }
+
+// Summary: Statements chosen by two keys of one map are both read.
+#[test]
+fn two_keys_of_one_map_are_both_read() {
+    // Arrange: A policy that lists two statements of one local map.
+    let main = r#"resource "aws_dynamodb_table" "orders" {}
+resource "aws_dynamodb_table" "returns" {}
+locals {
+  statements = {
+    orders  = { Action = "dynamodb:PutItem", Resource = aws_dynamodb_table.orders.arn }
+    returns = { Action = "dynamodb:PutItem", Resource = aws_dynamodb_table.returns.arn }
+  }
+}
+resource "aws_lambda_function" "checkout" {
+  role = aws_iam_role.checkout.arn
+}
+resource "aws_iam_role" "checkout" {}
+resource "aws_iam_role_policy" "checkout" {
+  role   = aws_iam_role.checkout.id
+  policy = jsonencode({ Statement = [local.statements.orders, local.statements.returns] })
+}
+"#;
+
+    // Act: Analyze the file.
+    let result = analyze_files(&[("main.tf", main)]);
+
+    // Assert: Both tables are dependencies.
+    assert_eq!(
+        dependencies(&result),
+        [
+            "aws_lambda_function.checkout -> aws_dynamodb_table.orders | IamPolicy main.tf:5",
+            "aws_lambda_function.checkout -> aws_dynamodb_table.returns | IamPolicy main.tf:6",
+        ]
+    );
+}
+
+// Summary: A schedule takes dependencies from its role only while its target is unknown.
+#[test]
+fn role_of_a_schedule_counts_while_its_target_is_unknown() {
+    let cases: &[(&str, &str, &[&str])] = &[
+        (
+            "a security group is its only other dependency",
+            r#"resource "aws_scheduler_schedule" "report" {
+  target {
+    role_arn = aws_iam_role.scheduler.arn
+    ecs_parameters {
+      network_configuration {
+        security_groups = [aws_security_group.report.id]
+      }
+    }
+  }
+}
+resource "aws_iam_role" "scheduler" {}
+resource "aws_iam_role_policy" "scheduler" {
+  role   = aws_iam_role.scheduler.id
+  policy = jsonencode({ Statement = [{ Action = "sqs:SendMessage", Resource = aws_sqs_queue.reports.arn }] })
+}
+resource "aws_sqs_queue" "reports" {}
+resource "aws_security_group" "report" {}
+resource "aws_db_instance" "books" {
+  vpc_security_group_ids = [aws_security_group.books.id]
+}
+resource "aws_security_group" "books" {
+  ingress {
+    security_groups = [aws_security_group.report.id]
+  }
+}"#,
+            &[
+                "aws_scheduler_schedule.report -> aws_db_instance.books | SecurityGroup main.tf:23",
+                "aws_scheduler_schedule.report -> aws_sqs_queue.reports | IamPolicy main.tf:14",
+            ],
+        ),
+        (
+            "the ARN of the target names what it starts",
+            r#"resource "aws_scheduler_schedule" "report" {
+  target {
+    arn      = aws_lambda_function.report.arn
+    role_arn = aws_iam_role.scheduler.arn
+  }
+}
+resource "aws_iam_role" "scheduler" {}
+resource "aws_iam_role_policy" "scheduler" {
+  role = aws_iam_role.scheduler.id
+  policy = jsonencode({ Statement = [{ Action = "lambda:InvokeFunction",
+    Resource = [aws_lambda_function.report.arn, aws_lambda_function.cleanup.arn] }] })
+}
+resource "aws_lambda_function" "report" {}
+resource "aws_lambda_function" "cleanup" {}"#,
+            &["aws_scheduler_schedule.report -> aws_lambda_function.report | Reference main.tf:3"],
+        ),
+    ];
+    for &(name, main, expected) in cases {
+        // Arrange: The file of the case.
+        let files = [("main.tf", main)];
+
+        // Act: Analyze it.
+        let result = analyze_files(&files);
+
+        // Assert: The dependencies are those of the case.
+        assert_eq!(dependencies(&result), expected, "{name}");
+    }
+}

@@ -410,7 +410,7 @@ resource "aws_s3_bucket" "site" {}
 // Summary: A rule that names the security group made by an EKS cluster connects the cluster.
 #[test]
 fn security_group_of_an_eks_cluster_stands_for_the_cluster() {
-    // Arrange: A load balancer that the cluster's own security group allows.
+    // Arrange: Rules in which the cluster's own security group allows and is allowed.
     let main = r#"resource "aws_eks_cluster" "apps" {
   vpc_config {}
 }
@@ -423,15 +423,27 @@ resource "aws_security_group_rule" "from_internal" {
   security_group_id        = aws_eks_cluster.apps.vpc_config[0].cluster_security_group_id
   source_security_group_id = aws_security_group.internal.id
 }
+resource "aws_db_instance" "books" {
+  vpc_security_group_ids = [aws_security_group.books.id]
+}
+resource "aws_security_group" "books" {}
+resource "aws_security_group_rule" "from_apps" {
+  type                     = "ingress"
+  security_group_id        = aws_security_group.books.id
+  source_security_group_id = aws_eks_cluster.apps.vpc_config[0].cluster_security_group_id
+}
 "#;
 
     // Act: Analyze the file.
     let result = analyze_files(&[("main.tf", main)]);
 
-    // Assert: The load balancer points to the cluster.
+    // Assert: The load balancer points to the cluster, and the cluster to the database.
     assert_eq!(
         dependencies(&result),
-        ["aws_lb.internal -> aws_eks_cluster.apps | SecurityGroup main.tf:11"]
+        [
+            "aws_eks_cluster.apps -> aws_db_instance.books | SecurityGroup main.tf:20",
+            "aws_lb.internal -> aws_eks_cluster.apps | SecurityGroup main.tf:11",
+        ]
     );
 }
 
@@ -719,6 +731,102 @@ module "b" {
   ]
 }"#,
             "module.b -> aws_sqs_queue.a | IamPolicy main.tf:5",
+        ),
+        (
+            "an ALB target group attachment",
+            r#"resource "aws_lb" "a" {}
+resource "aws_lb_listener" "a" {
+  load_balancer_arn = aws_lb.a.arn
+  default_action {
+    target_group_arn = aws_lb_target_group.a.arn
+  }
+}
+resource "aws_lb_target_group" "a" {}
+resource "aws_instance" "b" {}
+resource "aws_alb_target_group_attachment" "b" {
+  target_group_arn = aws_lb_target_group.a.arn
+  target_id        = aws_instance.b.id
+}"#,
+            "aws_lb.a -> aws_instance.b | Routing main.tf:12",
+        ),
+        (
+            "an ALB listener",
+            r#"resource "aws_lb" "a" {}
+resource "aws_alb_listener" "a" {
+  load_balancer_arn = aws_lb.a.arn
+  default_action {
+    target_group_arn = aws_lb_target_group.a.arn
+  }
+}
+resource "aws_lb_target_group" "a" {}
+resource "aws_ecs_service" "b" {
+  load_balancer {
+    target_group_arn = aws_lb_target_group.a.arn
+  }
+}"#,
+            "aws_lb.a -> aws_ecs_service.b | Routing main.tf:11",
+        ),
+        (
+            "an ALB listener rule",
+            r#"resource "aws_lb" "a" {}
+resource "aws_lb_listener" "a" {
+  load_balancer_arn = aws_lb.a.arn
+}
+resource "aws_alb_listener_rule" "a" {
+  listener_arn = aws_lb_listener.a.arn
+  action {
+    target_group_arn = aws_lb_target_group.a.arn
+  }
+}
+resource "aws_lb_target_group" "a" {}
+resource "aws_ecs_service" "b" {
+  load_balancer {
+    target_group_arn = aws_lb_target_group.a.arn
+  }
+}"#,
+            "aws_lb.a -> aws_ecs_service.b | Routing main.tf:14",
+        ),
+        (
+            "target group ARNs of a group",
+            r#"resource "aws_lb" "a" {}
+resource "aws_lb_listener" "a" {
+  load_balancer_arn = aws_lb.a.arn
+  default_action {
+    target_group_arn = aws_lb_target_group.a.arn
+  }
+}
+resource "aws_lb_target_group" "a" {}
+resource "aws_autoscaling_group" "b" {
+  target_group_arns = [aws_lb_target_group.a.arn]
+}"#,
+            "aws_lb.a -> aws_autoscaling_group.b | Routing main.tf:10",
+        ),
+        (
+            "classic load balancers of a group",
+            r#"resource "aws_elb" "a" {}
+resource "aws_autoscaling_group" "b" {
+  load_balancers = [aws_elb.a.name]
+}"#,
+            "aws_elb.a -> aws_autoscaling_group.b | Routing main.tf:3",
+        ),
+        (
+            "an alternate target group",
+            r#"resource "aws_lb" "a" {}
+resource "aws_lb_listener" "a" {
+  load_balancer_arn = aws_lb.a.arn
+  default_action {
+    target_group_arn = aws_lb_target_group.a.arn
+  }
+}
+resource "aws_lb_target_group" "a" {}
+resource "aws_ecs_service" "b" {
+  load_balancer {
+    advanced_configuration {
+      alternate_target_group_arn = aws_lb_target_group.a.arn
+    }
+  }
+}"#,
+            "aws_lb.a -> aws_ecs_service.b | Routing main.tf:12",
         ),
     ];
     for &(name, main, expected) in cases {

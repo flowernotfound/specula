@@ -271,6 +271,35 @@ module "worker" {
     );
 }
 
+// Summary: An argument that reaches its source through 9,000 locals in a row is searched to the end.
+#[test]
+fn long_chain_of_locals_is_searched_to_the_end() {
+    // Arrange: A module argument that leads to a queue through 9,000 locals.
+    let links: String = (0..9000)
+        .map(|index| format!("  a{index} = [local.a{}]\n", index + 1))
+        .collect();
+    let main = format!(
+        r#"resource "aws_sqs_queue" "orders" {{}}
+module "worker" {{
+  source               = "terraform-aws-modules/lambda/aws"
+  event_source_mapping = local.a0
+}}
+locals {{
+{links}  a9000 = {{ event_source_arn = aws_sqs_queue.orders.arn }}
+}}
+"#
+    );
+
+    // Act: Analyze the file.
+    let result = analyze_files(&[("main.tf", &main)]);
+
+    // Assert: The queue starts the function.
+    assert_eq!(
+        dependencies(&result),
+        ["aws_sqs_queue.orders -> module.worker | Trigger main.tf:9007"]
+    );
+}
+
 // Summary: A meaningful label names a component in a module before the name of the call does.
 #[test]
 fn meaningful_label_names_the_component() {
@@ -294,5 +323,60 @@ fn meaningful_label_names_the_component() {
                 line: 2
             }
         )
+    );
+}
+
+// Summary: A target group named under a key of an argument given by name belongs to the balancer.
+#[test]
+fn target_group_in_a_named_argument_is_found() {
+    // Arrange: A load balancer module whose listeners are a local, and a service of the group.
+    let main = r#"locals {
+  listeners = { http = { forward = { target_group_arn = aws_lb_target_group.api.arn } } }
+}
+module "alb" {
+  source    = "terraform-aws-modules/alb/aws"
+  listeners = local.listeners
+}
+resource "aws_lb_target_group" "api" {}
+resource "aws_ecs_service" "api" {
+  load_balancer {
+    target_group_arn = aws_lb_target_group.api.arn
+  }
+}
+"#;
+
+    // Act: Analyze the file.
+    let result = analyze_files(&[("main.tf", main)]);
+
+    // Assert: The load balancer forwards to the service.
+    assert_eq!(
+        dependencies(&result),
+        ["module.alb -> aws_ecs_service.api | Routing main.tf:11"]
+    );
+}
+
+// Summary: An argument that names elements of itself many times is searched in bounded time.
+#[test]
+fn self_referring_argument_ends() {
+    // Arrange: A list of 1,000 references to itself and one to a queue, given to a module.
+    let elements: Vec<String> = (0..1000).map(|index| format!("local.a.x{index}")).collect();
+    let main = format!(
+        r#"resource "aws_sqs_queue" "orders" {{}}
+locals {{ a = [aws_sqs_queue.orders.arn, {}] }}
+module "worker" {{
+  source                = "terraform-aws-modules/lambda/aws"
+  environment_variables = local.a
+}}
+"#,
+        elements.join(", ")
+    );
+
+    // Act: Analyze the file.
+    let result = analyze_files(&[("main.tf", &main)]);
+
+    // Assert: The queue is found.
+    assert_eq!(
+        dependencies(&result),
+        ["module.worker -> aws_sqs_queue.orders | Reference main.tf:5"]
     );
 }

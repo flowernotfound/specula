@@ -343,33 +343,42 @@ impl<'s, 't, 'a> Search<'s, 't, 'a> {
     }
 
     fn visit(&mut self, term: &Term<'a>, found: &mut Vec<Term<'a>>) {
-        for part in resolve::select(term) {
-            self.visit_selected(&part, found);
+        let mut pending = vec![Pending::Unselected(term.clone())];
+        while let Some(next) = pending.pop() {
+            let added = pending.len();
+            match next {
+                Pending::Found(term) => found.push(term),
+                Pending::Named(term) => {
+                    if self.claim(&term) {
+                        pending.push(Pending::Unselected(term));
+                    }
+                }
+                Pending::Unselected(term) => {
+                    pending.extend(resolve::select(&term).into_iter().map(Pending::Selected));
+                }
+                Pending::Selected(term) => self.expand(&term, &mut pending),
+            }
+            pending[added..].reverse();
         }
     }
 
-    fn visit_selected(&mut self, term: &Term<'a>, found: &mut Vec<Term<'a>>) {
+    fn expand(&self, term: &Term<'a>, pending: &mut Vec<Pending<'a>>) {
+        let whole = |expression| Pending::Unselected(term.child(expression));
         match term.expression {
             Expression::Object(object) => {
                 for (key, value) in object.iter() {
                     let value = term.child(value.expr());
-                    if object_key(key).is_some_and(|key| self.keys.contains(&key)) {
-                        found.push(value);
-                    } else {
-                        self.visit(&value, found);
-                    }
+                    pending.push(
+                        if object_key(key).is_some_and(|key| self.keys.contains(&key)) {
+                            Pending::Found(value)
+                        } else {
+                            Pending::Unselected(value)
+                        },
+                    );
                 }
             }
-            Expression::Array(array) => {
-                for element in array.iter() {
-                    self.visit(&term.child(element), found);
-                }
-            }
-            Expression::FuncCall(call) => {
-                for argument in call.args.iter() {
-                    self.visit(&term.child(argument), found);
-                }
-            }
+            Expression::Array(array) => pending.extend(array.iter().map(whole)),
+            Expression::FuncCall(call) => pending.extend(call.args.iter().map(whole)),
             Expression::ForExpr(for_expr) => {
                 let intro = &for_expr.intro;
                 let scope = term.scope.looping(
@@ -377,36 +386,44 @@ impl<'s, 't, 'a> Search<'s, 't, 'a> {
                     intro.value_var.value().as_str(),
                     &intro.collection_expr,
                 );
-                let value = Term {
+                pending.push(Pending::Unselected(Term {
                     scope,
                     ..term.child(&for_expr.value_expr)
-                };
-                self.visit(&value, found);
+                }));
             }
-            Expression::Variable(_) => self.follow(term, found),
+            Expression::Variable(_) => self.follow(term, pending),
             _ => {}
         }
     }
 
-    fn follow(&mut self, term: &Term<'a>, found: &mut Vec<Term<'a>>) {
+    fn follow(&self, term: &Term<'a>, pending: &mut Vec<Pending<'a>>) {
         let Some(resolver) = self.resolver else {
             return;
         };
         for site in resolve::sites(term) {
-            let Step::Follow(terms) = resolver.step(&site) else {
-                continue;
-            };
-            for term in terms {
-                let visit = (
-                    term.scope.instance,
-                    std::ptr::from_ref(term.expression),
-                    term.path.clone(),
-                );
-                if self.sites < MAX_SITES && self.followed.insert(visit) {
-                    self.sites += resolve::sites(&term).len();
-                    self.visit(&term, found);
-                }
+            if let Step::Follow(terms) = resolver.step(&site) {
+                pending.extend(terms.into_iter().map(Pending::Named));
             }
         }
     }
+
+    fn claim(&mut self, term: &Term<'a>) -> bool {
+        let visit = (
+            term.scope.instance,
+            std::ptr::from_ref(term.expression),
+            term.path.clone(),
+        );
+        let claimed = self.sites < MAX_SITES && self.followed.insert(visit);
+        if claimed {
+            self.sites += resolve::sites(term).len();
+        }
+        claimed
+    }
+}
+
+enum Pending<'a> {
+    Found(Term<'a>),
+    Named(Term<'a>),
+    Unselected(Term<'a>),
+    Selected(Term<'a>),
 }
