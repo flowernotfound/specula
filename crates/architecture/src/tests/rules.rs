@@ -407,6 +407,65 @@ resource "aws_s3_bucket" "site" {}
     );
 }
 
+// Summary: A load balancer with a routing dependency gains none from its security groups alone.
+#[test]
+fn security_groups_add_only_evidence_to_a_routing_balancer() {
+    // Arrange: A balancer that routes to one of two functions, and one that only receives routing.
+    let main = r#"resource "aws_security_group" "web" {}
+resource "aws_security_group" "app" {
+  ingress {
+    security_groups = [aws_security_group.web.id]
+  }
+}
+resource "aws_lb" "store" {
+  security_groups = [aws_security_group.web.id]
+}
+resource "aws_lb_listener" "store" {
+  load_balancer_arn = aws_lb.store.arn
+  default_action {
+    target_group_arn = aws_lb_target_group.api.arn
+  }
+}
+resource "aws_lb_target_group" "api" {}
+resource "aws_lambda_function" "api" {
+  vpc_config {
+    security_group_ids = [aws_security_group.app.id]
+  }
+}
+resource "aws_lb_target_group_attachment" "api" {
+  target_group_arn = aws_lb_target_group.api.arn
+  target_id        = aws_lambda_function.api.arn
+}
+resource "aws_lambda_function" "batch" {
+  vpc_config {
+    security_group_ids = [aws_security_group.app.id]
+  }
+}
+resource "aws_lb" "internal" {
+  security_groups = [aws_security_group.web.id]
+}
+resource "aws_apigatewayv2_api" "public" {}
+resource "aws_apigatewayv2_integration" "internal" {
+  api_id          = aws_apigatewayv2_api.public.id
+  integration_uri = aws_lb.internal.arn
+}
+"#;
+
+    // Act: Analyze the file.
+    let result = analyze_files(&[("main.tf", main)]);
+
+    // Assert: Only the balancer without targets reaches both functions through the groups.
+    assert_eq!(
+        dependencies(&result),
+        [
+            "aws_apigatewayv2_api.public -> aws_lb.internal | Routing main.tf:37",
+            "aws_lb.internal -> aws_lambda_function.api | SecurityGroup main.tf:4",
+            "aws_lb.internal -> aws_lambda_function.batch | SecurityGroup main.tf:4",
+            "aws_lb.store -> aws_lambda_function.api | SecurityGroup main.tf:4, Routing main.tf:24",
+        ]
+    );
+}
+
 // Summary: A rule that names the security group made by an EKS cluster connects the cluster.
 #[test]
 fn security_group_of_an_eks_cluster_stands_for_the_cluster() {

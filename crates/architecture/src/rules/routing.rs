@@ -98,7 +98,7 @@ fn is_target_group(graph: &Graph, node: NodeId) -> bool {
     )
 }
 
-fn is_balancer(graph: &Graph, node: NodeId) -> bool {
+pub(super) fn is_balancer(graph: &Graph, node: NodeId) -> bool {
     matches!(graph.component_class(node), Some((Kind::LoadBalancer, _)))
 }
 

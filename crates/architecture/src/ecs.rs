@@ -232,7 +232,9 @@ fn define(
 
 fn display_name(written: &str) -> String {
     template::without_actions(written)
-        .trim_matches(|character: char| character.is_whitespace() || "-_/".contains(character))
+        .trim_matches(|character: char| {
+            character.is_whitespace() || template::NAME_SEPARATORS.contains(&character)
+        })
         .to_string()
 }
 

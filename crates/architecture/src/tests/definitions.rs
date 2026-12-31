@@ -141,6 +141,80 @@ fn the_name_is_the_first_that_is_left_after_templates() {
     }
 }
 
+// Summary: Equal separators around a removed template become one, and written ones are kept.
+#[test]
+fn separators_around_a_template_are_joined() {
+    let cases = [
+        ("shop-{{ must_env `ENV` }}-app", "shop-app"),
+        ("shop_{{ env `E` }}_app", "shop_app"),
+        ("shop/{{ env `E` }}/app", "shop/app"),
+        ("shop-{{ env `E` }}{{ env `F` }}-app", "shop-app"),
+        ("shop-{{ env `E` }}-{{ env `F` }}-app", "shop-app"),
+        ("shop-{{ env `E` }}_app", "shop-_app"),
+        ("shop-{{ env `E` }}app", "shop-app"),
+        ("shop--app-{{ env `E` }}", "shop--app"),
+        ("shop--app", "shop--app"),
+    ];
+    for (service, expected) in cases {
+        // Arrange: A configuration with this service.
+        let configuration = format!("service: '{service}'\ntask_definition: task-def.json\n");
+
+        // Act: Analyze it.
+        let found = names(&[("ecspresso.yml", &configuration), ("task-def.json", TASK)]);
+
+        // Assert: The name is that of the case.
+        assert_eq!(found[0].1, expected, "{service}");
+    }
+}
+
+// Summary: Actions that write nothing leave a readable definition outside quotes.
+#[test]
+fn actions_without_output_are_blanked() {
+    let cases = [
+        ("a declaration", "{{ $cpu := 256 }}"),
+        ("a declaration without spaces", "{{- $cpu:=256 -}}"),
+        ("an assignment", "{{ $cpu = 512 }}"),
+        ("a definition", "{{ define \"a\" }}{{ end }}"),
+        (
+            "break and continue",
+            "{{ range 1 }}{{ break }}{{ continue }}{{ end }}",
+        ),
+    ];
+    for (name, actions) in cases {
+        // Arrange: A task definition with the actions before its first key.
+        let task = format!("{{\n{actions}\n\"containerDefinitions\": []}}");
+
+        // Act: Analyze it.
+        let result = analyze_files(&[("task-def.json", &task)]);
+
+        // Assert: The component is returned without a problem.
+        assert_eq!(components(&result), ["task-def.json"], "{name}");
+        assert_eq!(result.problems, [], "{name}");
+    }
+}
+
+// Summary: Actions that write a value stand as a value outside quotes.
+#[test]
+fn actions_with_output_are_values() {
+    let cases = [
+        ("a variable", "{{ $cpu }}"),
+        ("a comparison of a variable", "{{ eq $cpu \"a=b\" }}"),
+        ("a template", "{{ template \"a\" }}"),
+        ("a block", "{{ block \"a\" . }}{{ end }}"),
+    ];
+    for (name, action) in cases {
+        // Arrange: A task definition whose value is the action.
+        let task = format!("{{\"cpu\": {action}, \"containerDefinitions\": []}}");
+
+        // Act: Analyze it.
+        let result = analyze_files(&[("task-def.json", &task)]);
+
+        // Assert: The component is returned without a problem.
+        assert_eq!(components(&result), ["task-def.json"], "{name}");
+        assert_eq!(result.problems, [], "{name}");
+    }
+}
+
 // Summary: Files that are not task definitions give neither components nor problems.
 #[test]
 fn other_files_with_such_names_are_left_alone() {

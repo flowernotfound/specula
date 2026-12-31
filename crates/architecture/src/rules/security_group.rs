@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap};
 
-use super::{Graph, Search};
+use super::{Graph, Search, routing};
 use crate::catalog::ModuleClass;
 use crate::model::{Kind, Location, Rule};
 use crate::tree::NodeId;
@@ -46,7 +46,16 @@ pub(super) fn find(graph: &mut Graph) {
             continue;
         };
         for &sender in senders {
+            let routed = if routing::is_balancer(graph, sender) {
+                routed_targets(graph, sender)
+            } else {
+                BTreeSet::new()
+            };
             for &receiver in receivers {
+                // A load balancer sends only to the targets that are registered with it.
+                if !routed.is_empty() && !routed.contains(&receiver) {
+                    continue;
+                }
                 if !accepts_connections(graph, receiver) {
                     continue;
                 }
@@ -54,6 +63,17 @@ pub(super) fn find(graph: &mut Graph) {
             }
         }
     }
+}
+
+fn routed_targets(graph: &Graph, balancer: NodeId) -> BTreeSet<NodeId> {
+    graph
+        .edges
+        .iter()
+        .filter(|((from, _), evidence)| {
+            *from == balancer && evidence.iter().any(|found| found.rule == Rule::Routing)
+        })
+        .map(|((_, to), _)| *to)
+        .collect()
 }
 
 /// A schedule or a workflow passes its security groups to the tasks that it starts.

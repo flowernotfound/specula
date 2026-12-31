@@ -8,6 +8,8 @@ use crate::tfstate;
 /// The first code point of the private use planes. Action `n` is replaced with this plus `n`.
 const FIRST_PLACEHOLDER: u32 = 0xF0000;
 
+pub(crate) const NAME_SEPARATORS: [char; 3] = ['-', '_', '/'];
+
 pub(crate) struct Reference {
     /// 1-based.
     pub(crate) line: usize,
@@ -40,7 +42,7 @@ impl Templated {
             text.push_str(before);
             line += before.matches('\n').count();
             let inner = action[2..length - 2].trim_matches('-').trim();
-            let placeholder = if is_control(inner) {
+            let placeholder = if writes_nothing(inner) {
                 ' '
             } else {
                 u32::try_from(actions.len())
@@ -101,12 +103,24 @@ impl Templated {
     }
 }
 
-/// `scalar` without the places of its actions.
+/// `scalar` without the places of its actions. Where the same separator stands on both sides of
+/// a removed place, one is kept.
 pub(crate) fn without_actions(scalar: &str) -> String {
-    scalar
-        .chars()
-        .filter(|&character| action_index(character).is_none())
-        .collect()
+    let mut kept = String::new();
+    let mut is_after_action = false;
+    for character in scalar.chars() {
+        if action_index(character).is_some() {
+            is_after_action = true;
+            continue;
+        }
+        let is_repeated =
+            is_after_action && NAME_SEPARATORS.contains(&character) && kept.ends_with(character);
+        is_after_action = false;
+        if !is_repeated {
+            kept.push(character);
+        }
+    }
+    kept
 }
 
 fn action_index(character: char) -> Option<usize> {
@@ -142,13 +156,23 @@ fn action_length(text: &str) -> Option<usize> {
     None
 }
 
-/// Whether the action writes nothing where it stands.
-fn is_control(inner: &str) -> bool {
+fn writes_nothing(inner: &str) -> bool {
     inner.starts_with("/*")
+        || sets_variable(inner)
         || matches!(
             inner.split_whitespace().next(),
-            Some("if" | "else" | "end" | "range" | "with")
+            Some("if" | "else" | "end" | "range" | "break" | "continue" | "with" | "define")
         )
+}
+
+/// Whether the action is `$x := …` or `$x = …`.
+fn sets_variable(inner: &str) -> bool {
+    inner.strip_prefix('$').is_some_and(|variable| {
+        let after_name = variable
+            .trim_start_matches(|character: char| character.is_alphanumeric() || character == '_')
+            .trim_start();
+        after_name.starts_with(":=") || after_name.starts_with('=')
+    })
 }
 
 enum Token {
