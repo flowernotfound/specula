@@ -32,7 +32,8 @@ impl File {
         })
     }
 
-    /// `text` is HCL that was written from the file at `path`, one origin for each of its lines.
+    /// `text` is HCL that was written from the task definition at `path` and its service
+    /// definition, one origin for each of its lines.
     pub(crate) fn generated(
         path: &Path,
         text: &str,

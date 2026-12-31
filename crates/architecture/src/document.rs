@@ -51,20 +51,31 @@ pub(crate) struct SyntaxError {
 }
 
 enum Open {
-    /// The key is `None` until it is read, and `Some(None)` when it is not a scalar.
-    Mapping(Vec<(String, Node)>, Option<Option<String>>),
+    Mapping(Vec<(String, Node)>, Key),
     Sequence(Vec<Node>),
 }
 
-/// The first document of `text`, or `None` when it has no document.
+/// The key of the entry that a mapping reads next.
+enum Key {
+    Unread,
+    Scalar(String),
+    NotScalar,
+}
+
+/// The first document of `text`, or `None` when it has no document. A syntax error anywhere in
+/// `text` is returned.
 pub(crate) fn parse(text: &str) -> Result<Option<Node>, SyntaxError> {
     let text = without_surrogate_escapes(text);
     let mut open: Vec<(usize, Open)> = Vec::new();
+    let mut first = None;
     for item in Parser::new_from_str(&text) {
         let (event, span) = item.map_err(|error| SyntaxError {
             line: error.marker().line(),
             message: error.info().to_string(),
         })?;
+        if first.is_some() {
+            continue;
+        }
         let line = span.start.line();
         let node = match event {
             Event::MappingStart(..) | Event::SequenceStart(..) => {
@@ -75,7 +86,7 @@ pub(crate) fn parse(text: &str) -> Result<Option<Node>, SyntaxError> {
                     });
                 }
                 let started = match event {
-                    Event::MappingStart(..) => Open::Mapping(Vec::new(), None),
+                    Event::MappingStart(..) => Open::Mapping(Vec::new(), Key::Unread),
                     _ => Open::Sequence(Vec::new()),
                 };
                 open.push((line, started));
@@ -108,25 +119,25 @@ pub(crate) fn parse(text: &str) -> Result<Option<Node>, SyntaxError> {
             _ => continue,
         };
         match open.last_mut() {
-            None => return Ok(Some(node)),
+            None => first = Some(node),
             Some((_, Open::Sequence(items))) => items.push(node),
-            Some((_, Open::Mapping(entries, key))) => match key.take() {
-                None => {
-                    *key = Some(match node.value {
-                        Value::Scalar(text) => Some(text),
-                        _ => None,
-                    });
+            Some((_, Open::Mapping(entries, key))) => match std::mem::replace(key, Key::Unread) {
+                Key::Unread => {
+                    *key = match node.value {
+                        Value::Scalar(text) => Key::Scalar(text),
+                        _ => Key::NotScalar,
+                    };
                 }
-                Some(Some(key)) => entries.push((key, node)),
-                Some(None) => {}
+                Key::Scalar(key) => entries.push((key, node)),
+                Key::NotScalar => {}
             },
         }
     }
-    Ok(None)
+    Ok(first)
 }
 
-/// YAML rejects the `\uD800` to `\uDFFF` escapes, with which JSON writes characters above U+FFFF.
-/// Each one is replaced with as many letters, so that no line or column moves.
+/// saphyr-parser rejects the `\uD800` to `\uDFFF` escapes, with which JSON writes characters above
+/// U+FFFF.
 fn without_surrogate_escapes(text: &str) -> String {
     let mut bytes = text.as_bytes().to_vec();
     let mut index = 0;

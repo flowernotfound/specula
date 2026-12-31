@@ -15,7 +15,7 @@ pub(crate) fn address(text: &str, formatted: bool) -> Option<Vec<Segment>> {
     let mut segments = Vec::new();
     loop {
         if let Some(after) = rest.strip_prefix('[') {
-            let (index, after) = index(after)?;
+            let (index, after) = split_index(after)?;
             let is_format = formatted && index.contains('%');
             segments.push(Segment::Index((!is_format).then(|| index.to_string())));
             rest = after;
@@ -38,8 +38,7 @@ pub(crate) fn address(text: &str, formatted: bool) -> Option<Vec<Segment>> {
     }
 }
 
-/// The key between the brackets and what follows the closing one.
-fn index(text: &str) -> Option<(&str, &str)> {
+fn split_index(text: &str) -> Option<(&str, &str)> {
     if let Some(quoted) = text.strip_prefix('"') {
         let (key, after) = quoted.split_once('"')?;
         Some((key, after.strip_prefix(']')?))
@@ -59,8 +58,8 @@ pub(crate) enum Target<'a, 'p> {
     Missing,
 }
 
-/// Finds what `path` names, starting at the root module of `tree`. Data sources are not followed,
-/// and an address inside an external module stands for the module.
+/// Finds what `path` names, starting at the root module of `tree`. A data source gives `Missing`,
+/// and an address inside an external module gives the node of that module.
 pub(crate) fn find<'a, 'p>(tree: &Tree<'a>, mut path: &'p [Segment]) -> Target<'a, 'p> {
     let mut instance = 0;
     while let [Segment::Attribute(keyword), name, rest @ ..] = path

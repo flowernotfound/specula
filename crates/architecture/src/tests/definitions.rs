@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use super::{analyze_files, components, dependencies};
-use crate::{Location, Problem, is_source};
+use crate::{Kind, Location, Problem, is_source};
 
 fn location(path: &str, line: usize) -> Location {
     Location {
@@ -79,8 +79,9 @@ fn configurations_and_lone_task_definitions_are_components() {
 // Summary: A component is a container of Amazon ECS at the mapping that holds the containers.
 #[test]
 fn a_component_points_at_the_task_definition() {
-    // Arrange: A configuration whose task definition is wrapped in taskDefinition.
-    let task = "{\n  \"taskDefinition\":\n  {\n    \"containerDefinitions\": []\n  }\n}\n";
+    // Arrange: A task definition wrapped in taskDefinition, after an action over two lines.
+    let task =
+        "{\n\"cpu\": \"{{ env\n`CPU`\n}}\",\n\"taskDefinition\":\n{\"containerDefinitions\": []}}";
     let files = [
         ("api/ecspresso.yml", "task_definition: task-def.json\n"),
         ("api/task-def.json", task),
@@ -89,9 +90,12 @@ fn a_component_points_at_the_task_definition() {
     // Act: Analyze them.
     let result = analyze_files(&files);
 
-    // Assert: The location is the line of the inner mapping, and the root is the directory.
+    // Assert: The location is line 6 (1-based), that of the inner mapping.
     let component = &result.diagrams[0].components[0];
-    assert_eq!(component.location, location("api/task-def.json", 3));
+    assert_eq!(component.location, location("api/task-def.json", 6));
+
+    // Assert: The component is a container of Amazon ECS whose root is the directory.
+    assert_eq!(component.kind, Kind::Container);
     assert_eq!(component.root, PathBuf::from("api"));
     assert_eq!(component.service, "Amazon ECS");
 }
@@ -171,18 +175,22 @@ fn separators_around_a_template_are_joined() {
 #[test]
 fn actions_without_output_are_blanked() {
     let cases = [
-        ("a declaration", "{{ $cpu := 256 }}"),
-        ("a declaration without spaces", "{{- $cpu:=256 -}}"),
-        ("an assignment", "{{ $cpu = 512 }}"),
-        ("a definition", "{{ define \"a\" }}{{ end }}"),
+        ("a declaration", "{{ $cpu := 256 }}", ""),
+        ("a declaration without spaces", "{{- $cpu:=256 -}}", ""),
+        ("an assignment", "{{ $cpu = 512 }}", ""),
+        ("a definition", "{{ define \"a\" }}{{ end }}", ""),
         (
             "break and continue",
             "{{ range 1 }}{{ break }}{{ continue }}{{ end }}",
+            "",
         ),
+        ("a condition", "{{ if true }}", "{{ end }}"),
+        ("the other branch", "{{ if false }}{{ else }}", "{{ end }}"),
+        ("a with block", "{{ with 1 }}", "{{ end }}"),
     ];
-    for (name, actions) in cases {
-        // Arrange: A task definition with the actions before its first key.
-        let task = format!("{{\n{actions}\n\"containerDefinitions\": []}}");
+    for (name, before, after) in cases {
+        // Arrange: A task definition with the actions around its containers.
+        let task = format!("{{\n{before}\n\"containerDefinitions\": []\n{after}}}");
 
         // Act: Analyze it.
         let result = analyze_files(&[("task-def.json", &task)]);
@@ -198,6 +206,7 @@ fn actions_without_output_are_blanked() {
 fn actions_with_output_are_values() {
     let cases = [
         ("a variable", "{{ $cpu }}"),
+        ("a variable in a list", "[{{ $cpu }}, 1]"),
         ("a comparison of a variable", "{{ eq $cpu \"a=b\" }}"),
         ("a template", "{{ template \"a\" }}"),
         ("a block", "{{ block \"a\" . }}{{ end }}"),
@@ -218,7 +227,7 @@ fn actions_with_output_are_values() {
 // Summary: Files that are not task definitions give neither components nor problems.
 #[test]
 fn other_files_with_such_names_are_left_alone() {
-    // Arrange: A list for templatefile, a schema and a workflow.
+    // Arrange: Lists for templatefile, a schema, a workflow, an empty and a downloaded file.
     let files = [
         ("taskdef/containers.json", "  [\n  {\"cpu\": ${cpu}}\n]\n"),
         (
@@ -230,6 +239,8 @@ fn other_files_with_such_names_are_left_alone() {
             "on: push\njobs:\n  deploy:\n    if: ${{ github.ref }}\n",
         ),
         ("empty/task-def.json", ""),
+        ("taskdef/marked.json", "\u{feff}[\n {\"cpu\": ${cpu}}\n]\n"),
+        (".terraform/modules/x/task-def.json", TASK),
     ];
 
     // Act: Analyze them.
@@ -243,7 +254,7 @@ fn other_files_with_such_names_are_left_alone() {
 // Summary: A syntax error and a definition that is not among the sources are reported.
 #[test]
 fn unreadable_definitions_are_problems() {
-    // Arrange: Missing definitions of three forms and a broken task definition.
+    // Arrange: Four missing definitions and a broken task definition.
     let configuration = "task_definition: ecs-task-def.jsonnet\nexpress_definition: express.json\n";
     let templated = "task_definition: task-def-{{ must_env `E` }}.json\n";
     let files = [
@@ -305,16 +316,23 @@ fn deep_nesting_is_a_syntax_error() {
             .join()
             .unwrap();
 
-        // Assert: The case gives a component or a problem.
+        // Assert: The case gives a component or a syntax error.
         assert_eq!(components(&result).len(), expected_components, "{levels}");
         assert_eq!(result.problems.len(), expected_problems, "{levels}");
+        assert!(
+            result
+                .problems
+                .iter()
+                .all(|problem| matches!(problem, Problem::Syntax { .. })),
+            "{levels}"
+        );
     }
 }
 
 // Summary: Aliases that would expand to billions of values are not expanded.
 #[test]
 fn aliases_are_not_expanded() {
-    // Arrange: Twelve lists, each with ten aliases of the one before.
+    // Arrange: A list, and eleven lists that each hold ten aliases of the one before.
     let mut task = "a0: &a0 [x, x, x, x, x, x, x, x, x, x]\n".to_string();
     for level in 1..12 {
         let aliases = vec![format!("*a{}", level - 1); 10].join(", ");
@@ -328,4 +346,68 @@ fn aliases_are_not_expanded() {
     // Assert: The component is returned without dependencies.
     assert_eq!(components(&result), ["task-def.yml"]);
     assert_eq!(dependencies(&result), [""; 0]);
+}
+
+// Summary: A syntax error after the first document is reported, and later documents are not read.
+#[test]
+fn only_syntax_errors_are_read_after_the_first_document() {
+    // Arrange: A second value without a marker, and documents after a marker.
+    let files = [
+        ("a/task-def.json", "{\"containerDefinitions\": []}\n{}\n"),
+        (
+            "b/task-def.yml",
+            "containerDefinitions: []\n---\ncontainerDefinitions: []\n",
+        ),
+        (
+            "c/task-def.yml",
+            "family: x\n---\ncontainerDefinitions: []\n",
+        ),
+        ("d/task-def.yml", "containerDefinitions: []\n---\n}\n"),
+    ];
+
+    // Act: Analyze them.
+    let result = analyze_files(&files);
+
+    // Assert: Only the file whose one readable first document holds containers is a component.
+    assert_eq!(components(&result), ["b:task-def.yml"]);
+
+    // Assert: The problems are syntax errors at lines 2 and 3 (1-based).
+    let found: Vec<Option<&Location>> = result
+        .problems
+        .iter()
+        .map(|problem| match problem {
+            Problem::Syntax { location, .. } => Some(location),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        found,
+        [
+            Some(&location("a/task-def.json", 2)),
+            Some(&location("d/task-def.yml", 3)),
+        ]
+    );
+}
+
+// Summary: A service definition that is not among the sources is reported.
+#[test]
+fn a_missing_service_definition_is_a_problem() {
+    // Arrange: A configuration whose service definition has a name that is not read.
+    let configuration = "task_definition: task-def.json\nservice_definition: service.json\n";
+    let files = [("ecspresso.yml", configuration), ("task-def.json", TASK)];
+
+    // Act: Analyze them.
+    let result = analyze_files(&files);
+
+    // Assert: The component is returned.
+    assert_eq!(components(&result), ["ecspresso.yml"]);
+
+    // Assert: The problem points at the line of the service definition.
+    assert_eq!(
+        result.problems,
+        [Problem::MissingDefinition {
+            location: location("ecspresso.yml", 2),
+            path: "service.json".to_string(),
+        }]
+    );
 }

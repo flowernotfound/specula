@@ -18,7 +18,8 @@ pub struct Architecture {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diagram {
-    /// `None` holds the roots and task definitions whose path names no environment.
+    /// `None` holds the roots whose path names no environment. A task definition whose path names
+    /// none joins each environment that has its addresses, and is here only when there is none.
     pub environment: Option<String>,
     pub components: Vec<Component>,
     pub dependencies: Vec<Dependency>,
@@ -59,7 +60,7 @@ pub struct Component {
     pub kind: Kind,
     pub service: &'static str,
     /// The directory in which Terraform runs, empty for the repository root. For a task definition
-    /// that no Terraform root has the addresses of, the directory of its ID.
+    /// that is analyzed with no Terraform root, the directory of its ID.
     pub root: PathBuf,
     pub location: Location,
 }
@@ -124,8 +125,9 @@ pub enum Problem {
     Syntax { location: Location, message: String },
     /// A module call that is not expanded.
     UnresolvedModule { location: Location, source: String },
-    /// A `task_definition` or `express_definition` of an ecspresso configuration that names no
-    /// source file. `path` is as written.
+    /// A `task_definition`, `service_definition` or `express_definition` of an ecspresso
+    /// configuration that names no source file. `path` is as written, except that an action that
+    /// writes nothing is spaces.
     MissingDefinition { location: Location, path: String },
     /// A resource type that is not in the table of types.
     UnsupportedResource {

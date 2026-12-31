@@ -1,4 +1,6 @@
-use super::{analyze_files, dependencies};
+use super::{analyze_files, components, dependencies};
+use crate::document;
+use crate::template::Templated;
 
 const TERRAFORM: &str = r#"resource "aws_sqs_queue" "jobs" {}
 resource "aws_dynamodb_table" "orders" {}
@@ -34,8 +36,6 @@ output "target_group_arn" { value = aws_lb_target_group.api.arn }
 output "app_sg_id" { value = aws_security_group.app.id }
 "#;
 
-/// The dependencies that a configuration with these two definitions gives beside `TERRAFORM`,
-/// without those inside Terraform.
 fn found(task: &str, service: &str) -> Vec<String> {
     let configuration = "task_definition: task-def.json\nservice_definition: service-def.json\n";
     let result = analyze_files(&[
@@ -124,7 +124,7 @@ fn the_log_configuration_is_not_looked_at() {
 // Summary: The evidence is at the line of the address, also after a template of several lines.
 #[test]
 fn evidence_is_at_the_line_of_the_address() {
-    // Arrange: A template over three lines before two references in one value.
+    // Arrange: A template over three lines before three references in two values.
     let task = r#"{
   "cpu": "{{ env
     `CPU`
@@ -163,7 +163,7 @@ module "remote" {
   source = "terraform-aws-modules/sqs/aws"
 }
 resource "aws_sqs_queue" "jobs" {}
-data "aws_ssm_parameter" "secret" {}
+data "aws_sqs_queue" "jobs" {}
 locals {
   queues = { orders = aws_sqs_queue.jobs.arn }
 }
@@ -210,7 +210,11 @@ fn addresses_are_followed() {
             "module.remote.aws_sqs_queue.this[0].arn",
             "module.remote",
         ),
-        ("a data source", "data.aws_ssm_parameter.secret.arn", ""),
+        (
+            "a data source with the name of a resource",
+            "data.aws_sqs_queue.jobs.arn",
+            "",
+        ),
         ("an unknown output", "output.nothing", ""),
     ];
     for (name, address, target) in cases {
@@ -301,55 +305,249 @@ output "queues" { value = { orders = aws_sqs_queue.jobs.url } }"#,
     }
 }
 
-// Summary: A format verb outside an index leaves the address unread.
+// Summary: An index of an address selects one element of a map.
 #[test]
-fn a_format_outside_an_index_is_not_resolved() {
-    // Arrange: An output name that is formatted.
-    let task = r#"{"containerDefinitions": ["{{ tfstatef `output.%s` `queue_url` }}"]}"#;
+fn an_index_selects_one_element() {
+    const MAPS: &str = r#"resource "aws_sqs_queue" "jobs" {}
+resource "aws_s3_bucket" "files" {}
+output "queues" { value = { orders = aws_sqs_queue.jobs.url, files = aws_s3_bucket.files.arn } }
+output "details" { value = { orders = { url = aws_sqs_queue.jobs.url, arn = aws_s3_bucket.files.arn } } }"#;
+    let cases = [
+        (
+            "a key of tfstate",
+            "{{ tfstate `output.queues['orders']` }}",
+        ),
+        (
+            "a key of tfstatef",
+            "{{ tfstatef `output.queues['orders']` }}",
+        ),
+        (
+            "a formatted key before an attribute",
+            "{{ tfstatef `output.details['%s'].url` `orders` }}",
+        ),
+    ];
+    for (name, action) in cases {
+        // Arrange: A task definition with the action.
+        let task = format!(r#"{{"containerDefinitions": ["{action}"]}}"#);
+
+        // Act: Analyze it.
+        let result = analyze_files(&[("main.tf", MAPS), ("task-def.json", &task)]);
+
+        // Assert: Only the queue is found.
+        assert_eq!(
+            dependencies(&result),
+            ["task-def.json -> aws_sqs_queue.jobs | Reference task-def.json:1"],
+            "{name}"
+        );
+    }
+}
+
+// Summary: A format verb outside an index and a call in a comment give no dependency.
+#[test]
+fn unreadable_and_commented_calls_give_nothing() {
+    let cases = [
+        (
+            "a formatted output name",
+            "{{ tfstatef `output.%s` `queue_url` }}",
+        ),
+        (
+            "a formatted attribute",
+            "{{ tfstatef `aws_sqs_queue.jobs.%s` `arn` }}",
+        ),
+        (
+            "a call in a comment",
+            "x{{/* tfstate \"output.queue_url\" */}}",
+        ),
+    ];
+    for (name, value) in cases {
+        // Arrange: A task definition with the value.
+        let task = format!(r#"{{"containerDefinitions": ["{value}"]}}"#);
+
+        // Act: Analyze the task definition.
+        let found = found(&task, "{}");
+
+        // Assert: There is no dependency.
+        assert_eq!(found, [""; 0], "{name}");
+    }
+}
+
+// Summary: A reference in a block of text is at its own line.
+#[test]
+fn evidence_in_a_block_of_text_is_at_its_line() {
+    // Arrange: A block whose second line has the reference.
+    let task = "containerDefinitions:\n  - image: |\n      first\n      {{ tfstate `output.queue_url` }}\n";
+
+    // Act: Analyze the task definition.
+    let result = analyze_files(&[("main.tf", TERRAFORM), ("task-def.yml", task)]);
+    let found: Vec<String> = dependencies(&result)
+        .into_iter()
+        .filter(|dependency| dependency.starts_with("task-def.yml"))
+        .collect();
+
+    // Assert: The evidence is at line 4 (1-based).
+    assert_eq!(
+        found,
+        ["task-def.yml -> aws_sqs_queue.jobs | Reference task-def.yml:4"]
+    );
+}
+
+// Summary: A value under a key with quotes and HCL template marks keeps its reference.
+#[test]
+fn a_key_with_marks_of_hcl_keeps_its_reference() {
+    // Arrange: A label whose key has a quote, a backslash, an interpolation and a directive.
+    let task = r#"{"containerDefinitions": [{"dockerLabels":
+  {"a\"b\\ ${c} %{d}": "{{ tfstate `output.queue_url` }}"}}]}"#;
 
     // Act: Analyze the task definition.
     let found = found(task, "{}");
 
-    // Assert: There is no dependency.
-    assert_eq!(found, [""; 0]);
-}
-
-// Summary: A reference below the levels that are written as HCL is still found.
-#[test]
-fn deeply_placed_references_are_found() {
-    // Arrange: A reference inside 50 lists.
-    let task = format!(
-        "{{\"containerDefinitions\": {}\"{{{{ tfstate `output.queue_url` }}}}\"{}}}",
-        "[".repeat(50),
-        "]".repeat(50)
-    );
-
-    // Act: Analyze the task definition.
-    let found = found(&task, "{}");
-
     // Assert: The queue is found.
     assert_eq!(
         found,
-        ["ecs:ecspresso.yml -> aws_sqs_queue.jobs | Reference ecs/task-def.json:1"]
+        ["ecs:ecspresso.yml -> aws_sqs_queue.jobs | Reference ecs/task-def.json:2"]
     );
+}
+
+// Summary: References at the deepest level that is read are still found.
+#[test]
+fn deeply_placed_references_are_found() {
+    let cases = [
+        ("one reference", "{{ tfstate `output.queue_url` }}"),
+        (
+            "two references in one value",
+            "{{ tfstate `output.queue_url` }}{{ tfstate `output.queue_url` }}",
+        ),
+    ];
+    for (name, value) in cases {
+        // Arrange: A value inside 63 lists, which makes 64 levels of nesting.
+        let task = format!(
+            "{{\"containerDefinitions\": {}\"{value}\"{}}}",
+            "[".repeat(63),
+            "]".repeat(63)
+        );
+
+        // Act: Analyze the task definition.
+        let found = found(&task, "{}");
+
+        // Assert: The queue is found.
+        assert_eq!(
+            found,
+            ["ecs:ecspresso.yml -> aws_sqs_queue.jobs | Reference ecs/task-def.json:1"],
+            "{name}"
+        );
+    }
 }
 
 // Summary: Terraform cannot name a definition as if it were one of its resources.
 #[test]
 fn definitions_have_no_terraform_name() {
-    // Arrange: A function that names the resource type and label of the converted body.
-    let terraform = r#"resource "aws_lambda_function" "f" {
+    // Arrange: A function that names the converted body, beside an output that the body uses.
+    let terraform = r#"resource "aws_sqs_queue" "jobs" {}
+output "queue_url" { value = aws_sqs_queue.jobs.url }
+resource "aws_lambda_function" "f" {
   environment {
     variables = { A = aws_ecs_service.definition.id }
   }
 }"#;
+    let task = r#"{"containerDefinitions": ["{{ tfstate `output.queue_url` }}"]}"#;
 
-    // Act: Analyze it beside a task definition.
+    // Act: Analyze them.
+    let result = analyze_files(&[("main.tf", terraform), ("task-def.json", task)]);
+
+    // Assert: The function does not depend on the definition.
+    assert_eq!(
+        dependencies(&result),
+        ["task-def.json -> aws_sqs_queue.jobs | Reference task-def.json:1"]
+    );
+}
+
+// Summary: An action over several lines in one quoted value gives each of its references once.
+#[test]
+fn an_action_of_several_lines_is_returned_once() {
+    // Arrange: A value whose action has two references on two lines.
+    let templated = Templated::new("\"{{ or (tfstate `output.a`)\n  (tfstate `output.b`)\n  }}\"");
+    let node = document::parse(&templated.text).ok().flatten().unwrap();
+
+    // Act: Ask for the references of the value.
+    let found = templated.references(node.text().unwrap());
+
+    // Assert: There are the two references, at lines 1 and 2 (1-based).
+    let lines: Vec<usize> = found.iter().map(|reference| reference.line).collect();
+    assert_eq!(lines, [1, 2]);
+}
+
+// Summary: A key that is written in both branches of a condition keeps both references.
+#[test]
+fn a_key_that_is_written_twice_keeps_both_references() {
+    // Arrange: Two branches that write the same key.
+    let task = r#"{"containerDefinitions": [{
+  {{ if eq 1 1 }} "url": "{{ tfstate `output.queue_url` }}",
+  {{ else }} "url": "{{ tfstate `output.files_id` }}" {{ end }}}]}"#;
+
+    // Act: Analyze the task definition.
+    let found = found(task, "{}");
+
+    // Assert: There is a dependency for each branch.
+    assert_eq!(
+        found,
+        [
+            "ecs:ecspresso.yml -> aws_efs_file_system.files | Reference ecs/task-def.json:3",
+            "ecs:ecspresso.yml -> aws_sqs_queue.jobs | Reference ecs/task-def.json:2",
+        ]
+    );
+}
+
+// Summary: A name that HCL does not take as an identifier leaves the definition readable.
+#[test]
+fn a_name_that_is_not_an_identifier_keeps_the_definition() {
+    // Arrange: An output name with a superscript two beside a known one.
+    let task = r#"{"containerDefinitions": ["{{ tfstate `output.a²` }}",
+  "{{ tfstate `output.queue_url` }}"]}"#;
+
+    // Act: Analyze the task definition.
+    let found = found(task, "{}");
+
+    // Assert: The known output is followed.
+    assert_eq!(
+        found,
+        ["ecs:ecspresso.yml -> aws_sqs_queue.jobs | Reference ecs/task-def.json:2"]
+    );
+}
+
+// Summary: References over the 100,000 of all definitions leave a component without dependencies.
+#[test]
+fn definitions_over_the_reference_limit_have_no_dependencies() {
+    // Arrange: Task definitions with 100,001, 100,000 and 1 references, in path order.
+    let task = |references: usize| {
+        let values = vec![r#""{{tfstate `output.queue_url`}}""#; references];
+        format!(r#"{{"containerDefinitions": [{}]}}"#, values.join(","))
+    };
+
+    // Act: Analyze them.
     let result = analyze_files(&[
-        ("main.tf", terraform),
-        ("task-def.json", r#"{"containerDefinitions": []}"#),
+        ("main.tf", TERRAFORM),
+        ("a/task-def.json", &task(100_001)),
+        ("b/task-def.json", &task(100_000)),
+        ("c/task-def.json", &task(1)),
     ]);
 
-    // Assert: There is no dependency.
-    assert_eq!(dependencies(&result), [""; 0]);
+    // Assert: Each is a component.
+    let definitions: Vec<String> = components(&result)
+        .into_iter()
+        .filter(|id| id.ends_with("task-def.json"))
+        .collect();
+    assert_eq!(
+        definitions,
+        ["a:task-def.json", "b:task-def.json", "c:task-def.json"]
+    );
+
+    // Assert: Only the definition that fits has a dependency.
+    let found: Vec<String> = dependencies(&result)
+        .into_iter()
+        .filter(|dependency| dependency.contains("task-def.json"))
+        .collect();
+    assert_eq!(
+        found,
+        ["b:task-def.json -> aws_sqs_queue.jobs | Reference b/task-def.json:1"]
+    );
 }

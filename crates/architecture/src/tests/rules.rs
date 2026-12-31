@@ -466,6 +466,105 @@ resource "aws_apigatewayv2_integration" "internal" {
     );
 }
 
+// Summary: A sender that routes to no group member reaches every component that allows it.
+#[test]
+fn allowed_senders_reach_each_group() {
+    let cases: [(&str, &str, &[&str]); 2] = [
+        (
+            "a balancer without targets and two groups",
+            r#"resource "aws_security_group" "web" {}
+resource "aws_security_group" "api" {
+  ingress {
+    security_groups = [aws_security_group.web.id]
+  }
+}
+resource "aws_security_group" "batch" {
+  ingress {
+    security_groups = [aws_security_group.web.id]
+  }
+}
+resource "aws_lb" "store" {
+  security_groups = [aws_security_group.web.id]
+}
+resource "aws_lambda_function" "api" {
+  vpc_config {
+    security_group_ids = [aws_security_group.api.id]
+  }
+}
+resource "aws_lambda_function" "batch" {
+  vpc_config {
+    security_group_ids = [aws_security_group.batch.id]
+  }
+}"#,
+            &[
+                "aws_lb.store -> aws_lambda_function.api | SecurityGroup main.tf:4",
+                "aws_lb.store -> aws_lambda_function.batch | SecurityGroup main.tf:9",
+            ],
+        ),
+        (
+            "an API that routes to another function",
+            r#"module "public" {
+  source             = "terraform-aws-modules/apigateway-v2/aws"
+  security_group_ids = [aws_security_group.web.id]
+}
+resource "aws_apigatewayv2_integration" "api" {
+  api_id          = module.public.api_id
+  integration_uri = aws_lambda_function.api.arn
+}
+resource "aws_lambda_function" "api" {}
+resource "aws_security_group" "web" {}
+resource "aws_security_group" "batch" {
+  ingress {
+    security_groups = [aws_security_group.web.id]
+  }
+}
+resource "aws_lambda_function" "batch" {
+  vpc_config {
+    security_group_ids = [aws_security_group.batch.id]
+  }
+}"#,
+            &[
+                "module.public -> aws_lambda_function.api | Routing main.tf:7",
+                "module.public -> aws_lambda_function.batch | SecurityGroup main.tf:13",
+            ],
+        ),
+    ];
+    for (name, main, expected) in cases {
+        // Act: Analyze the file.
+        let result = analyze_files(&[("main.tf", main)]);
+
+        // Assert: The dependencies are those of the case.
+        assert_eq!(dependencies(&result), expected, "{name}");
+    }
+}
+
+// Summary: A security group that allows itself makes no dependency between its members.
+#[test]
+fn a_group_that_allows_itself_connects_nothing() {
+    // Arrange: A group with a rule from itself, used by two functions.
+    let main = r#"resource "aws_security_group" "app" {}
+resource "aws_vpc_security_group_ingress_rule" "app" {
+  security_group_id            = aws_security_group.app.id
+  referenced_security_group_id = aws_security_group.app.id
+}
+resource "aws_lambda_function" "api" {
+  vpc_config {
+    security_group_ids = [aws_security_group.app.id]
+  }
+}
+resource "aws_lambda_function" "batch" {
+  vpc_config {
+    security_group_ids = [aws_security_group.app.id]
+  }
+}"#;
+
+    // Act: Analyze the file.
+    let result = analyze_files(&[("main.tf", main)]);
+
+    // Assert: There is no dependency.
+    assert_eq!(dependencies(&result), [""; 0]);
+}
+
 // Summary: A rule that names the security group made by an EKS cluster connects the cluster.
 #[test]
 fn security_group_of_an_eks_cluster_stands_for_the_cluster() {

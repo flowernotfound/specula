@@ -18,6 +18,9 @@ pub(crate) const SERVICE: &str = "Amazon ECS";
 /// Values nested deeper than this are written as one list of their references, because the HCL
 /// parser limits the nesting.
 const MAX_WRITTEN_DEPTH: usize = 32;
+/// The references of all definitions together. A definition whose references do not fit in what
+/// is left is returned without dependencies.
+const MAX_WRITTEN_REFERENCES: usize = 100_000;
 
 pub(crate) struct Definition {
     id: ComponentId,
@@ -25,7 +28,8 @@ pub(crate) struct Definition {
     location: Location,
     pub(crate) directory: PathBuf,
     pub(crate) environment: Option<String>,
-    /// Every tfstate address of the files of the definition.
+    /// The tfstate addresses of the task definition and the service definition. Empty when the
+    /// definition is over `MAX_WRITTEN_REFERENCES`.
     pub(crate) addresses: HashSet<Vec<Segment>>,
     /// One `resource` block, whose lines point into the files of the definition.
     pub(crate) file: File,
@@ -44,7 +48,8 @@ impl Definition {
     }
 }
 
-/// Whether the name says that the file can be a definition or an ecspresso configuration.
+/// Whether the name of the file or of its directory says that it can be a definition or an
+/// ecspresso configuration.
 pub(crate) fn is_source(path: &Path) -> bool {
     path.extension().is_some_and(|extension| {
         ["json", "yml", "yaml"]
@@ -96,7 +101,7 @@ pub(crate) fn read(files: &[SourceFile<'_>]) -> (Vec<Definition>, Vec<Problem>) 
     let mut parsed: BTreeMap<&Path, Parsed<'_>> = BTreeMap::new();
     for (&path, &text) in &sources {
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-        // A list is a part of a definition, often a template that only Terraform can read.
+        // An array for Terraform's `templatefile` holds `${…}`, so it is not JSON.
         if text.trim_start().starts_with('[') {
             continue;
         }
@@ -122,6 +127,7 @@ pub(crate) fn read(files: &[SourceFile<'_>]) -> (Vec<Definition>, Vec<Problem>) 
 
     let mut definitions = Vec::new();
     let mut referenced = BTreeSet::new();
+    let mut references_left = MAX_WRITTEN_REFERENCES;
     for configuration in parsed.values() {
         if !is_configuration_name(configuration.path) {
             continue;
@@ -140,21 +146,16 @@ pub(crate) fn read(files: &[SourceFile<'_>]) -> (Vec<Definition>, Vec<Problem>) 
             path
         };
         named("express_definition");
-        let Some(task_path) = named("task_definition") else {
+        let task_path = named("task_definition");
+        let service_path = named("service_definition");
+        let Some(task_path) = task_path else {
             continue;
         };
         let Some(task) = parsed.get(&*task_path) else {
             continue;
         };
-        let service = configuration
-            .root
-            .get("service_definition")
-            .and_then(Node::text)
-            .and_then(|written| {
-                let directory = configuration.path.parent().unwrap_or(Path::new(""));
-                parsed.get(&*root::join(directory, written)?)
-            });
-        match define(Some(configuration), task, service) {
+        let service = service_path.and_then(|path| parsed.get(&*path));
+        match define(Some(configuration), task, service, &mut references_left) {
             Some(Ok(definition)) => {
                 definitions.push(definition);
                 referenced.insert(task_path);
@@ -167,7 +168,7 @@ pub(crate) fn read(files: &[SourceFile<'_>]) -> (Vec<Definition>, Vec<Problem>) 
         if !is_task_definition_name(task.path) || referenced.contains(task.path) {
             continue;
         }
-        match define(None, task, None) {
+        match define(None, task, None, &mut references_left) {
             Some(Ok(definition)) => definitions.push(definition),
             Some(Err(problem)) => problems.push(problem),
             None => {}
@@ -188,6 +189,7 @@ fn define(
     configuration: Option<&Parsed<'_>>,
     task: &Parsed<'_>,
     service: Option<&Parsed<'_>>,
+    references_left: &mut usize,
 ) -> Option<Result<Definition, Problem>> {
     let node = task.task_definition()?;
     let path = configuration.unwrap_or(task).path;
@@ -204,12 +206,22 @@ fn define(
     .find(|name| !name.is_empty())
     .unwrap_or_else(|| SERVICE.to_string());
 
-    let addresses = std::iter::once(task)
-        .chain(service)
-        .flat_map(|parsed| parsed.templated.all_references())
-        .map(|reference| reference.address.clone())
-        .collect();
-    let (text, origins) = write_service(task, node, service);
+    let references = || {
+        std::iter::once(task)
+            .chain(service)
+            .flat_map(|parsed| parsed.templated.all_references())
+    };
+    let count = references().count();
+    let is_within_limit = count <= *references_left;
+    let addresses = if is_within_limit {
+        *references_left -= count;
+        references()
+            .map(|reference| reference.address.clone())
+            .collect()
+    } else {
+        HashSet::new()
+    };
+    let (text, origins) = write_service(task, node, service, is_within_limit);
     let file = match File::generated(task.path, &text, origins) {
         Ok(file) => file,
         Err(message) => {
@@ -242,6 +254,7 @@ fn write_service(
     task: &Parsed<'_>,
     node: &Node,
     service: Option<&Parsed<'_>>,
+    with_references: bool,
 ) -> (String, Vec<Location>) {
     let mut writer = Writer::default();
     let start = location(task.path, node.line);
@@ -249,36 +262,10 @@ fn write_service(
         "resource \"aws_ecs_service\" \"definition\" {",
         start.clone(),
     );
-    for (key, attribute) in [
-        ("taskRoleArn", "task_role_arn"),
-        ("containerDefinitions", "container_definitions"),
-        ("volumes", "volume"),
-    ] {
-        if let Some(value) = node.get(key) {
-            writer.attribute(attribute, value, task);
-        }
-    }
-    if let Some(service) = service {
-        let balancers = service.root.get("loadBalancers").map(Node::items);
-        for balancer in balancers.unwrap_or_default() {
-            writer.block(
-                "load_balancer",
-                balancer,
-                &[("targetGroupArn", "target_group_arn")],
-                service,
-            );
-        }
-        let network = service
-            .root
-            .get("networkConfiguration")
-            .and_then(|network| network.get("awsvpcConfiguration"));
-        if let Some(network) = network {
-            writer.block(
-                "network_configuration",
-                network,
-                &[("securityGroups", "security_groups")],
-                service,
-            );
+    if with_references {
+        writer.task_definition(node, task);
+        if let Some(service) = service {
+            writer.service_definition(service);
         }
     }
     writer.line("}", start);
@@ -299,9 +286,45 @@ impl Writer {
         self.origins.push(origin);
     }
 
+    fn task_definition(&mut self, node: &Node, source: &Parsed<'_>) {
+        for (key, attribute) in [
+            ("taskRoleArn", "task_role_arn"),
+            ("containerDefinitions", "container_definitions"),
+            ("volumes", "volume"),
+        ] {
+            if let Some(value) = node.get(key) {
+                self.attribute(attribute, value, source);
+            }
+        }
+    }
+
+    fn service_definition(&mut self, service: &Parsed<'_>) {
+        let balancers = service.root.get("loadBalancers").map(Node::items);
+        for balancer in balancers.unwrap_or_default() {
+            self.block(
+                "load_balancer",
+                balancer,
+                &[("targetGroupArn", "target_group_arn")],
+                service,
+            );
+        }
+        let network = service
+            .root
+            .get("networkConfiguration")
+            .and_then(|network| network.get("awsvpcConfiguration"));
+        if let Some(network) = network {
+            self.block(
+                "network_configuration",
+                network,
+                &[("securityGroups", "security_groups")],
+                service,
+            );
+        }
+    }
+
     fn attribute(&mut self, name: &str, value: &Node, source: &Parsed<'_>) {
         if holds_reference(value, source) {
-            self.value(&format!("{name} = "), value, "", source, 0);
+            self.referencing_value(&format!("{name} = "), value, "", source, 0);
         }
     }
 
@@ -322,17 +345,36 @@ impl Writer {
         self.line("}", start);
     }
 
-    /// Writes only the parts of `node` that hold references.
-    fn value(&mut self, lead: &str, node: &Node, tail: &str, source: &Parsed<'_>, depth: usize) {
+    fn referencing_value(
+        &mut self,
+        lead: &str,
+        node: &Node,
+        tail: &str,
+        source: &Parsed<'_>,
+        depth: usize,
+    ) {
         let start = location(source.path, node.line);
         match &node.value {
             Value::Mapping(entries) if depth < MAX_WRITTEN_DEPTH => {
                 self.line(&format!("{lead}{{"), start.clone());
+                // The HCL parser rejects a key that an object has twice.
+                let mut values: BTreeMap<String, Vec<&Node>> = BTreeMap::new();
                 for (key, value) in entries {
                     if holds_reference(value, source) {
-                        let lead = format!("{} = ", quoted(key));
-                        self.value(&lead, value, ",", source, depth + 1);
+                        values.entry(quoted(key)).or_default().push(value);
                     }
+                }
+                for (key, values) in values {
+                    let lead = format!("{key} = ");
+                    if let [value] = values.as_slice() {
+                        self.referencing_value(&lead, value, ",", source, depth + 1);
+                        continue;
+                    }
+                    self.line(&format!("{lead}["), start.clone());
+                    for value in values {
+                        self.referencing_value("", value, ",", source, depth + 2);
+                    }
+                    self.line("],", start.clone());
                 }
                 self.line(&format!("}}{tail}"), start);
             }
@@ -340,14 +382,14 @@ impl Writer {
                 self.line(&format!("{lead}["), start.clone());
                 for item in items {
                     if holds_reference(item, source) {
-                        self.value("", item, ",", source, depth + 1);
+                        self.referencing_value("", item, ",", source, depth + 1);
                     }
                 }
                 self.line(&format!("]{tail}"), start);
             }
             _ => {
                 let mut found = Vec::new();
-                collect_references(node, source, &mut found);
+                collect_traversals(node, source, &mut found);
                 if let [(address, line)] = found.as_slice() {
                     let origin = location(source.path, *line);
                     self.line(&format!("{lead}{address}{tail}"), origin);
@@ -374,17 +416,16 @@ fn holds_reference(node: &Node, source: &Parsed<'_>) -> bool {
     }
 }
 
-/// The traversals of the references below `node`, each with its line.
-fn collect_references(node: &Node, source: &Parsed<'_>, found: &mut Vec<(String, usize)>) {
+fn collect_traversals(node: &Node, source: &Parsed<'_>, found: &mut Vec<(String, usize)>) {
     match &node.value {
         Value::Mapping(entries) => {
             for (_, value) in entries {
-                collect_references(value, source, found);
+                collect_traversals(value, source, found);
             }
         }
         Value::Sequence(items) => {
             for item in items {
-                collect_references(item, source, found);
+                collect_traversals(item, source, found);
             }
         }
         Value::Scalar(text) => {
@@ -418,10 +459,10 @@ fn traversal(address: &[Segment]) -> String {
 }
 
 fn is_identifier(name: &str) -> bool {
-    name.starts_with(|first: char| first.is_alphabetic() || first == '_')
+    name.starts_with(|first: char| first.is_ascii_alphabetic() || first == '_')
         && name
             .chars()
-            .all(|character| character.is_alphanumeric() || "_-".contains(character))
+            .all(|character| character.is_ascii_alphanumeric() || "_-".contains(character))
 }
 
 /// An HCL string literal without interpolations.

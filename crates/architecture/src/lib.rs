@@ -27,7 +27,8 @@ pub use model::{
 use tree::{Node, NodeSource};
 
 /// Returns whether `analyze` reads the file at `path`, a path relative to the repository root:
-/// Terraform files, and JSON and YAML files named like ECS definitions or ecspresso configurations.
+/// Terraform files, JSON and YAML files named like ECS definitions or ecspresso configurations,
+/// and JSON and YAML files in a directory named like task definitions.
 /// Files under `.terraform`, where Terraform downloads modules, are not sources.
 pub fn is_source(path: &Path) -> bool {
     (source::is_terraform(path) || ecs::is_source(path))

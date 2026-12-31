@@ -35,7 +35,7 @@ pub(crate) fn environment(root: &Path) -> Option<String> {
     None
 }
 
-/// The environment that the directories of a file name, or else the words of the file name.
+/// The environment in the directory names of `path`, or else in the words of its file name.
 pub(crate) fn environment_of_file(path: &Path) -> Option<String> {
     path.parent().and_then(environment).or_else(|| {
         let name = path.file_name()?.to_string_lossy().to_lowercase();

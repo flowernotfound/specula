@@ -35,6 +35,7 @@ pub(super) fn find(graph: &mut Graph) {
         }
     }
 
+    let routed = routed_targets(graph);
     for permission in permissions(graph) {
         if permission.sender == permission.receiver {
             continue;
@@ -46,14 +47,12 @@ pub(super) fn find(graph: &mut Graph) {
             continue;
         };
         for &sender in senders {
-            let routed = if routing::is_balancer(graph, sender) {
-                routed_targets(graph, sender)
-            } else {
-                BTreeSet::new()
-            };
+            let targets = routed
+                .get(&sender)
+                .filter(|_| routing::is_balancer(graph, sender));
             for &receiver in receivers {
                 // A load balancer sends only to the targets that are registered with it.
-                if !routed.is_empty() && !routed.contains(&receiver) {
+                if targets.is_some_and(|targets| !targets.contains(&receiver)) {
                     continue;
                 }
                 if !accepts_connections(graph, receiver) {
@@ -65,15 +64,15 @@ pub(super) fn find(graph: &mut Graph) {
     }
 }
 
-fn routed_targets(graph: &Graph, balancer: NodeId) -> BTreeSet<NodeId> {
-    graph
-        .edges
-        .iter()
-        .filter(|((from, _), evidence)| {
-            *from == balancer && evidence.iter().any(|found| found.rule == Rule::Routing)
-        })
-        .map(|((_, to), _)| *to)
-        .collect()
+/// The targets of each node that has a `Routing` dependency.
+fn routed_targets(graph: &Graph) -> HashMap<NodeId, BTreeSet<NodeId>> {
+    let mut targets: HashMap<NodeId, BTreeSet<NodeId>> = HashMap::new();
+    for (&(from, to), evidence) in &graph.edges {
+        if evidence.iter().any(|found| found.rule == Rule::Routing) {
+            targets.entry(from).or_default().insert(to);
+        }
+    }
+    targets
 }
 
 /// A schedule or a workflow passes its security groups to the tasks that it starts.

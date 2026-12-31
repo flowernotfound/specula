@@ -1,11 +1,12 @@
 //! Replaces the `{{ … }}` actions of Go templates, and reads the tfstate addresses in them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::resolve::Segment;
 use crate::tfstate;
 
-/// The first code point of the private use planes. Action `n` is replaced with this plus `n`.
+/// The first code point of the private use planes. Action `n` is replaced with this plus `n`, and an action that
+/// writes nothing with spaces.
 const FIRST_PLACEHOLDER: u32 = 0xF0000;
 
 pub(crate) const NAME_SEPARATORS: [char; 3] = ['-', '_', '/'];
@@ -71,21 +72,17 @@ impl Templated {
 
     /// The references of the actions that were written in `scalar`.
     pub(crate) fn references(&self, scalar: &str) -> Vec<&Reference> {
-        let mut previous = None;
+        let mut seen = HashSet::new();
         scalar
             .chars()
-            .filter_map(|character| {
-                let index = action_index(character);
-                let is_new = index != previous;
-                previous = index;
-                index.filter(|_| is_new)
-            })
+            .filter_map(action_index)
+            .filter(|&index| seen.insert(index))
             .filter_map(|index| self.actions.get(index))
             .flat_map(|action| &action.references)
             .collect()
     }
 
-    /// `scalar` as it was written, with its actions.
+    /// `scalar` with the actions that write a value as they were written.
     pub(crate) fn restore(&self, scalar: &str) -> String {
         let mut restored = String::new();
         let mut written: HashMap<usize, std::str::Chars<'_>> = HashMap::new();
@@ -129,7 +126,8 @@ fn action_index(character: char) -> Option<usize> {
         .and_then(|index| usize::try_from(index).ok())
 }
 
-/// The bytes of the action at the start of `text`, or `None` when it is not closed.
+/// The length in bytes of the action at the start of `text`, or `None` when the action is not
+/// closed.
 fn action_length(text: &str) -> Option<usize> {
     let bytes = text.as_bytes();
     let mut index = 2;
