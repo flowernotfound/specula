@@ -11,6 +11,7 @@ use hcl_edit::template::{Directive, Element, Template};
 
 use crate::model::Location;
 use crate::source::{File, Value};
+use crate::tfstate::{self, Target};
 use crate::tree::{Child, NodeId, Tree};
 
 const MAX_PATH: usize = 16;
@@ -25,7 +26,7 @@ pub(crate) enum Segment {
 }
 
 impl Segment {
-    fn key(&self) -> Option<&str> {
+    pub(crate) fn key(&self) -> Option<&str> {
         match self {
             Segment::Attribute(key) => Some(key),
             Segment::Index(key) => key.as_deref(),
@@ -200,7 +201,7 @@ impl<'t, 'a> Resolver<'t, 'a> {
     }
 
     fn follow(&self, site: &Site<'a>) -> Rc<BTreeSet<NodeId>> {
-        let cacheable = matches!(site.head, "local" | "module" | "var");
+        let cacheable = matches!(site.head, "local" | "module" | "var" | tfstate::HEAD);
         let key = (
             site.scope.instance,
             site.head.to_string(),
@@ -286,6 +287,15 @@ impl<'t, 'a> Resolver<'t, 'a> {
             ..Term::new(Scope::new(instance), value)
         };
         match site.head {
+            tfstate::HEAD => match tfstate::find(self.tree, path) {
+                Target::Node(node) => Step::Node(node),
+                Target::Output {
+                    instance,
+                    value,
+                    rest,
+                } => Step::Follow(vec![follow(instance, value, rest)]),
+                Target::Missing => Step::End,
+            },
             "var" => {
                 let Some((parent, call)) = instance.caller else {
                     return Step::End;

@@ -1,0 +1,231 @@
+//! Replaces the `{{ … }}` actions of Go templates, and reads the tfstate addresses in them.
+
+use std::collections::HashMap;
+
+use crate::resolve::Segment;
+use crate::tfstate;
+
+/// The first code point of the private use planes. Action `n` is replaced with this plus `n`.
+const FIRST_PLACEHOLDER: u32 = 0xF0000;
+
+pub(crate) struct Reference {
+    /// 1-based.
+    pub(crate) line: usize,
+    pub(crate) address: Vec<Segment>,
+}
+
+struct Action {
+    original: String,
+    references: Vec<Reference>,
+}
+
+pub(crate) struct Templated {
+    /// As many characters and lines as the original.
+    pub(crate) text: String,
+    actions: Vec<Action>,
+}
+
+impl Templated {
+    pub(crate) fn new(original: &str) -> Self {
+        let mut text = String::with_capacity(original.len());
+        let mut actions = Vec::new();
+        let mut rest = original;
+        let mut line = 1;
+        while let Some(start) = rest.find("{{") {
+            let Some(length) = action_length(&rest[start..]) else {
+                break;
+            };
+            let (before, from_start) = rest.split_at(start);
+            let (action, after) = from_start.split_at(length);
+            text.push_str(before);
+            line += before.matches('\n').count();
+            let inner = action[2..length - 2].trim_matches('-').trim();
+            let placeholder = if is_control(inner) {
+                ' '
+            } else {
+                u32::try_from(actions.len())
+                    .ok()
+                    .and_then(|index| char::from_u32(FIRST_PLACEHOLDER + index))
+                    .unwrap_or(' ')
+            };
+            text.extend(action.chars().map(|character| match character {
+                '\n' | '\r' => character,
+                _ => placeholder,
+            }));
+            actions.push(Action {
+                original: action.to_string(),
+                references: references(action, line),
+            });
+            line += action.matches('\n').count();
+            rest = after;
+        }
+        text.push_str(rest);
+        Self { text, actions }
+    }
+
+    pub(crate) fn all_references(&self) -> impl Iterator<Item = &Reference> {
+        self.actions.iter().flat_map(|action| &action.references)
+    }
+
+    /// The references of the actions that were written in `scalar`.
+    pub(crate) fn references(&self, scalar: &str) -> Vec<&Reference> {
+        let mut previous = None;
+        scalar
+            .chars()
+            .filter_map(|character| {
+                let index = action_index(character);
+                let is_new = index != previous;
+                previous = index;
+                index.filter(|_| is_new)
+            })
+            .filter_map(|index| self.actions.get(index))
+            .flat_map(|action| &action.references)
+            .collect()
+    }
+
+    /// `scalar` as it was written, with its actions.
+    pub(crate) fn restore(&self, scalar: &str) -> String {
+        let mut restored = String::new();
+        let mut written: HashMap<usize, std::str::Chars<'_>> = HashMap::new();
+        for character in scalar.chars() {
+            let original = action_index(character).and_then(|index| {
+                let action = self.actions.get(index)?;
+                written
+                    .entry(index)
+                    .or_insert_with(|| action.original.chars())
+                    .next()
+            });
+            restored.push(original.unwrap_or(character));
+        }
+        restored
+    }
+}
+
+/// `scalar` without the places of its actions.
+pub(crate) fn without_actions(scalar: &str) -> String {
+    scalar
+        .chars()
+        .filter(|&character| action_index(character).is_none())
+        .collect()
+}
+
+fn action_index(character: char) -> Option<usize> {
+    u32::from(character)
+        .checked_sub(FIRST_PLACEHOLDER)
+        .and_then(|index| usize::try_from(index).ok())
+}
+
+/// The bytes of the action at the start of `text`, or `None` when it is not closed.
+fn action_length(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut index = 2;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'}' if bytes.get(index + 1) == Some(&b'}') => return Some(index + 2),
+            quote @ (b'"' | b'\'' | b'`') => {
+                index += 1;
+                while *bytes.get(index)? != quote {
+                    index += if bytes[index] == b'\\' && quote != b'`' {
+                        2
+                    } else {
+                        1
+                    };
+                }
+                index += 1;
+            }
+            b'/' if bytes.get(index + 1) == Some(&b'*') => {
+                index += 2 + text.get(index + 2..)?.find("*/")? + 2;
+            }
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+/// Whether the action writes nothing where it stands.
+fn is_control(inner: &str) -> bool {
+    inner.starts_with("/*")
+        || matches!(
+            inner.split_whitespace().next(),
+            Some("if" | "else" | "end" | "range" | "with")
+        )
+}
+
+enum Token {
+    Word(String),
+    Text(String),
+    Other,
+}
+
+/// The addresses that `tfstate` and `tfstatef` calls take, with or without a function prefix.
+fn references(action: &str, first_line: usize) -> Vec<Reference> {
+    let mut found = Vec::new();
+    let mut characters = action.chars().peekable();
+    let mut line = first_line;
+    let mut function: Option<bool> = None;
+    while let Some(character) = characters.next() {
+        let token = match character {
+            '\n' => {
+                line += 1;
+                continue;
+            }
+            '/' if characters.peek() == Some(&'*') => {
+                let mut previous = ' ';
+                characters.next();
+                for character in characters.by_ref() {
+                    line += usize::from(character == '\n');
+                    if previous == '*' && character == '/' {
+                        break;
+                    }
+                    previous = character;
+                }
+                continue;
+            }
+            '"' | '`' => {
+                let mut text = String::new();
+                while let Some(next) = characters.next() {
+                    if next == character {
+                        break;
+                    }
+                    if next == '\\' && character == '"' {
+                        text.extend(characters.next());
+                    } else {
+                        text.push(next);
+                    }
+                }
+                Token::Text(text)
+            }
+            _ if is_word(character) => {
+                let mut word = character.to_string();
+                while let Some(next) = characters.next_if(|&next| is_word(next)) {
+                    word.push(next);
+                }
+                Token::Word(word)
+            }
+            _ if character.is_whitespace() => continue,
+            _ => Token::Other,
+        };
+        let formatted = function.take();
+        match token {
+            Token::Word(word) if !word.starts_with(['.', '$']) => {
+                if word.ends_with("tfstatef") {
+                    function = Some(true);
+                } else if word.ends_with("tfstate") {
+                    function = Some(false);
+                }
+            }
+            Token::Text(text) => {
+                let address = formatted.and_then(|formatted| tfstate::address(&text, formatted));
+                if let Some(address) = address {
+                    found.push(Reference { line, address });
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+fn is_word(character: char) -> bool {
+    character.is_alphanumeric() || matches!(character, '_' | '.' | '$')
+}

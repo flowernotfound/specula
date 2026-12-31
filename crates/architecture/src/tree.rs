@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use hcl_edit::Span;
 
 use crate::catalog::{self, ModuleClass};
+use crate::ecs::Definition;
 use crate::model::{Location, Problem};
 use crate::root;
 use crate::source::{Call, Module, Resource};
@@ -33,6 +34,7 @@ pub(crate) struct Instance<'a> {
 pub(crate) enum NodeSource<'a> {
     Resource(&'a Resource<'a>),
     External(&'a Call<'a>, ModuleClass),
+    Definition(&'a Definition),
 }
 
 pub(crate) struct Node<'a> {

@@ -81,6 +81,11 @@ fn main() {
                 location.path.display(),
                 location.line
             ),
+            Problem::MissingDefinition { location, path } => println!(
+                "problem definition {}:{} {path}",
+                location.path.display(),
+                location.line
+            ),
             Problem::UnsupportedResource {
                 resource_type,
                 count,

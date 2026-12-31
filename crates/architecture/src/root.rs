@@ -24,10 +24,7 @@ pub(crate) fn environment(root: &Path) -> Option<String> {
     for part in root.components() {
         let part = part.as_os_str().to_string_lossy();
         let lower = part.to_lowercase();
-        if let Some(word) = lower
-            .split(['-', '_', '.'])
-            .find(|word| ENVIRONMENT_WORDS.contains(word))
-        {
+        if let Some(word) = environment_word(&lower) {
             return Some(word.to_string());
         }
         if under_parent {
@@ -36,6 +33,29 @@ pub(crate) fn environment(root: &Path) -> Option<String> {
         under_parent = ENVIRONMENT_PARENTS.contains(&lower.as_str());
     }
     None
+}
+
+/// The environment that the directories of a file name, or else the words of the file name.
+pub(crate) fn environment_of_file(path: &Path) -> Option<String> {
+    path.parent().and_then(environment).or_else(|| {
+        let name = path.file_name()?.to_string_lossy().to_lowercase();
+        environment_word(&name).map(str::to_string)
+    })
+}
+
+/// One spelling for the words that name the same environment.
+pub(crate) fn canonical(environment: &str) -> &str {
+    match environment {
+        "stage" | "staging" => "stg",
+        "prd" | "production" => "prod",
+        "develop" | "development" => "dev",
+        other => other,
+    }
+}
+
+fn environment_word(name: &str) -> Option<&str> {
+    name.split(['-', '_', '.'])
+        .find(|word| ENVIRONMENT_WORDS.contains(word))
 }
 
 pub(crate) fn is_local_source(source: &str) -> bool {
