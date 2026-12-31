@@ -13,22 +13,29 @@ use crate::source::Declared;
 use crate::tree::{NodeId, NodeSource, Tree};
 
 const PLACEHOLDER: &str = "__reference_";
-const UNKNOWN_ACTION: &str = "?";
 const MAX_DEPTH: usize = 64;
+const MAX_READS: usize = 100_000;
+const MAX_ACTION_DEPTH: usize = 4;
+const MAX_ACTION_READS: usize = 10_000;
 
-/// An `Allow` statement. No actions means that they could not be read.
+pub(crate) enum Action {
+    Named(String),
+    Unreadable,
+}
+
 #[derive(Default)]
-pub(crate) struct Statement {
-    pub(crate) actions: Vec<String>,
+pub(crate) struct AllowStatement {
+    pub(crate) actions: Vec<Action>,
     pub(crate) resources: Vec<(NodeId, Location)>,
 }
 
 pub(crate) struct Reader<'r, 't, 'a> {
     tree: &'t Tree<'a>,
     resolver: &'r Resolver<'t, 'a>,
-    seen: HashSet<(usize, *const Expression)>,
+    seen: HashSet<(usize, *const Expression, Vec<Segment>)>,
+    reads: usize,
     depth: usize,
-    statements: Vec<Statement>,
+    statements: Vec<AllowStatement>,
 }
 
 impl<'r, 't, 'a> Reader<'r, 't, 'a> {
@@ -37,26 +44,32 @@ impl<'r, 't, 'a> Reader<'r, 't, 'a> {
             tree,
             resolver,
             seen: HashSet::new(),
+            reads: 0,
             depth: 0,
             statements: Vec::new(),
         }
     }
 
-    pub(crate) fn finish(self) -> Vec<Statement> {
+    pub(crate) fn finish(self) -> Vec<AllowStatement> {
         self.statements
     }
 
-    /// Runs `read` unless the expression was read before or lies too many references deep.
-    fn once(&mut self, term: &Term<'a>, read: impl FnOnce(&mut Self, &Term<'a>)) {
-        let key = (term.scope.instance, std::ptr::from_ref(term.expression));
-        if self.depth < MAX_DEPTH && self.seen.insert(key) {
+    fn once(&mut self, term: &Term<'a>, read: impl Fn(&mut Self, &Term<'a>)) {
+        self.reads += 1;
+        let key = (
+            term.scope.instance,
+            std::ptr::from_ref(term.expression),
+            term.path.clone(),
+        );
+        if self.reads <= MAX_READS && self.depth < MAX_DEPTH && self.seen.insert(key) {
             self.depth += 1;
-            read(self, term);
+            for part in resolve::select(term) {
+                read(self, &part);
+            }
             self.depth -= 1;
         }
     }
 
-    /// Reads a whole policy: a document, a JSON text, or a reference to a policy.
     pub(crate) fn policy(&mut self, term: &Term<'a>) {
         self.once(term, Self::read_policy);
     }
@@ -148,8 +161,8 @@ impl<'r, 't, 'a> Reader<'r, 't, 'a> {
 
     fn opaque(&mut self, term: &Term<'a>) {
         let resources = self.resolver.references(term);
-        self.statements.push(Statement {
-            actions: Vec::new(),
+        self.statements.push(AllowStatement {
+            actions: vec![Action::Unreadable],
             resources,
         });
     }
@@ -220,12 +233,12 @@ impl<'r, 't, 'a> Reader<'r, 't, 'a> {
                     .filter_map(|index| interpolations.get(index))
                     .flat_map(|term| self.resolver.references(term))
                     .collect();
-                self.statements.push(Statement {
+                self.statements.push(AllowStatement {
                     actions: field("action")
                         .map(json_strings)
                         .unwrap_or_default()
                         .into_iter()
-                        .map(str::to_string)
+                        .map(|name| Action::Named(name.to_string()))
                         .collect(),
                     resources,
                 });
@@ -234,7 +247,6 @@ impl<'r, 't, 'a> Reader<'r, 't, 'a> {
         }
     }
 
-    /// Reads every object that has a `Resource` or `resources` key as a statement.
     pub(crate) fn objects(&mut self, term: &Term<'a>) {
         self.once(term, Self::read_objects);
     }
@@ -242,7 +254,7 @@ impl<'r, 't, 'a> Reader<'r, 't, 'a> {
     fn read_objects(&mut self, term: &Term<'a>) {
         match term.expression {
             Expression::Object(object) => {
-                let field = |names: [&str; 2]| {
+                let field = |names: &[&str]| {
                     object
                         .iter()
                         .find(|(key, _)| {
@@ -252,11 +264,11 @@ impl<'r, 't, 'a> Reader<'r, 't, 'a> {
                         })
                         .map(|(_, value)| value.expr())
                 };
-                match field(["resource", "resources"]) {
+                match field(&["resource", "resources"]) {
                     Some(resource) => self.statement(
                         term,
-                        field(["effect", "effect"]),
-                        field(["action", "actions"]),
+                        field(&["effect"]),
+                        field(&["action", "actions"]),
                         Some(resource),
                     ),
                     None => {
@@ -283,12 +295,11 @@ impl<'r, 't, 'a> Reader<'r, 't, 'a> {
             Expression::Parenthesis(parenthesis) => self.objects(&term.child(parenthesis.inner())),
             Expression::ForExpr(for_expr) => {
                 let intro = &for_expr.intro;
-                let mut scope = term
-                    .scope
-                    .bind(intro.value_var.value().as_str(), &intro.collection_expr);
-                if let Some(key) = &intro.key_var {
-                    scope = scope.bind(key.value().as_str(), &intro.collection_expr);
-                }
+                let scope = term.scope.looping(
+                    intro.key_var.as_ref().map(|key| key.value().as_str()),
+                    intro.value_var.value().as_str(),
+                    &intro.collection_expr,
+                );
                 self.objects(&Term {
                     scope,
                     ..term.child(&for_expr.value_expr)
@@ -317,9 +328,10 @@ impl<'r, 't, 'a> Reader<'r, 't, 'a> {
         if effect.and_then(Expression::as_str) == Some("Deny") {
             return;
         }
-        let mut statement = Statement::default();
+        let mut statement = AllowStatement::default();
         if let Some(actions) = actions {
-            self.strings(&term.child(actions), 0, &mut statement.actions);
+            let mut reads = 0;
+            self.strings(&term.child(actions), 0, &mut reads, &mut statement.actions);
         }
         if let Some(resources) = resources {
             statement.resources = self.resolver.references(&term.child(resources));
@@ -327,27 +339,34 @@ impl<'r, 't, 'a> Reader<'r, 't, 'a> {
         self.statements.push(statement);
     }
 
-    fn strings(&self, term: &Term<'a>, depth: usize, found: &mut Vec<String>) {
-        match term.expression {
-            Expression::String(text) => found.push(text.value().clone()),
-            Expression::Array(array) => {
-                for element in array.iter() {
-                    self.strings(&term.child(element), depth, found);
-                }
-            }
-            Expression::Variable(_) | Expression::Traversal(_) if depth < 4 => {
-                for site in resolve::sites(term) {
-                    match self.resolver.step(&site) {
-                        Step::Follow(terms) => {
-                            for term in terms {
-                                self.strings(&term, depth + 1, found);
-                            }
-                        }
-                        _ => found.push(UNKNOWN_ACTION.to_string()),
+    fn strings(&self, term: &Term<'a>, depth: usize, reads: &mut usize, found: &mut Vec<Action>) {
+        *reads += 1;
+        if *reads > MAX_ACTION_READS {
+            found.push(Action::Unreadable);
+            return;
+        }
+        for part in resolve::select(term) {
+            match part.expression {
+                Expression::String(text) => found.push(Action::Named(text.value().clone())),
+                Expression::Array(array) => {
+                    for element in array.iter() {
+                        self.strings(&part.child(element), depth, reads, found);
                     }
                 }
+                Expression::Variable(_) if depth < MAX_ACTION_DEPTH => {
+                    for site in resolve::sites(&part) {
+                        match self.resolver.step(&site) {
+                            Step::Follow(terms) => {
+                                for term in terms {
+                                    self.strings(&term, depth + 1, reads, found);
+                                }
+                            }
+                            _ => found.push(Action::Unreadable),
+                        }
+                    }
+                }
+                _ => found.push(Action::Unreadable),
             }
-            _ => found.push(UNKNOWN_ACTION.to_string()),
         }
     }
 
@@ -399,7 +418,8 @@ fn statement_blocks<'a>(scope: &Scope<'a>, body: &'a Body) -> Vec<(Scope<'a>, &'
         let for_each = block.body.get_attribute("for_each");
         let content = block.body.get_blocks("content").next();
         if let (true, Some(for_each), Some(content)) = (is_statement, for_each, content) {
-            found.push((scope.iterate("statement", &for_each.value), &content.body));
+            let iterator = resolve::iterator_name(block, "statement");
+            found.push((scope.iterate(iterator, &for_each.value), &content.body));
         }
     }
     found

@@ -6,7 +6,7 @@ mod routing;
 mod security_group;
 mod trigger;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use hcl_edit::Span;
 use hcl_edit::expr::Expression;
@@ -14,26 +14,33 @@ use hcl_edit::structure::Body;
 
 use crate::catalog::{self, Class, ModuleClass};
 use crate::model::{Component, ComponentId, Dependency, Evidence, Kind, Location, Rule};
-use crate::resolve::{Resolver, Scope, Term, each_attribute, object_key};
+use crate::resolve::{
+    self, MAX_SITES, Resolver, Scope, Segment, Step, Term, each_attribute, object_key,
+};
 use crate::source::{Declared, File};
 use crate::tree::{NodeId, NodeSource, Tree};
 
 const GENERIC_LABELS: [&str; 5] = ["this", "main", "default", "that", "self"];
 const MAX_OWNER_DEPTH: usize = 4;
 
+struct Connection {
+    resource_type: &'static str,
+    source_keys: &'static [&'static str],
+    target_keys: &'static [&'static str],
+}
+
 #[derive(Clone)]
 struct NodeBody<'a> {
     scope: Scope<'a>,
     body: &'a Body,
     file: &'a File,
+    is_module: bool,
 }
 
 struct Graph<'t, 'a> {
     tree: &'t Tree<'a>,
     resolver: Resolver<'t, 'a>,
-    /// The ECS services that run each task definition.
     services: HashMap<NodeId, BTreeSet<NodeId>>,
-    /// The task definitions and launch templates whose arguments count as a component's own.
     absorbed: HashMap<NodeId, BTreeSet<NodeId>>,
     components: Vec<NodeId>,
     edges: BTreeMap<(NodeId, NodeId), BTreeSet<Evidence>>,
@@ -72,7 +79,7 @@ impl<'t, 'a> Graph<'t, 'a> {
         for node in 0..self.tree.nodes.len() {
             let (key, target): (&str, &[&str]) = match self.resource_type(node) {
                 Some("aws_ecs_service") => ("task_definition", &["aws_ecs_task_definition"]),
-                Some("aws_autoscaling_group" | "aws_instance" | "aws_eks_node_group") => (
+                Some("aws_autoscaling_group" | "aws_instance") => (
                     "launch_",
                     &["aws_launch_template", "aws_launch_configuration"],
                 ),
@@ -142,10 +149,10 @@ impl<'t, 'a> Graph<'t, 'a> {
             scope: Scope::inside(self.tree.nodes[node].instance, &block.body),
             body: &block.body,
             file,
+            is_module: self.module_class(node).is_some(),
         }
     }
 
-    /// The node's own body and those of the nodes it absorbs.
     fn bodies(&self, node: NodeId) -> Vec<NodeBody<'a>> {
         std::iter::once(node)
             .chain(self.absorbed.get(&node).into_iter().flatten().copied())
@@ -153,14 +160,16 @@ impl<'t, 'a> Graph<'t, 'a> {
             .collect()
     }
 
-    /// The attributes of the bodies whose enclosing names satisfy `wanted`.
     fn attributes(
         &self,
         bodies: &[NodeBody<'a>],
         wanted: impl Fn(&[&'a str]) -> bool,
     ) -> Vec<Term<'a>> {
         let mut found = Vec::new();
-        for NodeBody { scope, body, file } in bodies {
+        for NodeBody {
+            scope, body, file, ..
+        } in bodies
+        {
             each_attribute(
                 scope.clone(),
                 body,
@@ -180,10 +189,17 @@ impl<'t, 'a> Graph<'t, 'a> {
         found
     }
 
-    /// The values given to any of `keys`, as an attribute, a block or an object key at any depth.
     fn values(&self, bodies: &[NodeBody<'a>], keys: &[&str]) -> Vec<Term<'a>> {
         let mut found = Vec::new();
-        for NodeBody { scope, body, file } in bodies {
+        for &NodeBody {
+            ref scope,
+            body,
+            file,
+            is_module,
+        } in bodies
+        {
+            let resolver = is_module.then_some(&self.resolver);
+            let mut search = Search::new(keys, resolver);
             each_attribute(
                 scope.clone(),
                 body,
@@ -198,7 +214,7 @@ impl<'t, 'a> Graph<'t, 'a> {
                     if names.iter().any(|name| keys.contains(name)) {
                         found.push(term);
                     } else {
-                        search(&term, keys, &mut found);
+                        search.visit(&term, &mut found);
                     }
                 },
             );
@@ -206,7 +222,6 @@ impl<'t, 'a> Graph<'t, 'a> {
         found
     }
 
-    /// The components that a reference to `node` stands for.
     fn owners(&self, node: NodeId) -> BTreeSet<NodeId> {
         let mut found = BTreeSet::new();
         self.add_owners(node, 0, &mut found);
@@ -228,6 +243,19 @@ impl<'t, 'a> Graph<'t, 'a> {
                 }
             }
         }
+    }
+
+    fn event_components_with_targets(&self) -> BTreeSet<NodeId> {
+        self.edges
+            .iter()
+            .filter(|((from, _), evidence)| {
+                matches!(self.component_class(*from), Some((Kind::Event, _)))
+                    && evidence.iter().any(|evidence| {
+                        !matches!(evidence.rule, Rule::IamPolicy | Rule::SecurityGroup)
+                    })
+            })
+            .map(|((from, _), _)| *from)
+            .collect()
     }
 
     fn connect(&mut self, from: NodeId, to: NodeId, rule: Rule, location: &Location) {
@@ -296,46 +324,89 @@ impl<'t, 'a> Graph<'t, 'a> {
     }
 }
 
-fn search<'a>(term: &Term<'a>, keys: &[&str], found: &mut Vec<Term<'a>>) {
-    match term.expression {
-        Expression::Object(object) => {
-            for (key, value) in object.iter() {
-                let value = term.child(value.expr());
-                if object_key(key).is_some_and(|key| keys.contains(&key)) {
-                    found.push(value);
-                } else {
-                    search(&value, keys, found);
+struct Search<'s, 't, 'a> {
+    keys: &'s [&'s str],
+    /// `None` leaves names unfollowed.
+    resolver: Option<&'s Resolver<'t, 'a>>,
+    followed: HashSet<(usize, *const Expression, Vec<Segment>)>,
+    sites: usize,
+}
+
+impl<'s, 't, 'a> Search<'s, 't, 'a> {
+    fn new(keys: &'s [&'s str], resolver: Option<&'s Resolver<'t, 'a>>) -> Self {
+        Self {
+            keys,
+            resolver,
+            followed: HashSet::new(),
+            sites: 0,
+        }
+    }
+
+    fn visit(&mut self, term: &Term<'a>, found: &mut Vec<Term<'a>>) {
+        for part in resolve::select(term) {
+            self.visit_selected(&part, found);
+        }
+    }
+
+    fn visit_selected(&mut self, term: &Term<'a>, found: &mut Vec<Term<'a>>) {
+        match term.expression {
+            Expression::Object(object) => {
+                for (key, value) in object.iter() {
+                    let value = term.child(value.expr());
+                    if object_key(key).is_some_and(|key| self.keys.contains(&key)) {
+                        found.push(value);
+                    } else {
+                        self.visit(&value, found);
+                    }
+                }
+            }
+            Expression::Array(array) => {
+                for element in array.iter() {
+                    self.visit(&term.child(element), found);
+                }
+            }
+            Expression::FuncCall(call) => {
+                for argument in call.args.iter() {
+                    self.visit(&term.child(argument), found);
+                }
+            }
+            Expression::ForExpr(for_expr) => {
+                let intro = &for_expr.intro;
+                let scope = term.scope.looping(
+                    intro.key_var.as_ref().map(|key| key.value().as_str()),
+                    intro.value_var.value().as_str(),
+                    &intro.collection_expr,
+                );
+                let value = Term {
+                    scope,
+                    ..term.child(&for_expr.value_expr)
+                };
+                self.visit(&value, found);
+            }
+            Expression::Variable(_) => self.follow(term, found),
+            _ => {}
+        }
+    }
+
+    fn follow(&mut self, term: &Term<'a>, found: &mut Vec<Term<'a>>) {
+        let Some(resolver) = self.resolver else {
+            return;
+        };
+        for site in resolve::sites(term) {
+            let Step::Follow(terms) = resolver.step(&site) else {
+                continue;
+            };
+            for term in terms {
+                let visit = (
+                    term.scope.instance,
+                    std::ptr::from_ref(term.expression),
+                    term.path.clone(),
+                );
+                if self.sites < MAX_SITES && self.followed.insert(visit) {
+                    self.sites += resolve::sites(&term).len();
+                    self.visit(&term, found);
                 }
             }
         }
-        Expression::Array(array) => {
-            for element in array.iter() {
-                search(&term.child(element), keys, found);
-            }
-        }
-        Expression::FuncCall(call) => {
-            for argument in call.args.iter() {
-                search(&term.child(argument), keys, found);
-            }
-        }
-        Expression::Conditional(conditional) => {
-            search(&term.child(&conditional.true_expr), keys, found);
-            search(&term.child(&conditional.false_expr), keys, found);
-        }
-        Expression::Parenthesis(parenthesis) => {
-            search(&term.child(parenthesis.inner()), keys, found);
-        }
-        Expression::ForExpr(for_expr) => {
-            let intro = &for_expr.intro;
-            let scope = term
-                .scope
-                .bind(intro.value_var.value().as_str(), &intro.collection_expr);
-            let value = Term {
-                scope,
-                ..term.child(&for_expr.value_expr)
-            };
-            search(&value, keys, found);
-        }
-        _ => {}
     }
 }

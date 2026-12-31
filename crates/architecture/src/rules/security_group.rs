@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap};
 
-use super::Graph;
+use super::{Graph, Search};
 use crate::catalog::ModuleClass;
 use crate::model::{Kind, Location, Rule};
 use crate::tree::NodeId;
@@ -13,8 +13,7 @@ const SOURCE_KEYS: [&str; 5] = [
     "allowed_security_group_ids",
 ];
 
-/// A security group that receives from another one.
-struct Permission {
+struct IngressPermission {
     receiver: NodeId,
     sender: NodeId,
     location: Location,
@@ -29,7 +28,9 @@ pub(super) fn find(graph: &mut Graph) {
         for group in terms.iter().flat_map(|term| graph.resolver.nodes(term)) {
             members.entry(group).or_default().insert(component);
         }
-        if graph.module_class(component).is_some() {
+        if graph.module_class(component).is_some()
+            || graph.resource_type(component) == Some("aws_eks_cluster")
+        {
             members.entry(component).or_default().insert(component);
         }
     }
@@ -55,8 +56,7 @@ pub(super) fn find(graph: &mut Graph) {
     }
 }
 
-/// A schedule or a workflow that names a security group gives it to the tasks that it starts.
-/// Nothing connects to the schedule or the workflow itself.
+/// A schedule or a workflow passes its security groups to the tasks that it starts.
 fn accepts_connections(graph: &Graph, component: NodeId) -> bool {
     !matches!(
         graph.component_class(component),
@@ -73,7 +73,7 @@ fn is_rule(names: &[&str]) -> bool {
     })
 }
 
-fn permissions(graph: &Graph) -> Vec<Permission> {
+fn permissions(graph: &Graph) -> Vec<IngressPermission> {
     let mut found = Vec::new();
     for node in 0..graph.tree.nodes.len() {
         let body = [graph.body(node)];
@@ -119,8 +119,9 @@ fn permissions(graph: &Graph) -> Vec<Permission> {
                     is_rule(names) && !names.iter().any(|name| name.contains("egress"))
                 });
                 let mut senders = Vec::new();
+                let mut search = Search::new(&SOURCE_KEYS, Some(&graph.resolver));
                 for rule in rules {
-                    super::search(&rule, &SOURCE_KEYS, &mut senders);
+                    search.visit(&rule, &mut senders);
                 }
                 senders.extend(graph.values(&body, &SOURCE_KEYS[3..]));
                 (vec![node], senders)
@@ -129,7 +130,7 @@ fn permissions(graph: &Graph) -> Vec<Permission> {
         for term in &senders {
             for (sender, location) in graph.resolver.references(term) {
                 for &receiver in &receivers {
-                    found.push(Permission {
+                    found.push(IngressPermission {
                         receiver,
                         sender,
                         location: location.clone(),

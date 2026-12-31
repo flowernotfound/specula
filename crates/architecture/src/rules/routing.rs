@@ -1,31 +1,30 @@
 use std::collections::{BTreeSet, HashMap};
 
-use super::Graph;
+use super::{Connection, Graph, Search};
 use crate::model::{Kind, Location, Rule};
 use crate::tree::NodeId;
 
-/// Resources that send what one component receives, named by the first keys, on to another.
-const INTEGRATIONS: [(&str, &[&str], &[&str]); 4] = [
-    (
-        "aws_api_gateway_integration",
-        &["rest_api_id"],
-        &["uri", "request_templates", "request_parameters"],
-    ),
-    (
-        "aws_apigatewayv2_integration",
-        &["api_id"],
-        &["integration_uri", "request_templates", "request_parameters"],
-    ),
-    (
-        "aws_appsync_datasource",
-        &["api_id"],
-        &["function_arn", "table_name", "event_bus_arn", "endpoint"],
-    ),
-    (
-        "aws_db_proxy_target",
-        &["db_proxy_name"],
-        &["db_instance_identifier", "db_cluster_identifier"],
-    ),
+const INTEGRATIONS: [Connection; 4] = [
+    Connection {
+        resource_type: "aws_api_gateway_integration",
+        source_keys: &["rest_api_id"],
+        target_keys: &["uri", "request_templates", "request_parameters"],
+    },
+    Connection {
+        resource_type: "aws_apigatewayv2_integration",
+        source_keys: &["api_id"],
+        target_keys: &["integration_uri", "request_templates", "request_parameters"],
+    },
+    Connection {
+        resource_type: "aws_appsync_datasource",
+        source_keys: &["api_id"],
+        target_keys: &["function_arn", "table_name", "event_bus_arn", "endpoint"],
+    },
+    Connection {
+        resource_type: "aws_db_proxy_target",
+        source_keys: &["db_proxy_name"],
+        target_keys: &["db_instance_identifier", "db_cluster_identifier"],
+    },
 ];
 
 const TARGET_GROUP_KEYS: [&str; 5] = [
@@ -44,12 +43,12 @@ pub(super) fn find(graph: &mut Graph) {
         let Some(resource_type) = graph.resource_type(node) else {
             continue;
         };
-        if let Some((_, from, to)) = INTEGRATIONS
+        if let Some(integration) = INTEGRATIONS
             .iter()
-            .find(|(integration, _, _)| *integration == resource_type)
+            .find(|integration| integration.resource_type == resource_type)
         {
-            let sources = references(graph, node, from);
-            let targets = references(graph, node, to);
+            let sources = references(graph, node, integration.source_keys);
+            let targets = references(graph, node, integration.target_keys);
             for &(source, _) in &sources {
                 for (target, location) in &targets {
                     graph.connect(source, *target, Rule::Routing, location);
@@ -103,7 +102,6 @@ fn is_balancer(graph: &Graph, node: NodeId) -> bool {
     matches!(graph.component_class(node), Some((Kind::LoadBalancer, _)))
 }
 
-/// The load balancers whose listeners and rules forward to each target group.
 fn target_groups(graph: &Graph) -> Balancers {
     let mut found = Balancers::new();
     for node in 0..graph.tree.nodes.len() {
@@ -120,9 +118,10 @@ fn target_groups(graph: &Graph) -> Balancers {
             continue;
         }
         let owners = graph.owners(node);
+        let resolver = graph.module_class(node).map(|_| &graph.resolver);
         for term in graph.attributes(&[graph.body(node)], |_| true) {
             let mut inner = Vec::new();
-            super::search(&term, &["target_group_arn"], &mut inner);
+            Search::new(&["target_group_arn"], resolver).visit(&term, &mut inner);
             inner.push(term);
             for group in inner.iter().flat_map(|term| graph.resolver.nodes(term)) {
                 if is_target_group(graph, group) {
@@ -134,7 +133,6 @@ fn target_groups(graph: &Graph) -> Balancers {
     found
 }
 
-/// `node` is a target group, or a load balancer that makes its target groups itself.
 fn receivers(graph: &Graph, balancers: &Balancers, node: NodeId) -> BTreeSet<NodeId> {
     if is_balancer(graph, node) {
         BTreeSet::from([node])

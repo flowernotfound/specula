@@ -159,3 +159,173 @@ resource "aws_lambda_function" "checkout" {
         ["aws_lambda_function.checkout -> aws_sqs_queue.orders | Reference main.tf:7"]
     );
 }
+
+// Summary: A key of `for_each` leads to the references in keys, not to those in values.
+#[test]
+fn keys_of_a_collection_do_not_lead_to_its_values() {
+    // Arrange: Functions that read the key of a map, of a set and of a map with a computed key.
+    let main = r#"resource "aws_sqs_queue" "orders" {}
+resource "aws_sqs_queue" "returns" {}
+resource "aws_sqs_queue" "refunds" {}
+resource "aws_s3_bucket" "covers" {}
+locals {
+  functions = {
+    api = { queue = aws_sqs_queue.orders.url }
+  }
+}
+resource "aws_lambda_function" "map" {
+  for_each = local.functions
+  handler  = "${each.key}.handler"
+  environment {
+    variables = { KEYS = join(",", [for key, value in local.functions : key]) }
+  }
+  dynamic "file_system_config" {
+    for_each = local.functions
+    content {
+      arn = file_system_config.key
+    }
+  }
+}
+resource "aws_lambda_function" "set" {
+  for_each = toset([aws_sqs_queue.returns.arn])
+  handler  = each.key
+}
+resource "aws_lambda_function" "computed" {
+  for_each = { "${aws_s3_bucket.covers.id}" = aws_sqs_queue.refunds.arn }
+  handler  = each.key
+}
+"#;
+
+    // Act: Analyze the file.
+    let result = analyze_files(&[("main.tf", main)]);
+
+    // Assert: Only the set element and the computed key are dependencies.
+    assert_eq!(
+        dependencies(&result),
+        [
+            "aws_lambda_function.computed -> aws_s3_bucket.covers | Reference main.tf:29",
+            "aws_lambda_function.set -> aws_sqs_queue.returns | Reference main.tf:25",
+        ]
+    );
+}
+
+// Summary: A list that names elements of itself many times is followed in bounded time.
+#[test]
+fn self_referring_elements_end() {
+    // Arrange: A list of 10,000 references to itself and one to a queue.
+    let elements: Vec<String> = (0..10_000)
+        .map(|index| format!("local.a.x{index}"))
+        .collect();
+    let main = format!(
+        r#"resource "aws_sqs_queue" "orders" {{}}
+locals {{ a = [aws_sqs_queue.orders.arn, {}] }}
+resource "aws_lambda_function" "checkout" {{
+  layers = local.a
+}}
+"#,
+        elements.join(", ")
+    );
+
+    // Act: Analyze the file.
+    let result = analyze_files(&[("main.tf", &main)]);
+
+    // Assert: The queue is found.
+    assert_eq!(
+        dependencies(&result),
+        ["aws_lambda_function.checkout -> aws_sqs_queue.orders | Reference main.tf:4"]
+    );
+}
+
+// Summary: A module output leads to the references of that output alone.
+#[test]
+fn only_the_named_output_is_followed() {
+    // Arrange: A module with two outputs, of which a function reads one.
+    let main = r#"module "stock" {
+  source = "./stock"
+}
+resource "aws_lambda_function" "report" {
+  environment {
+    variables = { TABLE = module.stock.books }
+  }
+}
+"#;
+    let stock = r#"resource "aws_dynamodb_table" "books" {}
+resource "aws_dynamodb_table" "covers" {}
+output "books" {
+  value = aws_dynamodb_table.books.name
+}
+output "covers" {
+  value = aws_dynamodb_table.covers.name
+}
+"#;
+
+    // Act: Analyze the two directories.
+    let result = analyze_files(&[("main.tf", main), ("stock/main.tf", stock)]);
+
+    // Assert: The other table is no dependency.
+    assert_eq!(
+        dependencies(&result),
+        [
+            "aws_lambda_function.report -> module.stock.aws_dynamodb_table.books | Reference main.tf:6"
+        ]
+    );
+}
+
+// Summary: An attribute of `each.value` leads only to the references under that attribute.
+#[test]
+fn attribute_of_an_element_is_not_mixed_with_others() {
+    // Arrange: A function for a map whose element names two queues.
+    let main = r#"resource "aws_sqs_queue" "orders" {}
+resource "aws_sqs_queue" "returns" {}
+resource "aws_lambda_function" "shipping" {
+  for_each = { api = { a = aws_sqs_queue.orders.url, b = aws_sqs_queue.returns.url } }
+  handler  = each.value.a
+}
+"#;
+
+    // Act: Analyze the file.
+    let result = analyze_files(&[("main.tf", main)]);
+
+    // Assert: Only the queue of the attribute is a dependency.
+    assert_eq!(
+        dependencies(&result),
+        ["aws_lambda_function.shipping -> aws_sqs_queue.orders | Reference main.tf:5"]
+    );
+}
+
+// Summary: Locals of the same name in two files give the same result in either order.
+#[test]
+fn duplicate_locals_do_not_depend_on_the_file_order() {
+    // Arrange: Two files that declare one local with different queues.
+    let main = r#"resource "aws_sqs_queue" "orders" {}
+resource "aws_sqs_queue" "returns" {}
+resource "aws_lambda_function" "shipping" {
+  handler = local.queue
+}
+"#;
+    let mut files = [
+        ("main.tf", main),
+        ("a.tf", "locals { queue = aws_sqs_queue.orders.url }"),
+        ("b.tf", "locals { queue = aws_sqs_queue.returns.url }"),
+    ];
+
+    // Act: Analyze the files in both orders.
+    let forward = analyze_files(&files);
+    files.reverse();
+    let backward = analyze_files(&files);
+
+    // Assert: Both use the local of the last path.
+    assert_eq!(
+        (dependencies(&forward), dependencies(&backward)),
+        (
+            vec![
+                "aws_lambda_function.shipping -> aws_sqs_queue.returns | Reference main.tf:4"
+                    .to_string()
+            ],
+            vec![
+                "aws_lambda_function.shipping -> aws_sqs_queue.returns | Reference main.tf:4"
+                    .to_string()
+            ]
+        )
+    );
+}

@@ -3,7 +3,6 @@ use std::path::Path;
 use super::analyze_files;
 use crate::is_source;
 
-/// Each diagram as its environment and component IDs.
 fn diagrams(files: &[(&str, &str)]) -> Vec<(Option<String>, Vec<String>)> {
     analyze_files(files)
         .diagrams
@@ -21,7 +20,7 @@ fn diagrams(files: &[(&str, &str)]) -> Vec<(Option<String>, Vec<String>)> {
 
 const QUEUE: &str = r#"resource "aws_sqs_queue" "orders" {}"#;
 
-// Summary: The first path part that names an environment decides the diagram of a root.
+// Summary: The first path part that names an environment gives the environment of a root.
 #[test]
 fn environment_comes_from_the_path() {
     let cases = [
@@ -36,6 +35,7 @@ fn environment_comes_from_the_path() {
         ("a word inside env", "env/dev-a", Some("dev")),
         ("no word", "infra/products", None),
         ("the repository root", "", None),
+        ("two environment words", "prod/dev", Some("prod")),
     ];
     for (name, directory, expected) in cases {
         // Arrange: One file in the directory.
@@ -67,7 +67,7 @@ fn every_component_is_in_one_diagram() {
     // Act: Analyze them.
     let result = diagrams(&files);
 
-    // Assert: The largest diagram is first, then they are in the order of their names.
+    // Assert: The largest diagram is first, and the others follow by name with the unnamed one first.
     assert_eq!(
         result,
         [
@@ -116,4 +116,29 @@ fn source_files_are_terraform_files() {
         // Act & Assert: The path is a source as the case says.
         assert_eq!(is_source(Path::new(path)), expected, "{path}");
     }
+}
+
+// Summary: A root whose only content is a problem still has a diagram.
+#[test]
+fn root_with_only_a_problem_has_a_diagram() {
+    // Arrange: A root with a syntax error and a root that calls an unknown module.
+    let files = [
+        ("envs/dev/main.tf", "resource {{{"),
+        (
+            "envs/qa/main.tf",
+            r#"module "a" { source = "example.com/a" }"#,
+        ),
+    ];
+
+    // Act: Analyze them.
+    let result = diagrams(&files);
+
+    // Assert: Both environments have an empty diagram.
+    assert_eq!(
+        result,
+        [
+            (Some("dev".to_string()), vec![]),
+            (Some("qa".to_string()), vec![])
+        ]
+    );
 }

@@ -11,7 +11,7 @@ resource "aws_lambda_event_source_mapping" "jobs" {
 }
 "#;
 
-// Summary: Each call of a module gives its own components with their own IDs and names.
+// Summary: Each call of a module gives its own components and dependencies under its own IDs.
 #[test]
 fn each_module_call_has_its_own_components() {
     // Arrange: A directory that calls the same module twice.
@@ -47,7 +47,7 @@ module "labels" {
         ]
     );
 
-    // Assert: A generic label takes the name of the module call.
+    // Assert: The first function is named after the call and is located in the module.
     let first = &result.diagrams[0].components[0];
     assert_eq!(
         (
@@ -134,7 +134,7 @@ module "network" {
     );
     assert_eq!(result.problems, []);
 
-    // Assert: The arguments give the dependencies of every rule.
+    // Assert: Each of the five rules finds one dependency of an external module.
     assert_eq!(
         dependencies(&result),
         [
@@ -173,4 +173,126 @@ module "other" {
 
     // Assert: The results are equal.
     assert_eq!(forward, backward);
+}
+
+// Summary: Arguments of external modules given by name lead to triggers, rules and routing.
+#[test]
+fn arguments_given_by_name_are_searched() {
+    // Arrange: External modules whose arguments are locals and a variable of a local module.
+    let main = r#"resource "aws_sqs_queue" "orders" {}
+resource "aws_sns_topic" "news" {}
+resource "aws_s3_bucket" "covers" {}
+resource "aws_lambda_function" "resize" {}
+resource "aws_security_group" "web" {}
+resource "aws_instance" "web" {
+  vpc_security_group_ids = [aws_security_group.web.id]
+}
+resource "aws_lb" "store" {}
+resource "aws_lb_listener" "http" {
+  load_balancer_arn = aws_lb.store.arn
+  default_action {
+    target_group_arn = aws_lb_target_group.api.arn
+  }
+}
+resource "aws_lb_target_group" "api" {}
+locals {
+  mappings      = { orders = { event_source_arn = aws_sqs_queue.orders.arn } }
+  ingress       = { web = { referenced_security_group_id = aws_security_group.web.id } }
+  balancer      = { api = { target_group_arn = aws_lb_target_group.api.arn } }
+  notifications = { resize = { function_arn = aws_lambda_function.resize.arn } }
+}
+module "worker" {
+  source               = "terraform-aws-modules/lambda/aws"
+  event_source_mapping = local.mappings
+}
+module "db" {
+  source                       = "terraform-aws-modules/rds-aurora/aws"
+  security_group_ingress_rules = local.ingress
+}
+module "api" {
+  source        = "terraform-aws-modules/ecs/aws//modules/service"
+  load_balancer = local.balancer
+}
+module "covers" {
+  source               = "terraform-aws-modules/s3-bucket/aws//modules/notification"
+  bucket               = aws_s3_bucket.covers.id
+  lambda_notifications = local.notifications
+}
+module "wrapper" {
+  source   = "./wrapper"
+  triggers = { news = { source_arn = aws_sns_topic.news.arn } }
+}
+"#;
+    let wrapper = r#"variable "triggers" {}
+module "digest" {
+  source           = "terraform-aws-modules/lambda/aws"
+  allowed_triggers = var.triggers
+}
+"#;
+
+    // Act: Analyze the two directories.
+    let result = analyze_files(&[("main.tf", main), ("wrapper/main.tf", wrapper)]);
+
+    // Assert: Each dependency has the line of the reference in the named value.
+    assert_eq!(
+        dependencies(&result),
+        [
+            "aws_instance.web -> module.db | SecurityGroup main.tf:19",
+            "aws_lb.store -> module.api | Routing main.tf:20",
+            "aws_s3_bucket.covers -> aws_lambda_function.resize | Trigger main.tf:21",
+            "aws_sns_topic.news -> module.wrapper.module.digest | Trigger main.tf:42",
+            "aws_sqs_queue.orders -> module.worker | Trigger main.tf:18",
+        ]
+    );
+}
+
+// Summary: Named arguments that refer to each other end the search and keep what they reach.
+#[test]
+fn circular_arguments_end() {
+    // Arrange: Two locals that name each other, given to an external module.
+    let main = r#"resource "aws_sqs_queue" "orders" {}
+locals {
+  first  = { next = local.second }
+  second = { next = local.first, event_source_arn = aws_sqs_queue.orders.arn }
+}
+module "worker" {
+  source               = "terraform-aws-modules/lambda/aws"
+  event_source_mapping = local.first
+}
+"#;
+
+    // Act: Analyze the file.
+    let result = analyze_files(&[("main.tf", main)]);
+
+    // Assert: The queue starts the function.
+    assert_eq!(
+        dependencies(&result),
+        ["aws_sqs_queue.orders -> module.worker | Trigger main.tf:4"]
+    );
+}
+
+// Summary: A meaningful label names a component in a module before the name of the call does.
+#[test]
+fn meaningful_label_names_the_component() {
+    // Arrange: A module with a queue labelled `jobs` below its first line.
+    let main = r#"module "invoices" {
+  source = "./worker"
+}
+"#;
+
+    // Act: Analyze the two directories.
+    let result = analyze_files(&[("main.tf", main), ("worker/main.tf", WORKER)]);
+
+    // Assert: The queue keeps its label and the line of its declaration.
+    let queue = &result.diagrams[0].components[1];
+    assert_eq!(
+        (queue.name.as_str(), &queue.location),
+        (
+            "jobs",
+            &Location {
+                path: PathBuf::from("worker/main.tf"),
+                line: 2
+            }
+        )
+    );
 }

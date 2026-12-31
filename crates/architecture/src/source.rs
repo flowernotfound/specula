@@ -148,7 +148,6 @@ pub(crate) struct Call<'s> {
     pub(crate) declared: Declared<'s>,
 }
 
-/// The declarations of one directory.
 #[derive(Default)]
 pub(crate) struct Module<'s> {
     pub(crate) resources: Vec<Resource<'s>>,

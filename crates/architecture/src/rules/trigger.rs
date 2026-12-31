@@ -1,42 +1,49 @@
-use super::Graph;
+use super::{Connection, Graph, Search};
 use crate::catalog::ModuleClass;
 use crate::model::{Location, Rule};
 use crate::tree::NodeId;
 
-/// Resources and modules that connect a source, named by the first keys, to what it starts.
-const CONNECTORS: [(&str, &[&str], &[&str]); 8] = [
-    (
-        "aws_lambda_event_source_mapping",
-        &["event_source_arn"],
-        &["function_name"],
-    ),
-    ("aws_sns_topic_subscription", &["topic_arn"], &["endpoint"]),
-    (
-        "aws_s3_bucket_notification",
-        &["bucket"],
-        &["lambda_function_arn", "queue_arn", "topic_arn"],
-    ),
-    (
-        "aws_cloudwatch_event_target",
-        &["rule"],
-        &["arn", "task_definition_arn"],
-    ),
-    ("aws_lambda_permission", &["source_arn"], &["function_name"]),
-    (
-        "aws_lambda_function_event_invoke_config",
-        &["function_name"],
-        &["destination"],
-    ),
-    (
-        "aws_ses_identity_notification_topic",
-        &["identity"],
-        &["topic_arn"],
-    ),
-    (
-        "aws_sqs_queue_redrive_policy",
-        &["queue_url"],
-        &["redrive_policy"],
-    ),
+const CONNECTORS: [Connection; 8] = [
+    Connection {
+        resource_type: "aws_lambda_event_source_mapping",
+        source_keys: &["event_source_arn"],
+        target_keys: &["function_name"],
+    },
+    Connection {
+        resource_type: "aws_sns_topic_subscription",
+        source_keys: &["topic_arn"],
+        target_keys: &["endpoint"],
+    },
+    Connection {
+        resource_type: "aws_s3_bucket_notification",
+        source_keys: &["bucket"],
+        target_keys: &["lambda_function_arn", "queue_arn", "topic_arn"],
+    },
+    Connection {
+        resource_type: "aws_cloudwatch_event_target",
+        source_keys: &["rule"],
+        target_keys: &["arn", "task_definition_arn"],
+    },
+    Connection {
+        resource_type: "aws_lambda_permission",
+        source_keys: &["source_arn"],
+        target_keys: &["function_name"],
+    },
+    Connection {
+        resource_type: "aws_lambda_function_event_invoke_config",
+        source_keys: &["function_name"],
+        target_keys: &["destination"],
+    },
+    Connection {
+        resource_type: "aws_ses_identity_notification_topic",
+        source_keys: &["identity"],
+        target_keys: &["topic_arn"],
+    },
+    Connection {
+        resource_type: "aws_sqs_queue_redrive_policy",
+        source_keys: &["queue_url"],
+        target_keys: &["redrive_policy"],
+    },
 ];
 
 pub(super) fn find(graph: &mut Graph) {
@@ -48,9 +55,9 @@ pub(super) fn find(graph: &mut Graph) {
             Some(resource_type) => {
                 let connector = CONNECTORS
                     .iter()
-                    .find(|(connector, _, _)| *connector == resource_type);
-                if let Some((_, from, to)) = connector {
-                    join(graph, node, from, to);
+                    .find(|connector| connector.resource_type == resource_type);
+                if let Some(connector) = connector {
+                    join(graph, node, connector.source_keys, connector.target_keys);
                 }
             }
             None => match graph.module_class(node) {
@@ -67,7 +74,8 @@ pub(super) fn find(graph: &mut Graph) {
                         .iter()
                         .flat_map(|term| {
                             let mut inner = Vec::new();
-                            super::search(term, &["event_source_arn", "source_arn"], &mut inner);
+                            let keys = ["event_source_arn", "source_arn"];
+                            Search::new(&keys, Some(&graph.resolver)).visit(term, &mut inner);
                             inner
                         })
                         .flat_map(|term| graph.resolver.references(&term))

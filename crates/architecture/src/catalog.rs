@@ -5,9 +5,7 @@ use crate::model::Kind;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Class {
     Component(Kind, &'static str),
-    /// A part of another resource, named by the attribute that refers to the owner.
     Part(&'static str),
-    /// Read to find dependencies, or of no interest to a diagram.
     Supplementary,
     Unsupported,
 }
@@ -15,9 +13,7 @@ pub(crate) enum Class {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ModuleClass {
     Component(Kind, &'static str),
-    /// A security group made by a module, whose rules are in its arguments.
     SecurityGroup,
-    /// The notifications of an S3 bucket, given as arguments.
     Notification,
     Supplementary,
     Unknown,
@@ -246,7 +242,8 @@ fn is_supplementary(resource_type: &str) -> bool {
             .any(|prefix| resource_type.starts_with(prefix))
 }
 
-/// The module name and submodule of a `terraform-aws-modules` source, from the registry or GitHub.
+/// The submodule is empty for the module itself.
+/// `None` when `source` is not a `terraform-aws-modules` module.
 fn official_module(source: &str) -> Option<(&str, &str)> {
     let source = source.split('?').next().unwrap_or(source);
     if let Some((_, rest)) = source.split_once("terraform-aws-modules/terraform-aws-") {

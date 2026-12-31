@@ -1,5 +1,6 @@
 mod environments;
 mod modules;
+mod policies;
 mod problems;
 mod references;
 mod rules;
@@ -19,7 +20,6 @@ fn analyze_files(files: &[(&str, &str)]) -> Architecture {
     analyze(&files)
 }
 
-/// Each component ID of every diagram, without the prefix of the repository root.
 fn components(architecture: &Architecture) -> Vec<String> {
     architecture
         .diagrams
@@ -29,7 +29,6 @@ fn components(architecture: &Architecture) -> Vec<String> {
         .collect()
 }
 
-/// Each dependency of every diagram as `from -> to | Rule path:line`.
 fn dependencies(architecture: &Architecture) -> Vec<String> {
     architecture
         .diagrams

@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use hcl_edit::Span;
 use hcl_edit::expr::{Expression, ForExpr, ObjectKey, TraversalOperator};
-use hcl_edit::structure::Body;
+use hcl_edit::structure::{Block, Body};
 use hcl_edit::template::{Directive, Element, Template};
 
 use crate::model::Location;
@@ -14,13 +14,14 @@ use crate::source::{File, Value};
 use crate::tree::{Child, NodeId, Tree};
 
 const MAX_PATH: usize = 16;
-const MAX_TERMS: usize = 10_000;
+pub(crate) const MAX_SITES: usize = 10_000;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Segment {
     Attribute(String),
-    /// `None` when the key is not a literal.
+    /// `None` stands for any element.
     Index(Option<String>),
+    Keys,
 }
 
 impl Segment {
@@ -28,24 +29,29 @@ impl Segment {
         match self {
             Segment::Attribute(key) => Some(key),
             Segment::Index(key) => key.as_deref(),
+            Segment::Keys => None,
         }
     }
 }
 
-/// The names that are visible to an expression.
 #[derive(Clone)]
 pub(crate) struct Scope<'a> {
     pub(crate) instance: usize,
     binding: Option<Rc<Binding<'a>>>,
 }
 
-/// A name that stands for the elements of a collection.
 struct Binding<'a> {
     name: &'a str,
     collection: &'a Expression,
     outer: Scope<'a>,
-    /// `each` and the iterator of a `dynamic` block reach elements through `.value` and `.key`.
-    is_iterator: bool,
+    stands_for: StandsFor,
+}
+
+#[derive(Clone, Copy)]
+enum StandsFor {
+    Value,
+    Key,
+    Entry,
 }
 
 impl<'a> Scope<'a> {
@@ -56,15 +62,23 @@ impl<'a> Scope<'a> {
         }
     }
 
-    pub(crate) fn bind(&self, name: &'a str, collection: &'a Expression) -> Self {
-        self.with(name, collection, false)
+    pub(crate) fn looping(
+        &self,
+        key: Option<&'a str>,
+        value: &'a str,
+        collection: &'a Expression,
+    ) -> Self {
+        let scope = self.with(value, collection, StandsFor::Value);
+        match key {
+            Some(key) => scope.with(key, collection, StandsFor::Key),
+            None => scope,
+        }
     }
 
     pub(crate) fn iterate(&self, name: &'a str, collection: &'a Expression) -> Self {
-        self.with(name, collection, true)
+        self.with(name, collection, StandsFor::Entry)
     }
 
-    /// The scope inside a block, where `each` is visible when the block has `for_each`.
     pub(crate) fn inside(instance: usize, body: &'a Body) -> Self {
         let scope = Self::new(instance);
         match body.get_attribute("for_each") {
@@ -73,14 +87,14 @@ impl<'a> Scope<'a> {
         }
     }
 
-    fn with(&self, name: &'a str, collection: &'a Expression, is_iterator: bool) -> Self {
+    fn with(&self, name: &'a str, collection: &'a Expression, stands_for: StandsFor) -> Self {
         Self {
             instance: self.instance,
             binding: Some(Rc::new(Binding {
                 name,
                 collection,
                 outer: self.clone(),
-                is_iterator,
+                stands_for,
             })),
         }
     }
@@ -97,7 +111,6 @@ impl<'a> Scope<'a> {
     }
 }
 
-/// An expression to read, narrowed to the value at `path`.
 #[derive(Clone)]
 pub(crate) struct Term<'a> {
     pub(crate) scope: Scope<'a>,
@@ -133,7 +146,6 @@ impl<'a> Term<'a> {
     }
 }
 
-/// A name that appears in an expression, with the attributes and indexes that follow it.
 pub(crate) struct Site<'a> {
     pub(crate) head: &'a str,
     pub(crate) path: Vec<Segment>,
@@ -200,6 +212,7 @@ impl<'t, 'a> Resolver<'t, 'a> {
         let mut found = BTreeSet::new();
         let mut seen = HashSet::new();
         let mut queue = Vec::new();
+        let mut queued = 0;
         let mut step = self.step(site);
         loop {
             match step {
@@ -213,8 +226,10 @@ impl<'t, 'a> Resolver<'t, 'a> {
                             std::ptr::from_ref(term.expression),
                             term.path.clone(),
                         );
-                        if seen.len() < MAX_TERMS && seen.insert(visit) {
-                            queue.extend(sites(&term));
+                        if queued < MAX_SITES && seen.insert(visit) {
+                            let next = sites(&term);
+                            queued += next.len();
+                            queue.extend(next);
                         }
                     }
                 }
@@ -235,27 +250,29 @@ impl<'t, 'a> Resolver<'t, 'a> {
     pub(crate) fn step(&self, site: &Site<'a>) -> Step<'a> {
         let path = site.path.as_slice();
         if let Some(binding) = site.scope.lookup(site.head) {
-            let rest = match path.first() {
-                Some(Segment::Attribute(name))
-                    if binding.is_iterator && (name == "value" || name == "key") =>
-                {
-                    &path[1..]
+            let (part, rest) = match (binding.stands_for, path.first()) {
+                (StandsFor::Entry, Some(Segment::Attribute(name))) if name == "key" => {
+                    (Some(Segment::Keys), &path[1..])
                 }
-                _ => path,
-            };
-            let elements = if path.is_empty() {
-                Vec::new()
-            } else {
-                std::iter::once(Segment::Index(None))
-                    .chain(rest.iter().cloned())
-                    .take(MAX_PATH)
-                    .collect()
+                (StandsFor::Entry, Some(Segment::Attribute(name))) if name == "value" => {
+                    (Some(Segment::Index(None)), &path[1..])
+                }
+                (StandsFor::Entry, None) => (None, path),
+                (StandsFor::Key, _) => (Some(Segment::Keys), path),
+                (StandsFor::Value, None) => (None, path),
+                (StandsFor::Value | StandsFor::Entry, Some(_)) => {
+                    (Some(Segment::Index(None)), path)
+                }
             };
             return Step::Follow(vec![Term {
                 scope: binding.outer.clone(),
                 expression: binding.collection,
                 file: site.file,
-                path: elements,
+                path: part
+                    .into_iter()
+                    .chain(rest.iter().cloned())
+                    .take(MAX_PATH)
+                    .collect(),
             }]);
         }
         let instance = &self.tree.instances[site.scope.instance];
@@ -263,6 +280,7 @@ impl<'t, 'a> Resolver<'t, 'a> {
             return Step::End;
         };
         let rest = &path[1..];
+        let asks_for_keys = rest.contains(&Segment::Keys);
         let follow = |instance: usize, value: Value<'a>, path: &[Segment]| Term {
             path: path.to_vec(),
             ..Term::new(Scope::new(instance), value)
@@ -287,6 +305,7 @@ impl<'t, 'a> Resolver<'t, 'a> {
                 None => Step::End,
             },
             "module" => match instance.children.get(first) {
+                Some(&Child::External(_)) if asks_for_keys => Step::End,
                 Some(&Child::External(node)) => Step::Node(node),
                 Some(&Child::Local(child)) => {
                     let outputs = &self.tree.instances[child].module.outputs;
@@ -295,6 +314,7 @@ impl<'t, 'a> Resolver<'t, 'a> {
                         rest = &rest[1..];
                     }
                     Step::Follow(match rest.first().and_then(Segment::key) {
+                        None if asks_for_keys => Vec::new(),
                         Some(output) => outputs
                             .get(output)
                             .map(|&value| follow(child, value, &rest[1..]))
@@ -312,7 +332,7 @@ impl<'t, 'a> Resolver<'t, 'a> {
                 let document = rest
                     .first()
                     .and_then(Segment::key)
-                    .filter(|_| first == "aws_iam_policy_document")
+                    .filter(|_| first == "aws_iam_policy_document" && !asks_for_keys)
                     .and_then(|name| instance.module.policy_documents.get(name));
                 match document {
                     Some(document) => {
@@ -335,6 +355,7 @@ impl<'t, 'a> Resolver<'t, 'a> {
                     None => Step::End,
                 }
             }
+            _ if asks_for_keys => Step::End,
             resource_type => match instance.resources.get(&(resource_type, first)) {
                 Some(&node) => Step::Node(node),
                 None => Step::End,
@@ -366,11 +387,7 @@ pub(crate) fn each_attribute<'a>(
                 ) else {
                     continue;
                 };
-                let iterator = block
-                    .body
-                    .get_attribute("iterator")
-                    .and_then(|attribute| attribute.value.as_variable())
-                    .map_or(label.as_str(), |name| name.as_str());
+                let iterator = iterator_name(block, label.as_str());
                 let inner = scope.iterate(iterator, &for_each.value);
                 names.push(label.as_str());
                 each_attribute(inner, &content.body, names, visit);
@@ -385,26 +402,32 @@ pub(crate) fn each_attribute<'a>(
     }
 }
 
-/// The names that `term` mentions in the part of its value that `path` selects.
+pub(crate) fn iterator_name<'a>(block: &'a Block, label: &'a str) -> &'a str {
+    block
+        .body
+        .get_attribute("iterator")
+        .and_then(|attribute| attribute.value.as_variable())
+        .map_or(label, |name| name.as_str())
+}
+
 pub(crate) fn sites<'a>(term: &Term<'a>) -> Vec<Site<'a>> {
     let mut found = Vec::new();
     collect(term, &mut found);
     found
 }
 
-fn collect<'a>(term: &Term<'a>, found: &mut Vec<Site<'a>>) {
+pub(crate) fn select<'a>(term: &Term<'a>) -> Vec<Term<'a>> {
+    match narrow(term) {
+        Some(parts) => parts.iter().flat_map(select).collect(),
+        None => vec![term.clone()],
+    }
+}
+
+/// `None` when the whole expression is what `term` stands for.
+fn narrow<'a>(term: &Term<'a>) -> Option<Vec<Term<'a>>> {
     let path = term.path.as_slice();
-    let mut visit = |expression: &'a Expression, path: &[Segment]| {
-        collect(&term.narrowed(expression, path), found);
-    };
-    match term.expression {
-        Expression::Variable(variable) => found.push(Site {
-            head: variable.value().as_str(),
-            path: path.to_vec(),
-            scope: term.scope.clone(),
-            file: term.file,
-            offset: term.expression.span(),
-        }),
+    let part = |expression, path: &[Segment]| term.narrowed(expression, path);
+    Some(match term.expression {
         Expression::Traversal(traversal) => {
             let full: Vec<Segment> = traversal
                 .operators
@@ -413,32 +436,33 @@ fn collect<'a>(term: &Term<'a>, found: &mut Vec<Site<'a>>) {
                 .chain(path.iter().cloned())
                 .take(MAX_PATH)
                 .collect();
-            visit(&traversal.expr, &full);
+            vec![part(&traversal.expr, &full)]
         }
-        Expression::Parenthesis(parenthesis) => visit(parenthesis.inner(), path),
-        Expression::Conditional(conditional) => {
-            visit(&conditional.true_expr, path);
-            visit(&conditional.false_expr, path);
-        }
-        Expression::FuncCall(call) => {
+        Expression::Parenthesis(parenthesis) => vec![part(parenthesis.inner(), path)],
+        Expression::Conditional(conditional) => vec![
+            part(&conditional.true_expr, path),
+            part(&conditional.false_expr, path),
+        ],
+        Expression::FuncCall(call) if call.name.name.value().as_str() == "lookup" => {
             let mut arguments = call.args.iter();
-            if call.name.name.value().as_str() == "lookup"
-                && let (Some(map), Some(key)) = (arguments.next(), arguments.next())
-            {
+            let mut parts = Vec::new();
+            if let (Some(map), Some(key)) = (arguments.next(), arguments.next()) {
                 let key = Segment::Index(key.as_str().map(str::to_string));
                 let narrowed: Vec<Segment> =
                     std::iter::once(key).chain(path.iter().cloned()).collect();
-                visit(map, &narrowed);
+                parts.push(part(map, &narrowed));
             }
-            for argument in arguments {
-                visit(argument, path);
-            }
+            parts.extend(arguments.map(|argument| part(argument, path)));
+            parts
         }
-        Expression::UnaryOp(operation) => visit(&operation.expr, &[]),
-        Expression::BinaryOp(operation) => {
-            visit(&operation.lhs_expr, &[]);
-            visit(&operation.rhs_expr, &[]);
-        }
+        Expression::Variable(_) => return None,
+        _ if path.first() == Some(&Segment::Keys) => keys(term),
+        _ if path.is_empty() => return None,
+        Expression::FuncCall(call) => call
+            .args
+            .iter()
+            .map(|argument| part(argument, path))
+            .collect(),
         Expression::Array(array) => {
             let element = path
                 .first()
@@ -446,17 +470,12 @@ fn collect<'a>(term: &Term<'a>, found: &mut Vec<Site<'a>>) {
                 .and_then(|key| key.parse::<usize>().ok())
                 .and_then(|index| array.get(index));
             match (element, path.first()) {
-                (Some(element), _) => visit(element, &path[1..]),
-                (None, Some(Segment::Index(_))) => {
-                    for element in array.iter() {
-                        visit(element, &path[1..]);
-                    }
-                }
-                _ => {
-                    for element in array.iter() {
-                        visit(element, path);
-                    }
-                }
+                (Some(element), _) => vec![part(element, &path[1..])],
+                (None, Some(Segment::Index(_))) => array
+                    .iter()
+                    .map(|element| part(element, &path[1..]))
+                    .collect(),
+                _ => array.iter().map(|element| part(element, path)).collect(),
             }
         }
         Expression::Object(object) => {
@@ -468,25 +487,133 @@ fn collect<'a>(term: &Term<'a>, found: &mut Vec<Site<'a>>) {
             });
             let is_absent_attribute = matches!(path.first(), Some(Segment::Attribute(_)))
                 && object.iter().all(|(key, _)| object_key(key).is_some());
-            if let Some((_, value)) = selected {
-                visit(value.expr(), &path[1..]);
-            } else if !is_absent_attribute {
-                let rest = match path.first() {
-                    Some(Segment::Index(None)) => &path[1..],
-                    _ => &[],
-                };
-                for (key, value) in object.iter() {
-                    if object_key(key).is_some_and(is_ignored_key) {
-                        continue;
-                    }
-                    if let (ObjectKey::Expression(expression), true) = (key, path.is_empty()) {
-                        visit(expression, &[]);
-                    }
-                    visit(value.expr(), rest);
+            match selected {
+                Some((_, value)) => vec![part(value.expr(), &path[1..])],
+                None if is_absent_attribute => Vec::new(),
+                None => {
+                    let rest = match path.first() {
+                        Some(Segment::Index(None)) => &path[1..],
+                        _ => &[],
+                    };
+                    object
+                        .iter()
+                        .filter(|(key, _)| !object_key(key).is_some_and(is_ignored_key))
+                        .map(|(_, value)| part(value.expr(), rest))
+                        .collect()
                 }
             }
         }
-        Expression::ForExpr(for_expr) => collect_for(term, for_expr, found),
+        Expression::ForExpr(for_expr) => for_results(term, for_expr, path.get(1..)),
+        _ => return None,
+    })
+}
+
+fn keys<'a>(term: &Term<'a>) -> Vec<Term<'a>> {
+    let rest = &term.path[1..];
+    match term.expression {
+        Expression::Object(object) => object
+            .iter()
+            .filter_map(|(key, _)| match key {
+                ObjectKey::Expression(Expression::Variable(_)) | ObjectKey::Ident(_) => None,
+                ObjectKey::Expression(expression) => Some(term.narrowed(expression, rest)),
+            })
+            .collect(),
+        Expression::ForExpr(for_expr) => for_expr
+            .key_expr
+            .iter()
+            .map(|key| Term {
+                scope: for_scope(term, for_expr),
+                ..term.narrowed(key, rest)
+            })
+            .collect(),
+        Expression::FuncCall(call) => {
+            let path = match call.name.name.value().as_str() {
+                "toset" => rest,
+                "tomap" | "merge" => &term.path,
+                _ => return Vec::new(),
+            };
+            call.args
+                .iter()
+                .map(|argument| term.narrowed(argument, path))
+                .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn for_scope<'a>(term: &Term<'a>, for_expr: &'a ForExpr) -> Scope<'a> {
+    let intro = &for_expr.intro;
+    term.scope.looping(
+        intro.key_var.as_ref().map(|key| key.value().as_str()),
+        intro.value_var.value().as_str(),
+        &intro.collection_expr,
+    )
+}
+
+fn for_results<'a>(
+    term: &Term<'a>,
+    for_expr: &'a ForExpr,
+    path: Option<&[Segment]>,
+) -> Vec<Term<'a>> {
+    let scope = for_scope(term, for_expr);
+    for_expr
+        .key_expr
+        .iter()
+        .chain(std::iter::once(&for_expr.value_expr))
+        .map(|expression| Term {
+            scope: scope.clone(),
+            ..term.narrowed(expression, path.unwrap_or_default())
+        })
+        .collect()
+}
+
+fn collect<'a>(term: &Term<'a>, found: &mut Vec<Site<'a>>) {
+    if let Some(parts) = narrow(term) {
+        for part in &parts {
+            collect(part, found);
+        }
+        return;
+    }
+    let mut visit = |expression: &'a Expression| collect(&term.child(expression), found);
+    match term.expression {
+        Expression::Variable(variable) => found.push(Site {
+            head: variable.value().as_str(),
+            path: term.path.clone(),
+            scope: term.scope.clone(),
+            file: term.file,
+            offset: term.expression.span(),
+        }),
+        Expression::FuncCall(call) => {
+            for argument in call.args.iter() {
+                visit(argument);
+            }
+        }
+        Expression::UnaryOp(operation) => visit(&operation.expr),
+        Expression::BinaryOp(operation) => {
+            visit(&operation.lhs_expr);
+            visit(&operation.rhs_expr);
+        }
+        Expression::Array(array) => {
+            for element in array.iter() {
+                visit(element);
+            }
+        }
+        Expression::Object(object) => {
+            for (key, value) in object.iter() {
+                if object_key(key).is_some_and(is_ignored_key) {
+                    continue;
+                }
+                if let ObjectKey::Expression(expression) = key {
+                    visit(expression);
+                }
+                visit(value.expr());
+            }
+        }
+        Expression::ForExpr(for_expr) => {
+            for result in for_results(term, for_expr, None) {
+                collect(&result, found);
+            }
+        }
         Expression::StringTemplate(template) => {
             for element in template {
                 collect_element(term, element, found);
@@ -496,7 +623,10 @@ fn collect<'a>(term: &Term<'a>, found: &mut Vec<Site<'a>>) {
         Expression::Null(_)
         | Expression::Bool(_)
         | Expression::Number(_)
-        | Expression::String(_) => {}
+        | Expression::String(_)
+        | Expression::Traversal(_)
+        | Expression::Parenthesis(_)
+        | Expression::Conditional(_) => {}
     }
 }
 
@@ -529,30 +659,6 @@ fn segment(operator: &TraversalOperator) -> Segment {
     }
 }
 
-fn collect_for<'a>(term: &Term<'a>, for_expr: &'a ForExpr, found: &mut Vec<Site<'a>>) {
-    let intro = &for_expr.intro;
-    let mut scope = term
-        .scope
-        .bind(intro.value_var.value().as_str(), &intro.collection_expr);
-    if let Some(key) = &intro.key_var {
-        scope = scope.bind(key.value().as_str(), &intro.collection_expr);
-    }
-    let path = term.path.get(1..).unwrap_or_default();
-    for expression in for_expr
-        .key_expr
-        .iter()
-        .chain(std::iter::once(&for_expr.value_expr))
-    {
-        collect(
-            &Term {
-                scope: scope.clone(),
-                ..term.narrowed(expression, path)
-            },
-            found,
-        );
-    }
-}
-
 fn collect_template<'a>(term: &Term<'a>, template: &'a Template, found: &mut Vec<Site<'a>>) {
     for element in template {
         collect_element(term, element, found);
@@ -574,12 +680,11 @@ fn collect_element<'a>(term: &Term<'a>, element: &'a Element, found: &mut Vec<Si
             }
             Directive::For(repeat) => {
                 let repeat = &repeat.for_expr;
-                let mut scope = term
-                    .scope
-                    .bind(repeat.value_var.value().as_str(), &repeat.collection_expr);
-                if let Some(key) = &repeat.key_var {
-                    scope = scope.bind(key.value().as_str(), &repeat.collection_expr);
-                }
+                let scope = term.scope.looping(
+                    repeat.key_var.as_ref().map(|key| key.value().as_str()),
+                    repeat.value_var.value().as_str(),
+                    &repeat.collection_expr,
+                );
                 let inner = Term {
                     scope,
                     ..term.clone()

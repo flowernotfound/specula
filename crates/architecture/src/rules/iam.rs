@@ -1,9 +1,9 @@
 use std::collections::{BTreeSet, HashMap};
 
-use super::Graph;
+use super::{Graph, Search};
 use crate::catalog::ModuleClass;
 use crate::model::Rule;
-use crate::policy::{Reader, Statement};
+use crate::policy::{Action, AllowStatement, Reader};
 use crate::tree::NodeId;
 
 const ROLE_KEYS: [&str; 15] = [
@@ -24,15 +24,13 @@ const ROLE_KEYS: [&str; 15] = [
     "credentials",
 ];
 
-/// Actions that take messages or records out of the resource.
-const RECEIVE_ACTIONS: [&str; 3] = [
+const MESSAGE_RECEIVE_ACTIONS: [&str; 3] = [
     "sqs:ReceiveMessage",
     "kinesis:GetRecords",
     "dynamodb:GetRecords",
 ];
 
-/// Actions that a consumer needs besides the receiving ones.
-const CONSUMER_ACTIONS: [&str; 12] = [
+const ACTIONS_THAT_KEEP_RECEIVE_ONLY: [&str; 12] = [
     "sqs:DeleteMessage",
     "sqs:GetQueueAttributes",
     "sqs:GetQueueUrl",
@@ -47,28 +45,39 @@ const CONSUMER_ACTIONS: [&str; 12] = [
     "dynamodb:ListStreams",
 ];
 
-fn only_receives(actions: &[String]) -> bool {
-    let receives = |action: &String| RECEIVE_ACTIONS.contains(&action.as_str());
+fn only_receives(actions: &[Action]) -> bool {
+    let is_one_of = |action: &Action, names: &[&str]| match action {
+        Action::Named(action) => names.iter().any(|name| action.eq_ignore_ascii_case(name)),
+        Action::Unreadable => false,
+    };
+    let receives = |action: &Action| is_one_of(action, &MESSAGE_RECEIVE_ACTIONS);
     actions.iter().any(receives)
         && actions
             .iter()
-            .all(|action| receives(action) || CONSUMER_ACTIONS.contains(&action.as_str()))
+            .all(|action| receives(action) || is_one_of(action, &ACTIONS_THAT_KEEP_RECEIVE_ONLY))
 }
 
-/// A permission to write logs names the function that logs, which is not a dependency.
-fn only_logs(actions: &[String]) -> bool {
-    !actions.is_empty() && actions.iter().all(|action| action.starts_with("logs:"))
+fn only_writes_logs(actions: &[Action]) -> bool {
+    !actions.is_empty()
+        && actions.iter().all(|action| match action {
+            Action::Named(action) => action.to_ascii_lowercase().starts_with("logs:"),
+            Action::Unreadable => false,
+        })
 }
 
 pub(super) fn find(graph: &mut Graph) {
     let policies = policies(graph);
+    let with_targets = graph.event_components_with_targets();
     for component in graph.components.clone() {
+        if with_targets.contains(&component) {
+            continue;
+        }
         let mut roles = role_nodes(graph, component);
         if graph.module_class(component).is_some() {
             roles.insert(component);
         }
         for statement in roles.iter().filter_map(|role| policies.get(role)).flatten() {
-            if only_logs(&statement.actions) {
+            if only_writes_logs(&statement.actions) {
                 continue;
             }
             for (resource, location) in &statement.resources {
@@ -82,14 +91,14 @@ pub(super) fn find(graph: &mut Graph) {
     }
 }
 
-/// The roles, and the modules that make roles, that a component uses.
 fn role_nodes(graph: &Graph, component: NodeId) -> BTreeSet<NodeId> {
     let terms = graph.attributes(&graph.bodies(component), |names| {
         names.iter().any(|name| ROLE_KEYS.contains(name))
     });
     let mut inner = Vec::new();
+    let mut search = Search::new(&ROLE_KEYS, None);
     for term in graph.attributes(&graph.bodies(component), |_| true) {
-        super::search(&term, &ROLE_KEYS, &mut inner);
+        search.visit(&term, &mut inner);
     }
     terms
         .iter()
@@ -114,9 +123,8 @@ fn resolve_role(graph: &Graph, node: NodeId) -> BTreeSet<NodeId> {
     }
 }
 
-/// The statements of the policies attached to each role or module.
-fn policies(graph: &Graph) -> HashMap<NodeId, Vec<Statement>> {
-    let mut found: HashMap<NodeId, Vec<Statement>> = HashMap::new();
+fn policies(graph: &Graph) -> HashMap<NodeId, Vec<AllowStatement>> {
+    let mut found: HashMap<NodeId, Vec<AllowStatement>> = HashMap::new();
     for node in 0..graph.tree.nodes.len() {
         let body = [graph.body(node)];
         let attributes = |key: &str| graph.attributes(&body, |names| names == [key]);

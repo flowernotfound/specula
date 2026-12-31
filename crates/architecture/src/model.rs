@@ -1,7 +1,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-/// A file to analyze. `path` is relative to the repository root.
+/// `path` is relative to the repository root.
 #[derive(Debug, Clone, Copy)]
 pub struct SourceFile<'a> {
     pub path: &'a Path,
@@ -11,6 +11,7 @@ pub struct SourceFile<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Architecture {
     /// One diagram per environment, the one with the most components first.
+    /// An environment with neither components nor problems has no diagram.
     pub diagrams: Vec<Diagram>,
     pub problems: Vec<Problem>,
 }
@@ -51,7 +52,7 @@ impl fmt::Display for ComponentId {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Component {
     pub id: ComponentId,
-    /// The initial display name. It is not unique.
+    /// The display name. It is not unique.
     pub name: String,
     pub kind: Kind,
     pub service: &'static str,
@@ -118,7 +119,7 @@ pub struct Location {
 pub enum Problem {
     /// A file that could not be parsed. Nothing in it is part of the result.
     Syntax { location: Location, message: String },
-    /// A module call whose components are not part of the result.
+    /// A module call that is not expanded.
     UnresolvedModule { location: Location, source: String },
     /// A resource type that is not in the table of types.
     UnsupportedResource {

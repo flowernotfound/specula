@@ -19,7 +19,6 @@ const ENVIRONMENT_WORDS: [&str; 15] = [
 ];
 const ENVIRONMENT_PARENTS: [&str; 3] = ["envs", "env", "environments"];
 
-/// The environment that the path of a root directory names.
 pub(crate) fn environment(root: &Path) -> Option<String> {
     let mut under_parent = false;
     for part in root.components() {

@@ -23,7 +23,6 @@ pub(crate) enum Child {
 pub(crate) struct Instance<'a> {
     pub(crate) module: &'a Module<'a>,
     directory: &'a Path,
-    /// The address prefix, such as `module.api.`.
     pub(crate) prefix: String,
     pub(crate) name: Option<&'a str>,
     pub(crate) caller: Option<(usize, &'a Call<'a>)>,
@@ -69,8 +68,6 @@ impl<'a> Expander<'a> {
         self.problems
     }
 
-    /// The directories that no other directory calls are roots. Directories that none of them
-    /// reaches, such as modules that call each other, become roots one by one in path order.
     pub(crate) fn expand_roots(&mut self) -> Vec<Tree<'a>> {
         let modules = self.modules;
         let called: BTreeSet<PathBuf> = modules

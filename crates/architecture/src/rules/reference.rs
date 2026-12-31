@@ -1,7 +1,6 @@
 use super::Graph;
 use crate::model::Rule;
 
-/// Attributes and blocks whose references do not express a dependency, or that another rule reads.
 const IGNORED: [&str; 31] = [
     "access_log_settings",
     "access_logs",
@@ -36,8 +35,10 @@ const IGNORED: [&str; 31] = [
     "version",
 ];
 
-/// Arguments that give the resource its own name or a note, when they are not inside a block.
-fn is_label(resource_type: Option<&str>, name: &str) -> bool {
+fn is_label(resource_type: Option<&str>, names: &[&str]) -> bool {
+    let &[name] = names else {
+        return false;
+    };
     match name {
         "name" | "name_prefix" | "description" => true,
         "bucket" => resource_type == Some("aws_s3_bucket"),
@@ -77,11 +78,9 @@ fn is_ignored(resource_type: Option<&str>, name: &str) -> bool {
 pub(super) fn find(graph: &mut Graph) {
     for component in graph.components.clone() {
         let resource_type = graph.resource_type(component);
-        let is_pipe = resource_type == Some("aws_pipes_pipe");
         let terms = graph.attributes(&graph.bodies(component), |names| {
             !names.iter().any(|name| is_ignored(resource_type, name))
-                && !matches!(names, [name] if is_label(resource_type, name))
-                && !(is_pipe && names.first() == Some(&"source"))
+                && !is_label(resource_type, names)
         });
         for term in terms {
             for (target, location) in graph.resolver.references(&term) {

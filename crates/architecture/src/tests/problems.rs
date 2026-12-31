@@ -13,7 +13,7 @@ fn location(path: &str, line: usize) -> Location {
 // Summary: What cannot be analyzed is reported while the rest is still returned.
 #[test]
 fn problems_are_reported_beside_the_result() {
-    // Arrange: A broken file, two unknown modules and two resources of an unknown type.
+    // Arrange: A broken file, an external module, a missing one and two resources of an unknown type.
     let main = r#"resource "aws_sqs_queue" "orders" {}
 resource "aws_unheard_of" "b" {}
 module "remote" {
@@ -123,7 +123,7 @@ module "again" {
 // Summary: A module source outside the repository is reported and its caller is still analyzed.
 #[test]
 fn source_outside_the_repository_is_unresolved() {
-    // Arrange: A call that goes above the repository root.
+    // Arrange: A call above the repository root, beside a directory of the same name.
     let main = r#"resource "aws_lambda_function" "checkout" {
   environment {
     variables = { QUEUE = module.shared.url }
@@ -138,7 +138,7 @@ module "shared" {
     // Act: Analyze the files.
     let result = analyze_files(&[("app/main.tf", main), ("shared/main.tf", shared)]);
 
-    // Assert: The directory of the same name inside the repository is not used in its place.
+    // Assert: Both directories are analyzed, no dependency joins them and the call is reported.
     assert_eq!(
         components(&result),
         ["app:aws_lambda_function.checkout", "shared:aws_sqs_queue.a"]
@@ -177,11 +177,33 @@ fn expansion_stops_at_the_depth_limit() {
 
     // Assert: The root and 16 levels below it are expanded, and d17 starts a tree of its own.
     assert_eq!(components(&result).len(), 20);
+    assert!(components(&result).contains(&"d17:aws_sqs_queue.q".to_string()));
     assert_eq!(
         result.problems[0],
         Problem::UnresolvedModule {
             location: location("d16/main.tf", 2),
             source: "../d17".to_string()
         }
+    );
+}
+
+// Summary: Module calls beyond 2,000 expansions are reported.
+#[test]
+fn expansion_stops_at_the_count_limit() {
+    // Arrange: A root that calls an empty module 2,001 times.
+    let main: String = (0..2001)
+        .map(|index| format!("module \"m{index:04}\" {{ source = \"./child\" }}\n"))
+        .collect();
+
+    // Act: Analyze the two directories.
+    let result = analyze_files(&[("main.tf", &main), ("child/main.tf", "")]);
+
+    // Assert: Only the last call is unresolved.
+    assert_eq!(
+        result.problems,
+        [Problem::UnresolvedModule {
+            location: location("main.tf", 2001),
+            source: "./child".to_string()
+        }]
     );
 }
