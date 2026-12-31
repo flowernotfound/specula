@@ -26,6 +26,7 @@ DEPENDENCIES = {
     "launch": [("project", None), ("session", None)],
     "update": [],
     "restore": [],
+    "architecture": [("project", "dev")],
     "ui": [
         ("gpui", None),
         ("project", None),
