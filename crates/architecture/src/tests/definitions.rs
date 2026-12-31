@@ -206,14 +206,13 @@ fn actions_without_output_are_blanked() {
 fn actions_with_output_are_values() {
     let cases = [
         ("a variable", "{{ $cpu }}"),
-        ("a variable in a list", "[{{ $cpu }}, 1]"),
         ("a comparison of a variable", "{{ eq $cpu \"a=b\" }}"),
         ("a template", "{{ template \"a\" }}"),
         ("a block", "{{ block \"a\" . }}{{ end }}"),
     ];
     for (name, action) in cases {
-        // Arrange: A task definition whose value is the action.
-        let task = format!("{{\"cpu\": {action}, \"containerDefinitions\": []}}");
+        // Arrange: A task definition with a list whose first item is the action.
+        let task = format!("{{\"cpu\": [{action}, 1], \"containerDefinitions\": []}}");
 
         // Act: Analyze it.
         let result = analyze_files(&[("task-def.json", &task)]);

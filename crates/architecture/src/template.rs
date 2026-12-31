@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet};
 use crate::resolve::Segment;
 use crate::tfstate;
 
-/// The first code point of the private use planes. Action `n` is replaced with this plus `n`, and an action that
-/// writes nothing with spaces.
+/// The first code point of the private use planes. Action `n` is replaced with this plus `n`, and
+/// an action that writes nothing with spaces.
 const FIRST_PLACEHOLDER: u32 = 0xF0000;
 
 pub(crate) const NAME_SEPARATORS: [char; 3] = ['-', '_', '/'];

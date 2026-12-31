@@ -998,3 +998,95 @@ resource "aws_ecs_service" "b" {
         assert_eq!(dependencies(&result), [expected], "{name}");
     }
 }
+
+// Summary: A balancer with only a reference dependency still reaches who allows its group.
+#[test]
+fn a_balancer_without_routing_keeps_its_security_group_dependency() {
+    // Arrange: A balancer that names a bucket, whose group a function allows.
+    let main = r#"resource "aws_s3_bucket" "logs" {}
+resource "aws_security_group" "web" {}
+resource "aws_security_group" "app" {
+  ingress {
+    security_groups = [aws_security_group.web.id]
+  }
+}
+resource "aws_lb" "store" {
+  security_groups        = [aws_security_group.web.id]
+  desync_mitigation_mode = aws_s3_bucket.logs.id
+}
+resource "aws_lambda_function" "api" {
+  vpc_config {
+    security_group_ids = [aws_security_group.app.id]
+  }
+}
+"#;
+
+    // Act: Analyze the file.
+    let result = analyze_files(&[("main.tf", main)]);
+
+    // Assert: The balancer depends on the bucket and on the function.
+    assert_eq!(
+        dependencies(&result),
+        [
+            "aws_lb.store -> aws_lambda_function.api | SecurityGroup main.tf:5",
+            "aws_lb.store -> aws_s3_bucket.logs | Reference main.tf:10",
+        ]
+    );
+}
+
+// Summary: The targets of each balancer limit only the dependencies of that balancer.
+#[test]
+fn each_balancer_has_its_own_targets() {
+    // Arrange: Two balancers with one target each, where the second target allows the first balancer.
+    let main = r#"resource "aws_security_group" "web" {}
+resource "aws_security_group" "app" {
+  ingress {
+    security_groups = [aws_security_group.web.id]
+  }
+}
+resource "aws_lb" "a" {
+  security_groups = [aws_security_group.web.id]
+}
+resource "aws_lb" "b" {}
+resource "aws_lb_listener" "a" {
+  load_balancer_arn = aws_lb.a.arn
+  default_action {
+    target_group_arn = aws_lb_target_group.jobs.arn
+  }
+}
+resource "aws_lb_listener" "b" {
+  load_balancer_arn = aws_lb.b.arn
+  default_action {
+    target_group_arn = aws_lb_target_group.api.arn
+  }
+}
+resource "aws_lb_target_group" "jobs" {}
+resource "aws_lb_target_group" "api" {}
+resource "aws_lambda_function" "jobs" {}
+resource "aws_lambda_function" "api" {
+  vpc_config {
+    security_group_ids = [aws_security_group.app.id]
+  }
+}
+resource "aws_lb_target_group_attachment" "jobs" {
+  target_group_arn = aws_lb_target_group.jobs.arn
+  target_id        = aws_lambda_function.jobs.arn
+}
+resource "aws_lb_target_group_attachment" "api" {
+  target_group_arn = aws_lb_target_group.api.arn
+  target_id        = aws_lambda_function.api.arn
+}
+"#;
+
+    // Act: Analyze the file.
+    let result = analyze_files(&[("main.tf", main)]);
+
+    // Assert: Each balancer depends only on its target.
+    assert_eq!(
+        dependencies(&result),
+        [
+            "aws_lb.a -> aws_lambda_function.jobs | Routing main.tf:33",
+            "aws_lb.b -> aws_lambda_function.api | Routing main.tf:37",
+        ]
+    );
+}

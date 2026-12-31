@@ -21,6 +21,8 @@ const MAX_WRITTEN_DEPTH: usize = 32;
 /// The references of all definitions together. A definition whose references do not fit in what
 /// is left is returned without dependencies.
 const MAX_WRITTEN_REFERENCES: usize = 100_000;
+/// An index of more digits is written as a string.
+const MAX_NUMBER_DIGITS: usize = 15;
 
 pub(crate) struct Definition {
     id: ComponentId,
@@ -446,7 +448,7 @@ fn traversal(address: &[Segment]) -> String {
                 written.push_str(name);
             }
             Segment::Attribute(key) | Segment::Index(Some(key)) => {
-                if !key.is_empty() && key.bytes().all(|byte| byte.is_ascii_digit()) {
+                if is_number(key) {
                     let _ = write!(written, "[{key}]");
                 } else {
                     let _ = write!(written, "[{}]", quoted(key));
@@ -463,6 +465,14 @@ fn is_identifier(name: &str) -> bool {
         && name
             .chars()
             .all(|character| character.is_ascii_alphanumeric() || "_-".contains(character))
+}
+
+/// Whether an HCL number of these digits names the same element as the string of them.
+fn is_number(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= MAX_NUMBER_DIGITS
+        && key.bytes().all(|byte| byte.is_ascii_digit())
+        && (key == "0" || !key.starts_with('0'))
 }
 
 /// An HCL string literal without interpolations.

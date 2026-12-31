@@ -358,6 +358,10 @@ fn unreadable_and_commented_calls_give_nothing() {
             "a call in a comment",
             "x{{/* tfstate \"output.queue_url\" */}}",
         ),
+        (
+            "a call in a comment of an action with output",
+            "{{ env `X` /* tfstate `output.queue_url` */ }}",
+        ),
     ];
     for (name, value) in cases {
         // Arrange: A task definition with the value.
@@ -530,6 +534,13 @@ fn definitions_over_the_reference_limit_have_no_dependencies() {
         ("b/task-def.json", &task(100_000)),
         ("c/task-def.json", &task(1)),
     ]);
+    let roots: Vec<String> = result
+        .diagrams
+        .iter()
+        .flat_map(|diagram| &diagram.components)
+        .filter(|component| component.id.as_str().ends_with("task-def.json"))
+        .map(|component| component.root.display().to_string())
+        .collect();
 
     // Assert: Each is a component.
     let definitions: Vec<String> = components(&result)
@@ -550,4 +561,105 @@ fn definitions_over_the_reference_limit_have_no_dependencies() {
         found,
         ["b:task-def.json -> aws_sqs_queue.jobs | Reference b/task-def.json:1"]
     );
+
+    // Assert: Only the definition that fits is in the root of Terraform.
+    assert_eq!(roots, ["a", "", "c"]);
+}
+
+// Summary: An index of digits selects its element, and an index of no element selects all of them.
+#[test]
+fn an_index_of_digits_selects_the_element_as_written() {
+    const COLLECTIONS: &str = r#"resource "aws_sqs_queue" "jobs" {}
+resource "aws_s3_bucket" "files" {}
+output "map" { value = { "1" = aws_s3_bucket.files.arn, "01" = aws_sqs_queue.jobs.url } }
+output "list" { value = [aws_s3_bucket.files.arn, aws_sqs_queue.jobs.url] }"#;
+    let queue = ["task-def.json -> aws_sqs_queue.jobs | Reference task-def.json:2"];
+    let both = [
+        "task-def.json -> aws_s3_bucket.files | Reference task-def.json:2",
+        "task-def.json -> aws_sqs_queue.jobs | Reference task-def.json:2",
+    ];
+    let long = format!("output.map['{}']", "9".repeat(400));
+    let cases: [(&str, &str, &[&str]); 4] = [
+        ("a key with a leading zero", "output.map['01']", &queue),
+        ("a number of a list", "output.list[1]", &queue),
+        ("a number after a dot", "output.list.1", &queue),
+        ("400 digits", &long, &both),
+    ];
+    for (name, address, expected) in cases {
+        // Arrange: A task definition with the address.
+        let task = format!("{{\"containerDefinitions\": [\n\"{{{{ tfstate `{address}` }}}}\"]}}");
+
+        // Act: Analyze it.
+        let result = analyze_files(&[("main.tf", COLLECTIONS), ("task-def.json", &task)]);
+
+        // Assert: The dependencies are those of the case, without a problem.
+        assert_eq!(dependencies(&result), expected, "{name}");
+        assert_eq!(result.problems, [], "{name}");
+    }
+}
+
+// Summary: An interpolation in a key is not read as an expression.
+#[test]
+fn a_key_is_not_read_as_an_expression() {
+    // Arrange: A label whose key names the bucket and whose value names the queue.
+    let terraform = r#"resource "aws_sqs_queue" "jobs" {}
+resource "aws_s3_bucket" "files" {}
+output "queue_url" { value = aws_sqs_queue.jobs.url }"#;
+    let task = r#"{"containerDefinitions": [{"dockerLabels":
+  {"${aws_s3_bucket.files.arn}": "{{ tfstate `output.queue_url` }}"}}]}"#;
+
+    // Act: Analyze them.
+    let result = analyze_files(&[("main.tf", terraform), ("task-def.json", task)]);
+
+    // Assert: Only the reference of the value gives a dependency.
+    assert_eq!(
+        dependencies(&result),
+        ["task-def.json -> aws_sqs_queue.jobs | Reference task-def.json:2"]
+    );
+}
+
+// Summary: Repeated keys nested in each other keep the definition.
+#[test]
+fn deeply_nested_repeated_keys_keep_the_definition() {
+    // Arrange: 62 mappings that each write one key twice, around the last reference.
+    let reference = r#""{{ tfstate `output.queue_url` }}""#;
+    let mut value = reference.to_string();
+    for _ in 0..62 {
+        value = format!(r#"{{"a": {reference}, "a": {value}}}"#);
+    }
+    let task = format!(r#"{{"containerDefinitions": [{value}]}}"#);
+
+    // Act: Analyze the task definition.
+    let result = analyze_files(&[("main.tf", TERRAFORM), ("task-def.json", &task)]);
+    let found: Vec<String> = dependencies(&result)
+        .into_iter()
+        .filter(|dependency| dependency.starts_with("task-def.json"))
+        .collect();
+
+    // Assert: The queue is found, without a problem.
+    assert_eq!(
+        found,
+        ["task-def.json -> aws_sqs_queue.jobs | Reference task-def.json:1"]
+    );
+    assert_eq!(result.problems, []);
+}
+
+// Summary: A part of an address that starts with a digit is followed.
+#[test]
+fn a_name_that_starts_with_a_digit_is_followed() {
+    // Arrange: An output with a map whose key starts with a digit.
+    let terraform = r#"resource "aws_sqs_queue" "jobs" {}
+resource "aws_s3_bucket" "files" {}
+output "q" { value = { "1st" = aws_sqs_queue.jobs.url, "2nd" = aws_s3_bucket.files.arn } }"#;
+    let task = r#"{"containerDefinitions": ["{{ tfstate `output.q.1st` }}"]}"#;
+
+    // Act: Analyze them.
+    let result = analyze_files(&[("main.tf", terraform), ("task-def.json", task)]);
+
+    // Assert: Only the queue of that key is found, without a problem.
+    assert_eq!(
+        dependencies(&result),
+        ["task-def.json -> aws_sqs_queue.jobs | Reference task-def.json:1"]
+    );
+    assert_eq!(result.problems, []);
 }
