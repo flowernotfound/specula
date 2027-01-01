@@ -1656,7 +1656,7 @@ mod tests {
     // Summary: The environment and the directory chosen in the diagram are written at quit.
     #[gpui::test]
     fn quit_writes_the_chosen_environment_and_directory(cx: &mut TestAppContext) {
-        // Arrange: A diagram of a folder with two environments, opened and zoomed by its keys.
+        // Arrange: A diagram of a folder with two environments, opened by its key.
         let fixture = setup_with_script(cx, ECHO_SCRIPT);
         let (_dir, root) = architecture_project();
         launch(cx, Some(Target::Folder(root.clone())), true);
@@ -1665,10 +1665,14 @@ mod tests {
         wait_for_diagrams(cx);
         let view = architecture_views(cx)[0].clone();
         let initial = cx.update(|cx| view.read(cx).zoom()).unwrap();
+
+        // Act: Press the zoom-out key of the diagram.
         type_keys(cx, "cmd--");
+
+        // Assert: The diagram zooms out.
         assert!(cx.update(|cx| view.read(cx).zoom()).unwrap() < initial);
 
-        // Act: Choose `dev` and then one of its directories, and quit.
+        // Act: Choose dev and then one of its directories, and quit.
         click_on(cx, "architecture-environment");
         click_on(cx, "architecture-environments-item:dev");
         wait_for_diagrams(cx);
@@ -1712,8 +1716,7 @@ mod tests {
         assert_eq!(layout(cx), windows);
     }
 
-    // Summary: A saved environment and directory that are gone become the default diagram with
-    // every directory.
+    // Summary: A saved environment that is gone becomes the default diagram with every directory.
     #[gpui::test]
     fn launch_replaces_a_gone_environment_with_the_default(cx: &mut TestAppContext) {
         // Arrange: A saved diagram of an environment that the folder does not have.

@@ -315,7 +315,8 @@ resource "aws_vpc_security_group_ingress_rule" "events" {
     );
 }
 
-// Summary: The security groups of a schedule and of a target belong to the container that they start.
+// Summary: The security groups for a start belong to the started container, and those for the
+// source of a pipe belong to the pipe.
 #[test]
 fn security_groups_of_a_start_belong_to_the_started_container() {
     let database = r#"
@@ -416,6 +417,38 @@ module "restock" {
             &[
                 "aws_cloudwatch_event_rule.cleanup -> aws_lambda_function.cleanup | Trigger main.tf:14",
                 "aws_scheduler_schedule.report -> aws_sqs_queue.jobs | Reference main.tf:5",
+            ],
+        ),
+        (
+            "a pipe that connects to its source and starts a task",
+            r#"resource "aws_security_group" "poll" {}
+resource "aws_vpc_security_group_ingress_rule" "poll" {
+  security_group_id            = aws_security_group.books.id
+  referenced_security_group_id = aws_security_group.poll.id
+}
+resource "aws_pipes_pipe" "report" {
+  target = aws_ecs_task_definition.report.arn
+  source_parameters {
+    self_managed_kafka_parameters {
+      vpc {
+        security_groups = [aws_security_group.poll.id]
+      }
+    }
+  }
+  target_parameters {
+    ecs_task_parameters {
+      network_configuration {
+        aws_vpc_configuration {
+          security_groups = [aws_security_group.report.id]
+        }
+      }
+    }
+  }
+}"#,
+            &[
+                "aws_ecs_task_definition.report -> aws_db_instance.books | SecurityGroup main.tf:28",
+                "aws_pipes_pipe.report -> aws_db_instance.books | SecurityGroup main.tf:4",
+                "aws_pipes_pipe.report -> aws_ecs_task_definition.report | Reference main.tf:7",
             ],
         ),
     ];

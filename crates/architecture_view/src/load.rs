@@ -1,11 +1,11 @@
-//! Reading and analyzing the folder, on threads that have the stack both need.
+//! Reading and analyzing the folder, on threads that have a large stack.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use architecture::{Diagram, Problem, SourceFile};
 
-// `dugong::layout` recurses over the depth of the graph, and GPUI background threads have small
+// `hcl-edit` parses nested values by recursion, and GPUI background threads on macOS have 512 KB
 // stacks.
 const STACK_BYTES: usize = 8 * 1024 * 1024;
 
@@ -102,6 +102,20 @@ mod tests {
         assert!(analyzed.has_sources);
     }
 
+    // Summary: A folder whose only source is not UTF-8 has sources.
+    #[test]
+    fn an_unreadable_source_alone_is_a_source() {
+        // Arrange: A folder with one file that is not UTF-8.
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("latin.tf"), b"# caf\xe9\n").unwrap();
+
+        // Act: Analyze the folder.
+        let analyzed = analyze_folder(folder.path());
+
+        // Assert: There are sources.
+        assert!(analyzed.has_sources);
+    }
+
     // Summary: A folder without Terraform or task definition files has no sources.
     #[test]
     fn a_folder_of_other_files_has_no_sources() {
@@ -125,5 +139,26 @@ mod tests {
 
         // Assert: Receiving fails.
         assert!(receiver.recv_blocking().is_err());
+    }
+
+    fn descend_4mb(top: usize) -> usize {
+        let frame = std::hint::black_box([1u8; 4096]);
+        if top - (frame.as_ptr() as usize) >= 4 * 1024 * 1024 {
+            return 0;
+        }
+        descend_4mb(top) + usize::from(std::hint::black_box(&frame)[0])
+    }
+
+    // Summary: The thread of the work has room for 4MB of recursion.
+    #[test]
+    fn a_thread_has_a_deep_stack() {
+        // Act: Recurse over 4MB of stack on the thread.
+        let receiver = on_thread("deep", || {
+            let top = 0u8;
+            descend_4mb(std::hint::black_box(&top) as *const u8 as usize)
+        });
+
+        // Assert: The work ends.
+        assert!(receiver.recv_blocking().unwrap() > 0);
     }
 }

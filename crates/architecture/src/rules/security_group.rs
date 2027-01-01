@@ -61,8 +61,12 @@ fn members(graph: &Graph) -> HashMap<NodeId, BTreeSet<NodeId>> {
         } else {
             BTreeSet::from([component])
         };
-        for group in groups(graph, &graph.bodies(component)) {
+        let bodies = graph.bodies(component);
+        for group in groups(graph, &bodies, |names| !is_pipe_source(names)) {
             members.entry(group).or_default().extend(&holders);
+        }
+        for group in groups(graph, &bodies, is_pipe_source) {
+            members.entry(group).or_default().insert(component);
         }
         if graph.module_class(component).is_some()
             || graph.resource_type(component) == Some("aws_eks_cluster")
@@ -82,24 +86,33 @@ fn members(graph: &Graph) -> HashMap<NodeId, BTreeSet<NodeId>> {
             .flat_map(|(target, _)| graph.owners(target))
             .collect::<Vec<_>>();
         let holders = containers(graph, started);
-        for group in groups(graph, &body) {
+        for group in groups(graph, &body, |_| true) {
             members.entry(group).or_default().extend(&holders);
         }
     }
     members
 }
 
-fn groups(graph: &Graph, bodies: &[NodeBody<'_>]) -> BTreeSet<NodeId> {
+fn groups(
+    graph: &Graph,
+    bodies: &[NodeBody<'_>],
+    wanted: impl Fn(&[&str]) -> bool,
+) -> BTreeSet<NodeId> {
     graph
         .attributes(bodies, |names| {
-            names.iter().any(|name| name.contains("security_group")) && !is_rule(names)
+            names.iter().any(|name| name.contains("security_group"))
+                && !is_rule(names)
+                && wanted(names)
         })
         .iter()
         .flat_map(|term| graph.resolver.nodes(term))
         .collect()
 }
 
-/// A schedule or a workflow passes its security groups to the tasks that it starts.
+fn is_pipe_source(names: &[&str]) -> bool {
+    names.first() == Some(&"source_parameters")
+}
+
 fn starts_what_it_configures(graph: &Graph, component: NodeId) -> bool {
     matches!(
         graph.component_class(component),

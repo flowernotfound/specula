@@ -7,7 +7,6 @@ const COLUMN_GAP: f64 = 160.0;
 const ROW_GAP: f64 = 12.0;
 const EDGE_GAP: f64 = 10.0;
 const MARGIN: f32 = 8.0;
-const END_CLEARANCE: f32 = 40.0;
 const GRID_MIN_WIDTH: f32 = 1200.0;
 const GRID_GAP: f32 = 12.0;
 const HEADING_GAP: f32 = 32.0;
@@ -66,7 +65,8 @@ pub(crate) struct Arrangement {
     pub(crate) size: Size,
 }
 
-/// Places callers left of callees. `edges` are pairs of indexes into `sizes`, caller first.
+/// Places callers left of callees, except that some edges of a cycle go from right to left.
+/// `edges` are pairs of indexes into `sizes`, caller first.
 pub(crate) fn arrange(sizes: &[Size], edges: &[(usize, usize)]) -> Result<Arrangement, String> {
     let mut connected = vec![false; sizes.len()];
     for &(from, to) in edges {
@@ -180,13 +180,7 @@ fn route(from: Rect, to: Rect, points: &[Point]) -> Vec<Point> {
         x: end_x,
         y: to.y + to.height / 2.0,
     };
-    let low = start.x.min(end.x) + END_CLEARANCE;
-    let high = start.x.max(end.x) - END_CLEARANCE;
-    let between = points
-        .iter()
-        .skip(1)
-        .take(points.len().saturating_sub(2))
-        .filter(|point| point.x > low && point.x < high);
+    let between = points.iter().skip(1).take(points.len().saturating_sub(2));
     std::iter::once(start)
         .chain(between.copied())
         .chain(std::iter::once(end))
@@ -276,7 +270,7 @@ mod tests {
         }
     }
 
-    // Summary: A callee is right of its caller except for the edge that closes a cycle.
+    // Summary: Each callee of a chain is right of its caller.
     #[test]
     fn callers_are_left_of_callees() {
         // Act: Arrange a chain.
@@ -318,6 +312,41 @@ mod tests {
         assert!(backward > 0);
     }
 
+    // Summary: A dependency that skips columns crosses no component and goes only toward its callee.
+    #[test]
+    fn routes_pass_between_the_components() {
+        // Arrange: A chain of four with dependencies that skip one and two columns.
+        let edges = [(0, 1), (1, 2), (2, 3), (0, 2), (0, 3)];
+
+        // Act: Arrange it.
+        let arrangement = arrange(&sizes(4), &edges).unwrap();
+
+        // Assert: No point of a drawn curve is inside another component, and x never goes back.
+        for (&(from, to), route) in edges.iter().zip(&arrangement.routes) {
+            let mut x = route[0].x;
+            for ends in route.windows(2) {
+                let (first, second) = crate::draw::controls(ends[0], ends[1]);
+                for step in 0..=100 {
+                    let t = step as f32 / 100.0;
+                    let at = |a: f32, b: f32, c: f32, d: f32| {
+                        let u = 1.0 - t;
+                        u * u * u * a + 3.0 * u * u * t * b + 3.0 * u * t * t * c + t * t * t * d
+                    };
+                    let point = Point {
+                        x: at(ends[0].x, first.x, second.x, ends[1].x),
+                        y: at(ends[0].y, first.y, second.y, ends[1].y),
+                    };
+                    for (index, rect) in arrangement.rects.iter().enumerate() {
+                        let crossed = index != from && index != to && rect.contains(point);
+                        assert!(!crossed, "{from} -> {to} crosses {index} at {point:?}");
+                    }
+                    assert!(point.x >= x - 0.01, "{from} -> {to} goes back at {point:?}");
+                    x = point.x;
+                }
+            }
+        }
+    }
+
     // Summary: Components without a dependency form a grid below the others, under a heading.
     #[test]
     fn isolated_components_are_below_the_graph() {
@@ -333,15 +362,21 @@ mod tests {
         for rect in &arrangement.rects[5..] {
             assert!(rect.y >= isolated.heading.y + HEADING_HEIGHT);
         }
+
+        // Assert: The size of the diagram holds every rectangle.
+        for rect in &arrangement.rects {
+            assert!(rect.x + rect.width <= arrangement.size.width, "{rect:?}");
+            assert!(rect.y + rect.height <= arrangement.size.height, "{rect:?}");
+        }
     }
 
     // Summary: Every component of the grid is as wide as the widest one in it.
     #[test]
     fn the_grid_has_one_column_width() {
-        // Act: Arrange components of widths 120, 180 and 240 without a dependency among them.
+        // Act: Arrange five components with dependencies and three without.
         let arrangement = arrange(&sizes(8), &EDGES).unwrap();
 
-        // Assert: All three are 240 wide.
+        // Assert: The three without are 240 wide.
         let widths: Vec<f32> = arrangement.rects[5..]
             .iter()
             .map(|rect| rect.width)
@@ -369,5 +404,33 @@ mod tests {
         assert_eq!(rects[5].y, rects[0].y);
         assert_eq!(rects[6].x, rects[0].x);
         assert_eq!(rects[6].y, rects[0].y + 52.0);
+    }
+
+    // Summary: The grid is as wide as a graph that is wider than 1200.
+    #[test]
+    fn the_grid_follows_a_wide_graph() {
+        // Arrange: A chain of eight, and twenty components without edges.
+        let sizes = vec![
+            Size {
+                width: 180.0,
+                height: 40.0,
+            };
+            28
+        ];
+        let edges: Vec<(usize, usize)> = (0..7).map(|from| (from, from + 1)).collect();
+
+        // Act: Arrange them.
+        let arrangement = arrange(&sizes, &edges).unwrap();
+
+        // Assert: The first row of the grid passes 1200 and ends inside the chain.
+        let right = |rects: &[Rect]| {
+            rects
+                .iter()
+                .map(|rect| rect.x + rect.width)
+                .fold(0.0, f32::max)
+        };
+        let chain = right(&arrangement.rects[..8]);
+        let grid = right(&arrangement.rects[8..]);
+        assert!(grid > 1200.0 && grid <= chain, "{grid} {chain}");
     }
 }

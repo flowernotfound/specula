@@ -730,7 +730,7 @@ mod tests {
         // Act: Build the menu.
         let menus = menus(ThemeName::Dusk, Language::En);
 
-        // Assert: The item follows the preview items and a separator, and holds the action.
+        // Assert: Separators surround the item, and it holds the action.
         let items = &menus[3].items;
         let index = items
             .iter()

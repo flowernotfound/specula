@@ -17,10 +17,10 @@ use std::time::Duration;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, AppContext as _, Bounds, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
-    KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
-    PinchEvent, Pixels, Render, ScrollEvent, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, Task, Window, actions, canvas, div, px,
+    App, AppContext as _, Bounds, Context, DispatchPhase, Entity, FocusHandle, InteractiveElement,
+    IntoElement, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, PinchEvent, Pixels, Render, ScrollEvent, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Task, Window, actions, canvas, div, px,
 };
 use ui::assets::{Icon, icon};
 use ui::context_menu::{ContextMenu, ContextMenuEvent, MenuEntry};
@@ -47,6 +47,8 @@ const FONT_SIZE_PX: f32 = 12.0;
 const ZOOM_LABEL_WIDTH_PX: f32 = 40.0;
 const LEGEND_SAMPLE_WIDTH_PX: f32 = 16.0;
 
+type Arranger = fn(&[Size], &[(usize, usize)]) -> Result<Arrangement, String>;
+
 actions!(
     specula,
     [
@@ -72,8 +74,9 @@ pub struct Selection {
     /// `None` shows the diagram with the most components. The diagram whose path names no
     /// environment is the empty string.
     pub environment: Option<String>,
-    /// The directory in which Terraform runs, relative to the folder and empty for the folder
-    /// itself. `None` shows every directory.
+    /// The directory to show, relative to the folder and empty for the folder itself. It is where
+    /// Terraform runs, or the directory of a task definition that has no Terraform root. `None`
+    /// shows every directory.
     pub directory: Option<PathBuf>,
 }
 
@@ -83,6 +86,7 @@ pub struct ArchitectureView {
     wanted: Selection,
     state: State,
     loader: Option<Loader>,
+    arranger: Arranger,
     slow: bool,
     load_task: Option<Task<()>>,
     progress_task: Option<Task<()>>,
@@ -175,13 +179,15 @@ fn unreadable_list(paths: &[PathBuf], texts: &Texts) -> String {
 impl ArchitectureView {
     /// The folder is read and analyzed when the view is first drawn.
     pub fn new(folder: PathBuf, selection: Selection, cx: &mut Context<Self>) -> Self {
-        Self::with_loader(folder, selection, Box::new(load::analyze_folder), cx)
+        let loader = Box::new(load::analyze_folder);
+        Self::with_steps(folder, selection, loader, layout::arrange, cx)
     }
 
-    fn with_loader(
+    fn with_steps(
         folder: PathBuf,
         selection: Selection,
         loader: Loader,
+        arranger: Arranger,
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
@@ -190,6 +196,7 @@ impl ArchitectureView {
             wanted: selection,
             state: State::Unstarted,
             loader: Some(loader),
+            arranger,
             slow: false,
             load_task: None,
             progress_task: None,
@@ -298,9 +305,8 @@ impl ArchitectureView {
             .iter()
             .map(|edge| (edge.from, edge.to))
             .collect();
-        let receiver = load::on_thread("architecture-layout", move || {
-            layout::arrange(&sizes, &edges)
-        });
+        let arranger = self.arranger;
+        let receiver = load::on_thread("architecture-layout", move || arranger(&sizes, &edges));
         let task = cx.spawn(async move |this, cx| {
             let arrangement = receiver.recv().await;
             this.update(cx, |this, cx| {
@@ -452,7 +458,8 @@ impl ArchitectureView {
         let Some(press) = self.press.take() else {
             return;
         };
-        if !press.dragging && !moved_far(press.start, event.position) {
+        let clicked = !press.dragging && !moved_far(press.start, event.position);
+        if clicked && self.area.contains(&event.position) {
             let selected = self.component_at(event.position);
             self.select(selected, cx);
         }
@@ -503,6 +510,7 @@ impl ArchitectureView {
             return;
         };
         let (diagram, directory) = match choice {
+            Choice::Environment(diagram) if diagram == loaded.diagram => return,
             Choice::Environment(diagram) => (diagram, None),
             Choice::Directory(index) => {
                 let directory = index.and_then(|index| {
@@ -620,7 +628,6 @@ impl ArchitectureView {
             .tooltip(move |_, cx| TextTooltip::build(tooltip.into(), cx))
     }
 
-    /// A button that writes its bounds to `placed` each time it is drawn.
     fn picker(
         id: &'static str,
         label: String,
@@ -792,6 +799,7 @@ impl ArchitectureView {
     fn render_diagram(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let texts = texts(cx);
         let view = cx.entity();
+        let pointer_view = view.clone();
         div()
             .id("architecture-diagram")
             .debug_selector(|| "architecture-diagram".to_string())
@@ -802,15 +810,6 @@ impl ArchitectureView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event, window, cx| this.mouse_down(event, window, cx)),
-            )
-            .on_mouse_move(cx.listener(|this, event, _, cx| this.mouse_move(event, cx)))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, event, _, cx| this.mouse_up(event, cx)),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, _, _, _| this.press = None),
             )
             .on_scroll(cx.listener(|this, event, _, cx| this.scroll(event, cx)))
             .on_pinch(cx.listener(|this, event, _, cx| this.pinch(event, cx)))
@@ -825,6 +824,7 @@ impl ArchitectureView {
                         })
                     },
                     move |area, prepared, window, cx| {
+                        Self::follow_pointer(&pointer_view, window);
                         let Some((frame, elements)) = prepared else {
                             return;
                         };
@@ -836,6 +836,21 @@ impl ArchitectureView {
                 )
                 .size_full(),
             )
+    }
+
+    fn follow_pointer(view: &Entity<Self>, window: &mut Window) {
+        let moved = view.clone();
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+            if phase == DispatchPhase::Bubble {
+                moved.update(cx, |view, cx| view.mouse_move(event, cx));
+            }
+        });
+        let released = view.clone();
+        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+            if phase == DispatchPhase::Bubble && event.button == MouseButton::Left {
+                released.update(cx, |view, cx| view.mouse_up(event, cx));
+            }
+        });
     }
 
     fn frame(&mut self, area: Bounds<Pixels>, window: &mut Window) -> Option<Frame> {
@@ -978,7 +993,6 @@ impl ArchitectureView {
         }
     }
 
-    /// The names of the components in the shown diagram.
     pub fn component_names(&self) -> Vec<String> {
         self.shown().map_or_else(Vec::new, |shown| {
             shown

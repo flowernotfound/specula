@@ -384,7 +384,7 @@ mod tests {
         );
     }
 
-    // Summary: A diagram tab reads back equal, and the file has the documented shape.
+    // Summary: A diagram tab reads back equal, and the file has the expected shape.
     #[test]
     fn a_session_with_a_diagram_reads_back_equal() {
         // Arrange: A pane with a diagram of an environment and directory, and one of the defaults.
@@ -415,7 +415,7 @@ mod tests {
         write(&path, &session).unwrap();
         let read_back = read(&path).unwrap();
 
-        // Assert: Both are equal, and the tabs have the documented keys.
+        // Assert: Both are equal, and the tabs have the expected keys.
         assert_eq!(read_back, session);
         let value: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
@@ -428,7 +428,7 @@ mod tests {
         );
     }
 
-    // Summary: A session written without any diagram tab reads as before.
+    // Summary: A session written without any diagram tab is read.
     #[test]
     fn a_session_without_diagrams_still_reads() {
         // Arrange: The text of a session with a terminal and a side preview.

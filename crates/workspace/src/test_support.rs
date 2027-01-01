@@ -740,8 +740,6 @@ pub fn side_preview_views(cx: &mut TestAppContext) -> Vec<Entity<MarkdownView>> 
     })
 }
 
-/// A folder with two environments: `prod` has three queues, and `dev` has the queue `mail` and
-/// the table `orders`, each in its own directory.
 pub fn architecture_project() -> (TempDir, PathBuf) {
     ui::test_support::project(&[
         (
@@ -761,7 +759,6 @@ pub fn architecture_project() -> (TempDir, PathBuf) {
     ])
 }
 
-/// The diagrams of the first window, pane by pane from the left.
 pub fn architecture_views(cx: &mut TestAppContext) -> Vec<Entity<ArchitectureView>> {
     with_workspace(cx, |workspace, _, _| {
         workspace
@@ -777,7 +774,6 @@ pub fn architecture_views(cx: &mut TestAppContext) -> Vec<Entity<ArchitectureVie
     })
 }
 
-/// Waits until every diagram of the first window has its result.
 pub fn wait_for_diagrams(cx: &mut TestAppContext) {
     let views = architecture_views(cx);
     assert_eventually(cx, "the diagrams are not loaded", |cx| {

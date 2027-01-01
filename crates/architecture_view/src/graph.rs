@@ -272,7 +272,8 @@ resource "aws_s3_bucket" "jobs" {}"#;
         );
     }
 
-    // Summary: The distinction is what remains after the shared leading and trailing segments.
+    // Summary: The distinction drops the shared leading and trailing segments, but keeps enough of
+    // them that no ID is left empty.
     #[test]
     fn distinctions_drop_the_shared_segments() {
         let cases: [(&str, &[&str], &[&str]); 4] = [

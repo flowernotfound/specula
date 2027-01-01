@@ -57,14 +57,18 @@ mod tests {
     // icon and the focus.
     #[gpui::test]
     fn the_key_opens_a_focused_diagram_tab(cx: &mut TestAppContext) {
-        // Arrange: A window with a folder and its terminal tab.
+        // Arrange: A window with a folder, split so that the second pane has the focus.
         let (_fixture, _dir) = open_diagram_window(cx);
+        dispatch(cx, SplitRight);
+        let second = focused_pane_id(cx);
+        assert_eq!(pane_ids(cx).last(), Some(&second));
 
         // Act: Press the key, and wait for the diagram.
         type_keys(cx, "cmd-shift-a");
         wait_for_diagrams(cx);
 
         // Assert: The second tab of the pane is the selected diagram, with its title and icon.
+        assert_eq!(tab_count(cx, second), 2);
         assert_eq!(tab_titles(cx).len(), 2);
         assert_eq!(tab_titles(cx)[1], "Architecture Diagram");
         assert_eq!(active_tab(cx), 1);
@@ -188,7 +192,7 @@ mod tests {
         });
     }
 
-    // Summary: Splitting beside a diagram and closing it before its analysis ends leave the window
+    // Summary: Splitting beside a diagram, closing it at once and opening it again leave the window
     // working.
     #[gpui::test]
     fn a_loading_diagram_can_be_split_and_closed(cx: &mut TestAppContext) {
@@ -204,7 +208,7 @@ mod tests {
         dispatch(cx, OpenArchitecture);
         wait_for_diagrams(cx);
 
-        // Assert: A new diagram loads in the first pane.
+        // Assert: A new diagram loads, and both panes stay.
         assert_eq!(pane_ids(cx).len(), 2);
         assert_eq!(architecture_views(cx).len(), 1);
         let view = architecture_views(cx)[0].clone();

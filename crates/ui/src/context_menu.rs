@@ -56,7 +56,7 @@ pub struct MenuItem<T> {
 pub enum MenuEntry<T> {
     Item(MenuItem<T>),
     /// An enabled item whose label is known only at run time. A menu that holds one widens to
-    /// fit its labels.
+    /// fit its labels, up to `MAX_NAMED_WIDTH_PX`.
     Named {
         label: SharedString,
         value: T,
@@ -369,12 +369,9 @@ mod tests {
         chosen: Vec<u8>,
         dismissed: usize,
         position: Point<Pixels>,
-        /// Labels of the run-time items that replace the usual entries.
         named: Vec<String>,
         checked: Option<usize>,
-        /// Scroll events that reached the element under the menu.
         scrolls: usize,
-        /// Presses and releases that reached the element under the menu.
         presses: usize,
         releases: usize,
     }
@@ -692,6 +689,43 @@ mod tests {
 
         // Assert: Its value is chosen.
         assert_eq!(harness.read_with(cx, |h, _| h.chosen.clone()), [39]);
+    }
+
+    // Summary: A menu keeps inside a window that is lower than its height limit, and widens for long
+    // labels up to its width limit.
+    #[gpui::test]
+    fn named_menus_fit_the_window_and_the_labels(cx: &mut TestAppContext) {
+        // Arrange: A window 300px high.
+        let (harness, cx) = open_named(cx);
+        keys(cx, "escape");
+        cx.simulate_resize(gpui::size(px(800.0), px(300.0)));
+
+        // Act: Open the menu of 40 items.
+        harness.update_in(cx, |harness, window, cx| harness.open(window, cx));
+        draw(cx);
+
+        // Assert: It is the height of the window without the margins.
+        let menu = cx.debug_bounds("menu").unwrap();
+        assert_eq!(menu.size.height, px(284.0));
+
+        let cases = [(40, false), (200, true)];
+        for (length, at_limit) in cases {
+            // Act: Open a menu with a label of that length.
+            keys(cx, "escape");
+            harness.update_in(cx, |harness, window, cx| {
+                harness.named = vec!["w".repeat(length)];
+                harness.open(window, cx);
+            });
+            draw(cx);
+
+            // Assert: The menu is wider than 200px and at most 420px wide.
+            let width = cx.debug_bounds("menu").unwrap().size.width;
+            assert!(
+                width > px(200.0) && width <= px(420.0),
+                "{length}: {width:?}"
+            );
+            assert_eq!(width == px(420.0), at_limit, "{length}: {width:?}");
+        }
     }
 
     // Summary: The checked item alone has a mark, is scrolled into view and is where the arrow

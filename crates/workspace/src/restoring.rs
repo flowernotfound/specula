@@ -55,8 +55,9 @@ enum TabPlan {
 
 impl Plan {
     /// Drops the tabs of files that are gone, the side previews of files that have no tab left or
-    /// are not Markdown, the diagrams of a window without a folder, and the panes without tabs, and repairs values the saved session can get
-    /// wrong. When no pane stays, the plan is one pane that starts one default terminal.
+    /// are not Markdown, the diagrams of a window without a folder, and the panes without tabs, and
+    /// repairs values the saved session can get wrong. When no pane stays, the plan is one pane
+    /// that starts one default terminal.
     pub(super) fn of(window: &restore::Window) -> Plan {
         let mut leaves = Vec::new();
         let mut counted = 0;
@@ -618,7 +619,7 @@ mod tests {
     }
 
     // Summary: The diagram is planned in a window with a folder and left out of a window without,
-    // which starts one terminal when nothing else stays.
+    // which starts one terminal when nothing else stays and keeps its selected tab otherwise.
     #[test]
     fn plan_keeps_the_diagram_only_in_a_window_with_a_folder() {
         // Arrange: A pane with only a diagram, in a window with and without a folder.
@@ -646,6 +647,25 @@ mod tests {
         );
         assert_eq!(without_folder.leaves.len(), 1);
         assert!(without_folder.leaves[0].tabs.is_empty());
+
+        // Act: Plan a window without a folder whose selected tab follows the diagram.
+        let terminal = |cwd: &str| restore::Tab::Terminal { cwd: cwd.into() };
+        let diagram = restore::Tab::Architecture {
+            environment: None,
+            directory: None,
+        };
+        let saved = window(tabs(vec![diagram, terminal("/a"), terminal("/b")], 1), 0);
+        let plan = Plan::of(&saved);
+
+        // Assert: The same tab is selected among the two that stay.
+        assert_eq!(
+            plan.leaves[0].tabs,
+            [
+                TabPlan::Terminal { cwd: "/a".into() },
+                TabPlan::Terminal { cwd: "/b".into() },
+            ]
+        );
+        assert_eq!(plan.leaves[0].active, 0);
     }
 
     // Summary: Shares that cannot be used become equal, a split with one pane left is that pane, and
