@@ -1,9 +1,12 @@
-//! What one diagram shows: the components of a directory, their labels and their dependencies.
+//! What one diagram shows: the components of a directory and those of other directories that they
+//! are directly connected to, their labels and their dependencies.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use architecture::{ComponentId, Diagram, Evidence, Rule};
+
+use crate::directory_label;
 
 const ID_SEPARATORS: [char; 3] = ['/', ':', '.'];
 
@@ -11,6 +14,8 @@ pub(crate) struct Node {
     pub(crate) id: ComponentId,
     pub(crate) name: String,
     pub(crate) detail: String,
+    /// Not in the directory that the diagram shows.
+    pub(crate) outside: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,7 +23,7 @@ pub(crate) struct Edge {
     /// Indexes into `Graph::nodes`.
     pub(crate) from: usize,
     pub(crate) to: usize,
-    pub(crate) iam_only: bool,
+    pub(crate) policy_or_name_only: bool,
 }
 
 #[derive(Default)]
@@ -37,10 +42,10 @@ impl Graph {
     }
 }
 
-fn is_iam_only(evidence: &[Evidence]) -> bool {
+fn is_policy_or_name_only(evidence: &[Evidence]) -> bool {
     evidence
         .iter()
-        .all(|evidence| evidence.rule == Rule::IamPolicy)
+        .all(|evidence| matches!(evidence.rule, Rule::IamPolicy | Rule::ParameterName))
 }
 
 pub(crate) fn directories(diagram: &Diagram) -> Vec<(PathBuf, usize)> {
@@ -55,21 +60,44 @@ pub(crate) fn directories(diagram: &Diagram) -> Vec<(PathBuf, usize)> {
 }
 
 pub(crate) fn build(diagram: &Diagram, directory: Option<&Path>) -> Graph {
-    let components: Vec<_> = diagram
+    let inside: HashSet<&ComponentId> = diagram
         .components
         .iter()
         .filter(|component| directory.is_none_or(|directory| component.root == directory))
+        .map(|component| &component.id)
+        .collect();
+    let dependencies: Vec<_> = diagram
+        .dependencies
+        .iter()
+        .filter(|dependency| inside.contains(&dependency.from) || inside.contains(&dependency.to))
+        .collect();
+    let connected: HashSet<&ComponentId> = dependencies
+        .iter()
+        .flat_map(|dependency| [&dependency.from, &dependency.to])
+        .collect();
+    let components: Vec<_> = diagram
+        .components
+        .iter()
+        .filter(|component| inside.contains(&component.id) || connected.contains(&component.id))
+        .collect();
+    let outside: Vec<Option<&Path>> = components
+        .iter()
+        .map(|component| (!inside.contains(&component.id)).then_some(component.root.as_path()))
         .collect();
 
-    let mut same: BTreeMap<(&str, &str), Vec<usize>> = BTreeMap::new();
+    let mut same: BTreeMap<(&str, &str, Option<&Path>), Vec<usize>> = BTreeMap::new();
     for (index, component) in components.iter().enumerate() {
-        same.entry((&component.name, component.service))
+        same.entry((&component.name, component.service, outside[index]))
             .or_default()
             .push(index);
     }
     let mut details: Vec<String> = components
         .iter()
-        .map(|component| component.service.to_string())
+        .zip(&outside)
+        .map(|(component, outside)| match outside {
+            Some(root) => format!("{} · {}", component.service, directory_label(root)),
+            None => component.service.to_string(),
+        })
         .collect();
     for members in same.values().filter(|members| members.len() > 1) {
         let ids: Vec<&str> = members
@@ -86,8 +114,7 @@ pub(crate) fn build(diagram: &Diagram, directory: Option<&Path>) -> Graph {
         .enumerate()
         .map(|(index, component)| (&component.id, index))
         .collect();
-    let edges = diagram
-        .dependencies
+    let edges = dependencies
         .iter()
         .filter_map(|dependency| {
             let from = *indexes.get(&dependency.from)?;
@@ -95,17 +122,19 @@ pub(crate) fn build(diagram: &Diagram, directory: Option<&Path>) -> Graph {
             (from != to).then(|| Edge {
                 from,
                 to,
-                iam_only: is_iam_only(&dependency.evidence),
+                policy_or_name_only: is_policy_or_name_only(&dependency.evidence),
             })
         })
         .collect();
     let nodes = components
         .iter()
         .zip(details)
-        .map(|(component, detail)| Node {
+        .zip(outside)
+        .map(|((component, detail), outside)| Node {
             id: component.id.clone(),
             name: component.name.clone(),
             detail,
+            outside: outside.is_some(),
         })
         .collect();
     Graph { nodes, edges }
@@ -165,6 +194,7 @@ mod tests {
     use architecture::SourceFile;
 
     use super::*;
+    use crate::tests::depend;
 
     fn analyze(files: &[(&str, &str)]) -> Vec<Diagram> {
         let files: Vec<SourceFile> = files
@@ -202,26 +232,174 @@ resource "aws_lambda_function" "worker" {
 }
 "#;
 
-    // Summary: Only a dependency whose evidence is all IAM policies is marked as IAM only.
+    // Summary: A dependency with a policy as its only evidence is marked, and one with a reference
+    // is not.
     #[test]
-    fn only_dependencies_without_other_evidence_are_iam_only() {
+    fn only_dependencies_without_other_evidence_are_marked() {
         // Arrange: A function with a policy only, a policy and a reference, and a reference only.
         let diagrams = analyze(&[("main.tf", FUNCTION_AND_TABLE)]);
 
         // Act: Build the graph.
         let graph = build(&diagrams[0], None);
 
-        // Assert: Only the dependency on the table is IAM only.
+        // Assert: Only the dependency on the table is marked.
         let mut found: Vec<(&str, bool)> = graph
             .edges
             .iter()
-            .map(|edge| (graph.nodes[edge.to].name.as_str(), edge.iam_only))
+            .map(|edge| {
+                let name = graph.nodes[edge.to].name.as_str();
+                (name, edge.policy_or_name_only)
+            })
             .collect();
         found.sort();
         assert_eq!(found, [("files", false), ("jobs", false), ("orders", true)]);
     }
 
-    // Summary: A directory keeps only its components and the dependencies between them.
+    // Summary: A dependency is marked when each of its evidences is an IAM policy or a name.
+    #[test]
+    fn policies_and_names_are_marked() {
+        let cases: [(&str, &[Rule], bool); 4] = [
+            ("name", &[Rule::ParameterName], true),
+            (
+                "policy and name",
+                &[Rule::IamPolicy, Rule::ParameterName],
+                true,
+            ),
+            (
+                "name and reference",
+                &[Rule::ParameterName, Rule::Reference],
+                false,
+            ),
+            (
+                "policy and trigger",
+                &[Rule::IamPolicy, Rule::Trigger],
+                false,
+            ),
+        ];
+        for (name, rules, expected) in cases {
+            // Arrange: Two queues with a dependency of the rules of the case.
+            let mut diagrams = analyze(&[(
+                "main.tf",
+                r#"resource "aws_sqs_queue" "a" {}
+resource "aws_sqs_queue" "b" {}"#,
+            )]);
+            depend(
+                &mut diagrams[0],
+                ".:aws_sqs_queue.a",
+                ".:aws_sqs_queue.b",
+                rules,
+            );
+
+            // Act: Build the graph.
+            let graph = build(&diagrams[0], None);
+
+            // Assert: The dependency is marked as the case says.
+            assert_eq!(graph.edges[0].policy_or_name_only, expected, "{name}");
+        }
+    }
+
+    fn shown(graph: &Graph) -> Vec<(&str, &str, bool)> {
+        graph
+            .nodes
+            .iter()
+            .map(|node| (node.id.as_str(), node.detail.as_str(), node.outside))
+            .collect()
+    }
+
+    fn connections(graph: &Graph) -> Vec<(&str, &str)> {
+        let mut found: Vec<(&str, &str)> = graph
+            .edges
+            .iter()
+            .map(|edge| {
+                let id = |index: usize| graph.nodes[index].id.as_str();
+                (id(edge.from), id(edge.to))
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
+    // Summary: A directory also shows what its components depend on or are depended on by in other
+    // directories, without the dependencies between those.
+    #[test]
+    fn a_directory_shows_its_direct_neighbors() {
+        // Arrange: Dependencies out of and into the queue of `api`, and two that do not touch it.
+        let queue = r#"resource "aws_sqs_queue" "jobs" {}"#;
+        let two = r#"resource "aws_sqs_queue" "jobs" {}
+resource "aws_s3_bucket" "files" {}"#;
+        let mut diagrams = analyze(&[
+            ("api/main.tf", queue),
+            ("batch/main.tf", two),
+            ("web/main.tf", two),
+        ]);
+        let api = "api:aws_sqs_queue.jobs";
+        let batch = "batch:aws_sqs_queue.jobs";
+        let web = "web:aws_sqs_queue.jobs";
+        for (from, to) in [
+            (api, batch),
+            (web, api),
+            (batch, web),
+            ("web:aws_s3_bucket.files", web),
+        ] {
+            depend(&mut diagrams[0], from, to, &[Rule::Reference]);
+        }
+
+        // Act: Build the graph of `api`.
+        let graph = build(&diagrams[0], Some(Path::new("api")));
+
+        // Assert: The two neighbors are outside and show their directories.
+        assert_eq!(
+            shown(&graph),
+            [
+                (api, "Amazon SQS", false),
+                (batch, "Amazon SQS · batch", true),
+                (web, "Amazon SQS · web", true),
+            ]
+        );
+
+        // Assert: Only the dependencies of the queue of `api` are there.
+        assert_eq!(connections(&graph), [(api, batch), (web, api)]);
+    }
+
+    // Summary: Neighbors of one name, service and directory show what differs in their IDs, and
+    // the folder itself is written as a dot.
+    #[test]
+    fn neighbors_are_told_apart() {
+        // Arrange: A function in `app` that uses two queues of one name at the folder itself.
+        let modules = r#"module "orders" { source = "./modules/queue" }
+module "carts" { source = "./modules/queue" }"#;
+        let mut diagrams = analyze(&[
+            ("main.tf", modules),
+            (
+                "modules/queue/main.tf",
+                r#"resource "aws_sqs_queue" "jobs" {}"#,
+            ),
+            ("app/main.tf", r#"resource "aws_lambda_function" "api" {}"#),
+        ]);
+        let function = "app:aws_lambda_function.api";
+        let carts = ".:module.carts.aws_sqs_queue.jobs";
+        let orders = ".:module.orders.aws_sqs_queue.jobs";
+        for queue in [carts, orders] {
+            depend(&mut diagrams[0], function, queue, &[Rule::Reference]);
+        }
+
+        // Act: Build the graph of `app`.
+        let graph = build(&diagrams[0], Some(Path::new("app")));
+
+        // Assert: The queues show the folder and their modules.
+        let mut found = shown(&graph);
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                (carts, "Amazon SQS · . · carts", true),
+                (orders, "Amazon SQS · . · orders", true),
+                (function, "AWS Lambda", false),
+            ]
+        );
+    }
+
+    // Summary: A directory without neighbors keeps only its components.
     #[test]
     fn a_directory_keeps_its_own_components() {
         // Arrange: Two roots of one environment.

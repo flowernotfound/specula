@@ -1,13 +1,15 @@
 //! Reads IAM policies, written as data sources, `jsonencode` or JSON text, into statements.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
+use hcl_edit::Span;
 use hcl_edit::expr::{Expression, FuncCall};
 use hcl_edit::structure::Body;
 use hcl_edit::template::Element;
 use serde_json::Value as Json;
 
 use crate::model::Location;
+use crate::pattern::{MAX_LENGTH, Pattern};
 use crate::resolve::{self, Resolver, Scope, Segment, Step, Term, object_key};
 use crate::source::Declared;
 use crate::tree::{NodeId, NodeSource, Tree};
@@ -17,6 +19,7 @@ const MAX_DEPTH: usize = 64;
 const MAX_READS: usize = 100_000;
 const MAX_ACTION_DEPTH: usize = 4;
 const MAX_ACTION_READS: usize = 10_000;
+const MAX_JSON_ARNS: usize = 64;
 
 pub(crate) enum Action {
     Named(String),
@@ -82,7 +85,7 @@ impl<'r, 't, 'a> Reader<'r, 't, 'a> {
                 }
             }
             Expression::String(text) => {
-                self.json(text.value(), &[]);
+                self.json(term, text.value(), &[]);
             }
             Expression::StringTemplate(template) => {
                 self.template(term, &template.into_iter().collect::<Vec<_>>());
@@ -123,7 +126,7 @@ impl<'r, 't, 'a> Reader<'r, 't, 'a> {
             if let Some(name) = document {
                 let instance = term.scope.instance;
                 let module = self.tree.instances[instance].module;
-                if let Some(&declared) = module.policy_documents.get(name) {
+                if let Some(&declared) = module.data.get(&("aws_iam_policy_document", name)) {
                     self.document(instance, declared);
                 }
                 continue;
@@ -135,7 +138,7 @@ impl<'r, 't, 'a> Reader<'r, 't, 'a> {
                     }
                 }
                 Step::Node(node) => self.managed_policy(node),
-                Step::End => {}
+                Step::Found(_) | Step::End => {}
             }
         }
     }
@@ -185,26 +188,26 @@ impl<'r, 't, 'a> Reader<'r, 't, 'a> {
         {
             return self.policy(only);
         }
-        if !self.json(&text, &interpolations) {
+        if !self.json(term, &text, &interpolations) {
             self.opaque(term);
         }
     }
 
-    fn json(&mut self, text: &str, interpolations: &[Term<'a>]) -> bool {
+    fn json(&mut self, source: &Term<'a>, text: &str, interpolations: &[Term<'a>]) -> bool {
         match serde_json::from_str::<Json>(text.trim()) {
             Ok(value) => {
-                self.json_value(&value, interpolations);
+                self.json_value(source, &value, interpolations);
                 true
             }
             Err(_) => false,
         }
     }
 
-    fn json_value(&mut self, value: &Json, interpolations: &[Term<'a>]) {
+    fn json_value(&mut self, source: &Term<'a>, value: &Json, interpolations: &[Term<'a>]) {
         match value {
             Json::Array(values) => {
                 for value in values {
-                    self.json_value(value, interpolations);
+                    self.json_value(source, value, interpolations);
                 }
             }
             Json::Object(object) => {
@@ -216,15 +219,15 @@ impl<'r, 't, 'a> Reader<'r, 't, 'a> {
                 };
                 let Some(resource) = field("resource") else {
                     for value in object.values() {
-                        self.json_value(value, interpolations);
+                        self.json_value(source, value, interpolations);
                     }
                     return;
                 };
                 if field("effect").and_then(Json::as_str) == Some("Deny") {
                     return;
                 }
-                let resources = json_strings(resource)
-                    .into_iter()
+                let mut resources: Vec<(NodeId, Location)> = json_strings(resource)
+                    .iter()
                     .flat_map(|text| {
                         text.split(PLACEHOLDER)
                             .skip(1)
@@ -233,6 +236,11 @@ impl<'r, 't, 'a> Reader<'r, 't, 'a> {
                     .filter_map(|index| interpolations.get(index))
                     .flat_map(|term| self.resolver.references(term))
                     .collect();
+                let location = source.file.location(source.expression.span());
+                for text in json_strings(resource) {
+                    let named = self.named_by_json(source, text, interpolations);
+                    resources.extend(named.into_iter().map(|node| (node, location.clone())));
+                }
                 self.statements.push(AllowStatement {
                     actions: field("action")
                         .map(json_strings)
@@ -245,6 +253,62 @@ impl<'r, 't, 'a> Reader<'r, 't, 'a> {
             }
             Json::Null | Json::Bool(_) | Json::Number(_) | Json::String(_) => {}
         }
+    }
+
+    /// What an ARN in JSON text names, apart from what its interpolations refer to.
+    fn named_by_json(
+        &self,
+        source: &Term<'a>,
+        text: &str,
+        interpolations: &[Term<'a>],
+    ) -> Vec<NodeId> {
+        let evaluator = &self.resolver.evaluator;
+        if !text.starts_with("arn:") {
+            return Vec::new();
+        }
+        let mut pieces = text.split(PLACEHOLDER);
+        let mut arns = vec![Pattern::literal(pieces.next().unwrap_or_default())];
+        let mut references = BTreeSet::new();
+        for piece in pieces {
+            let Some((index, literal)) = piece.split_once('_') else {
+                return Vec::new();
+            };
+            let Some(term) = index
+                .parse::<usize>()
+                .ok()
+                .and_then(|index| interpolations.get(index))
+            else {
+                return Vec::new();
+            };
+            let values = evaluator.strings(&term.scope, term.expression);
+            if arns.len() * values.len() > MAX_JSON_ARNS {
+                return Vec::new();
+            }
+            let mut joined = Vec::new();
+            for arn in &arns {
+                for value in &values {
+                    references.extend(value.references.iter().copied());
+                    let mut arn = arn.clone();
+                    arn.append(&value.pattern);
+                    arn.append(&Pattern::literal(literal));
+                    if arn.len() > MAX_LENGTH {
+                        return Vec::new();
+                    }
+                    joined.push(arn);
+                }
+            }
+            arns = joined;
+        }
+        let mut found = Vec::new();
+        for arn in &arns {
+            let named = evaluator.find_arn(arn, source.scope.instance);
+            found.extend(named.nodes);
+            for (node, element) in named.parameters {
+                found.extend(evaluator.parameter_references(node, element));
+            }
+        }
+        found.retain(|node| !references.contains(node));
+        found
     }
 
     pub(crate) fn objects(&mut self, term: &Term<'a>) {

@@ -4,7 +4,10 @@
 mod catalog;
 mod document;
 mod ecs;
+mod eval;
 mod model;
+mod names;
+mod pattern;
 mod placement;
 mod policy;
 mod resolve;
@@ -20,11 +23,12 @@ mod tree;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use eval::{Budget, MAX_WORK};
 pub use model::{
     Architecture, Component, ComponentId, Dependency, Diagram, Evidence, Kind, Location, Problem,
     Rule, SourceFile,
 };
-use tree::{Node, NodeSource};
+use tree::{Node, NodeSource, Tree};
 
 /// Returns whether `analyze` reads the file at `path`, a path relative to the repository root:
 /// Terraform files, JSON and YAML files named like ECS definitions or ecspresso configurations,
@@ -48,30 +52,41 @@ pub fn analyze(files: &[SourceFile<'_>]) -> Architecture {
     problems.extend(definition_problems);
 
     let modules = sources.modules();
+    let no_module = source::Module::default();
     let mut expander = tree::Expander::new(&modules);
-    let mut trees = expander.expand_roots();
+    let trees = expander.expand_roots();
     let placement = placement::place(&trees, &definitions);
-    let mut groups: BTreeMap<Option<String>, Group> = BTreeMap::new();
+    let mut environments: BTreeMap<Option<String>, Tree<'_>> = BTreeMap::new();
     for ((environment, index), definitions) in placement.roots {
-        let tree = &mut trees[index];
-        let resources = tree.nodes.len();
+        let tree = environments.entry(environment).or_default();
+        let root = tree.include(&trees[index]);
         tree.nodes
             .extend(definitions.into_iter().map(|definition| Node {
-                instance: 0,
+                instance: root,
                 source: NodeSource::Definition(definition),
             }));
-        let (components, dependencies) = rules::analyze(tree);
-        tree.nodes.truncate(resources);
-        let group = groups.entry(environment).or_default();
-        group.has_problem |= tree.has_problem;
-        group.components.extend(components);
-        group.dependencies.extend(dependencies);
     }
     for (environment, definition) in placement.alone {
-        let group = groups.entry(environment).or_default();
-        group
-            .components
-            .push(definition.component(&definition.directory));
+        let has_environment = environment.is_some();
+        let tree = environments.entry(environment).or_default();
+        let root = tree.add_empty_root(&no_module, &definition.directory, has_environment);
+        tree.nodes.push(Node {
+            instance: root,
+            source: NodeSource::Definition(definition),
+        });
+    }
+    let budget = Budget::new(MAX_WORK);
+    let mut groups: BTreeMap<Option<String>, Group> = BTreeMap::new();
+    for (environment, tree) in &environments {
+        let (components, dependencies) = rules::analyze(tree, &budget);
+        groups.insert(
+            environment.clone(),
+            Group {
+                components,
+                dependencies,
+                has_problem: tree.has_problem,
+            },
+        );
     }
     problems.extend(expander.into_problems());
 
@@ -102,7 +117,6 @@ pub fn analyze(files: &[SourceFile<'_>]) -> Architecture {
     }
 }
 
-#[derive(Default)]
 struct Group {
     components: Vec<Component>,
     dependencies: Vec<Dependency>,

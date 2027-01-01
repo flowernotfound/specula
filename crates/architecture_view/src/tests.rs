@@ -3,6 +3,7 @@
 use std::path::Path;
 use std::sync::mpsc;
 
+use architecture::{Dependency, Diagram, Evidence, Location, Rule};
 use gpui::{
     Entity, Modifiers, ScrollDelta, TestAppContext, TouchPhase, VisualTestContext, point, size,
 };
@@ -31,6 +32,54 @@ resource "aws_lambda_function" "worker" {
 "#;
 
 const QUEUE: &str = r#"resource "aws_sqs_queue" "mail" {}"#;
+
+pub(crate) fn depend(diagram: &mut Diagram, from: &str, to: &str, rules: &[Rule]) {
+    let id = |id: &str| {
+        let found = diagram
+            .components
+            .iter()
+            .find(|component| component.id.as_str() == id);
+        found.expect(id).id.clone()
+    };
+    let evidence = rules
+        .iter()
+        .map(|&rule| Evidence {
+            location: Location {
+                path: PathBuf::from("main.tf"),
+                line: 1,
+            },
+            rule,
+        })
+        .collect();
+    let dependency = Dependency {
+        from: id(from),
+        to: id(to),
+        evidence,
+    };
+    diagram.dependencies.push(dependency);
+}
+
+fn open_with_dependencies<'a>(
+    cx: &'a mut TestAppContext,
+    folder: &Path,
+    selection: Selection,
+    dependencies: &'static [(&str, &str, Rule)],
+) -> (Entity<ArchitectureView>, &'a mut VisualTestContext) {
+    let folder = folder.to_path_buf();
+    prepare(cx);
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        let loader = Box::new(move |folder: &Path| {
+            let mut analyzed = load::analyze_folder(folder);
+            for &(from, to, rule) in dependencies {
+                depend(&mut analyzed.diagrams[0], from, to, &[rule]);
+            }
+            analyzed
+        });
+        ArchitectureView::with_steps(folder, selection, loader, layout::arrange, cx)
+    });
+    wait(&view, cx);
+    (view, cx)
+}
 
 fn open<'a>(
     cx: &'a mut TestAppContext,
@@ -324,7 +373,78 @@ fn the_unreadable_list_stops_at_ten() {
     assert_eq!(list, expected);
 }
 
-// Summary: The legend is shown only for a diagram that has an IAM only dependency.
+// Summary: A dependency with a name as its only evidence shows the legend.
+#[gpui::test]
+fn a_name_only_dependency_has_a_legend(cx: &mut TestAppContext) {
+    // Arrange: Two queues with a dependency that a name alone is evidence of.
+    let text = r#"resource "aws_sqs_queue" "jobs" {}
+resource "aws_sqs_queue" "mail" {}"#;
+    let (_dir, root) = tree(&[("main.tf", text)]);
+
+    // Act: Open the view.
+    let dependencies = &[(
+        ".:aws_sqs_queue.jobs",
+        ".:aws_sqs_queue.mail",
+        Rule::ParameterName,
+    )];
+    let (_view, cx) = open_with_dependencies(cx, &root, Selection::default(), dependencies);
+
+    // Assert: The legend is shown.
+    assert!(cx.debug_bounds("architecture-legend").is_some());
+}
+
+// Summary: A chosen directory draws its direct neighbors, which can be selected, and counts none of
+// the components that have only those as neighbors among the ones without dependencies.
+#[gpui::test]
+fn a_directory_draws_its_neighbors(cx: &mut TestAppContext) {
+    // Arrange: The queue of `api` uses that of `batch`, which uses that of `web`.
+    let (_dir, root) = tree(&[
+        ("api/main.tf", QUEUE),
+        ("batch/main.tf", QUEUE),
+        ("web/main.tf", QUEUE),
+    ]);
+    let api = "component:api:aws_sqs_queue.mail";
+    let batch = "component:batch:aws_sqs_queue.mail";
+    let selection = Selection {
+        environment: None,
+        directory: Some(PathBuf::from("api")),
+    };
+
+    // Act: Open the view of `api`.
+    let dependencies = &[
+        (
+            "api:aws_sqs_queue.mail",
+            "batch:aws_sqs_queue.mail",
+            Rule::Reference,
+        ),
+        (
+            "batch:aws_sqs_queue.mail",
+            "web:aws_sqs_queue.mail",
+            Rule::Reference,
+        ),
+    ];
+    let (view, cx) = open_with_dependencies(cx, &root, selection, dependencies);
+
+    // Assert: The two queues are drawn without the heading.
+    assert_eq!(names(&view, cx).len(), 2);
+    assert!(drawn(cx, format!("{api}:plain")).is_some());
+    assert!(cx.debug_bounds("architecture-isolated-heading").is_none());
+
+    // Act: Click the queue of `batch`.
+    click_on(cx, &format!("{batch}:plain"));
+
+    // Assert: It is selected.
+    assert!(drawn(cx, format!("{batch}:selected")).is_some());
+
+    // Act: Open the directory picker.
+    click_on(cx, "architecture-directory");
+
+    // Assert: The directory counts its own component.
+    assert!(drawn(cx, "architecture-directories-item:api (1)".to_string()).is_some());
+}
+
+// Summary: The legend is shown for a diagram with a dependency on a policy alone, and not for one
+// with a reference alone.
 #[gpui::test]
 fn the_legend_follows_the_dependencies(cx: &mut TestAppContext) {
     let reference_only = r#"resource "aws_sqs_queue" "jobs" {}

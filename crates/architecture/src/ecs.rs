@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use crate::document::{self, Node, Value};
 use crate::model::{Component, ComponentId, Kind, Location, Problem, SourceFile};
-use crate::resolve::Segment;
+use crate::resolve::{PARAMETER_PATH, Segment};
 use crate::root;
 use crate::source::File;
 use crate::template::{self, Templated};
@@ -26,6 +26,10 @@ const MAX_NUMBER_DIGITS: usize = 15;
 
 pub(crate) struct Definition {
     id: ComponentId,
+    /// As written, with placeholders where template actions are.
+    pub(crate) family: Option<String>,
+    /// The service of the ecspresso configuration, written as `family` is.
+    pub(crate) service: Option<String>,
     name: String,
     location: Location,
     pub(crate) directory: PathBuf,
@@ -235,6 +239,10 @@ fn define(
     };
     Some(Ok(Definition {
         id: ComponentId::new(&directory, &file_name),
+        family: node.get("family").and_then(Node::text).map(str::to_string),
+        service: configuration
+            .and_then(|configuration| configuration.root.get("service")?.text())
+            .map(str::to_string),
         name,
         location: location(task.path, node.line),
         environment: root::environment_of_file(path),
@@ -325,8 +333,8 @@ impl Writer {
     }
 
     fn attribute(&mut self, name: &str, value: &Node, source: &Parsed<'_>) {
-        if holds_reference(value, source) {
-            self.referencing_value(&format!("{name} = "), value, "", source, 0);
+        if holds_reference(name, value, source) {
+            self.referencing_value(&format!("{name} = "), name, value, "", source, 0);
         }
     }
 
@@ -334,7 +342,7 @@ impl Writer {
         let attributes: Vec<(&str, &Node)> = keys
             .iter()
             .filter_map(|&(key, attribute)| Some((attribute, node.get(key)?)))
-            .filter(|(_, value)| holds_reference(value, source))
+            .filter(|(attribute, value)| holds_reference(attribute, value, source))
             .collect();
         if attributes.is_empty() {
             return;
@@ -347,9 +355,11 @@ impl Writer {
         self.line("}", start);
     }
 
+    /// Writes what `node`, the value of `key`, reads from outside the file.
     fn referencing_value(
         &mut self,
         lead: &str,
+        key: &str,
         node: &Node,
         tail: &str,
         source: &Parsed<'_>,
@@ -360,21 +370,32 @@ impl Writer {
             Value::Mapping(entries) if depth < MAX_WRITTEN_DEPTH => {
                 self.line(&format!("{lead}{{"), start.clone());
                 // The HCL parser rejects a key that an object has twice.
-                let mut values: BTreeMap<String, Vec<&Node>> = BTreeMap::new();
+                let mut values: BTreeMap<&str, Vec<&Node>> = BTreeMap::new();
                 for (key, value) in entries {
-                    if holds_reference(value, source) {
-                        values.entry(quoted(key)).or_default().push(value);
+                    if holds_reference(key, value, source) {
+                        values.entry(key).or_default().push(value);
                     }
                 }
+                // The name of an environment variable or a secret says what its value is.
+                let is_variable = values
+                    .keys()
+                    .any(|key| matches!(*key, "value" | "valueFrom"));
+                if is_variable
+                    && !values.contains_key("name")
+                    && let Some(name) = node.get("name").and_then(Node::text)
+                {
+                    let line = format!("{} = {},", quoted("name"), quoted(name));
+                    self.line(&line, start.clone());
+                }
                 for (key, values) in values {
-                    let lead = format!("{key} = ");
+                    let lead = format!("{} = ", quoted(key));
                     if let [value] = values.as_slice() {
-                        self.referencing_value(&lead, value, ",", source, depth + 1);
+                        self.referencing_value(&lead, key, value, ",", source, depth + 1);
                         continue;
                     }
                     self.line(&format!("{lead}["), start.clone());
                     for value in values {
-                        self.referencing_value("", value, ",", source, depth + 2);
+                        self.referencing_value("", key, value, ",", source, depth + 2);
                     }
                     self.line("],", start.clone());
                 }
@@ -383,23 +404,23 @@ impl Writer {
             Value::Sequence(items) if depth < MAX_WRITTEN_DEPTH => {
                 self.line(&format!("{lead}["), start.clone());
                 for item in items {
-                    if holds_reference(item, source) {
-                        self.referencing_value("", item, ",", source, depth + 1);
+                    if holds_reference(key, item, source) {
+                        self.referencing_value("", key, item, ",", source, depth + 1);
                     }
                 }
                 self.line(&format!("]{tail}"), start);
             }
             _ => {
                 let mut found = Vec::new();
-                collect_traversals(node, source, &mut found);
-                if let [(address, line)] = found.as_slice() {
+                collect_expressions(key, node, source, &mut found);
+                if let [(expression, line)] = found.as_slice() {
                     let origin = location(source.path, *line);
-                    self.line(&format!("{lead}{address}{tail}"), origin);
+                    self.line(&format!("{lead}{expression}{tail}"), origin);
                     return;
                 }
                 self.line(&format!("{lead}["), start.clone());
-                for (address, line) in found {
-                    self.line(&format!("{address},"), location(source.path, line));
+                for (expression, line) in found {
+                    self.line(&format!("{expression},"), location(source.path, line));
                 }
                 self.line(&format!("]{tail}"), start);
             }
@@ -407,32 +428,57 @@ impl Writer {
     }
 }
 
-fn holds_reference(node: &Node, source: &Parsed<'_>) -> bool {
+fn holds_reference(key: &str, node: &Node, source: &Parsed<'_>) -> bool {
     match &node.value {
         Value::Mapping(entries) => entries
             .iter()
-            .any(|(_, value)| holds_reference(value, source)),
-        Value::Sequence(items) => items.iter().any(|item| holds_reference(item, source)),
-        Value::Scalar(text) => !source.templated.references(text).is_empty(),
+            .any(|(key, value)| holds_reference(key, value, source)),
+        Value::Sequence(items) => items.iter().any(|item| holds_reference(key, item, source)),
+        Value::Scalar(text) => {
+            !source.templated.references(text).is_empty()
+                || !source.templated.parameters(text).is_empty()
+                || text.starts_with("arn:")
+                || (key == "valueFrom" && !text.is_empty())
+        }
         Value::Empty => false,
     }
 }
 
-fn collect_traversals(node: &Node, source: &Parsed<'_>, found: &mut Vec<(String, usize)>) {
+/// The HCL expressions for what `node`, the value of `key`, reads, each with its line: the
+/// `tfstate` addresses and `ssm` paths of its template actions, or else the ARN or the parameter
+/// path that it is.
+fn collect_expressions(
+    key: &str,
+    node: &Node,
+    source: &Parsed<'_>,
+    found: &mut Vec<(String, usize)>,
+) {
     match &node.value {
         Value::Mapping(entries) => {
-            for (_, value) in entries {
-                collect_traversals(value, source, found);
+            for (key, value) in entries {
+                collect_expressions(key, value, source, found);
             }
         }
         Value::Sequence(items) => {
             for item in items {
-                collect_traversals(item, source, found);
+                collect_expressions(key, item, source, found);
             }
         }
         Value::Scalar(text) => {
-            for reference in source.templated.references(text) {
-                found.push((traversal(&reference.address), reference.line));
+            let references = source.templated.references(text);
+            let parameters = source.templated.parameters(text);
+            let parameter = |path: &str| format!("{PARAMETER_PATH}({})", quoted(path));
+            if !references.is_empty() || !parameters.is_empty() {
+                for reference in references {
+                    found.push((traversal(&reference.address), reference.line));
+                }
+                for path in parameters {
+                    found.push((parameter(path), node.line));
+                }
+            } else if text.starts_with("arn:") {
+                found.push((quoted(text), node.line));
+            } else if key == "valueFrom" && !text.is_empty() {
+                found.push((parameter(text), node.line));
             }
         }
         Value::Empty => {}

@@ -9,6 +9,13 @@ use crate::tfstate;
 /// an action that writes nothing with spaces.
 const FIRST_PLACEHOLDER: u32 = 0xF0000;
 
+/// The first placeholder, for the places where a string is written back with placeholders.
+pub(crate) const PLACEHOLDER: char = '\u{F0000}';
+
+pub(crate) fn is_placeholder(character: char) -> bool {
+    action_index(character).is_some()
+}
+
 pub(crate) const NAME_SEPARATORS: [char; 3] = ['-', '_', '/'];
 
 pub(crate) struct Reference {
@@ -19,7 +26,15 @@ pub(crate) struct Reference {
 
 struct Action {
     original: String,
+    calls: Calls,
+}
+
+/// What an action reads from outside the file.
+#[derive(Default)]
+struct Calls {
     references: Vec<Reference>,
+    /// The paths of the `ssm` calls.
+    parameters: Vec<String>,
 }
 
 pub(crate) struct Templated {
@@ -57,7 +72,7 @@ impl Templated {
             }));
             actions.push(Action {
                 original: action.to_string(),
-                references: references(action, line),
+                calls: calls(action, line),
             });
             line += action.matches('\n').count();
             rest = after;
@@ -67,19 +82,34 @@ impl Templated {
     }
 
     pub(crate) fn all_references(&self) -> impl Iterator<Item = &Reference> {
-        self.actions.iter().flat_map(|action| &action.references)
+        self.actions
+            .iter()
+            .flat_map(|action| &action.calls.references)
     }
 
     /// The references of the actions that were written in `scalar`.
     pub(crate) fn references(&self, scalar: &str) -> Vec<&Reference> {
+        self.calls_in(scalar)
+            .flat_map(|calls| &calls.references)
+            .collect()
+    }
+
+    /// The paths of the `ssm` calls that were written in `scalar`.
+    pub(crate) fn parameters(&self, scalar: &str) -> Vec<&str> {
+        self.calls_in(scalar)
+            .flat_map(|calls| &calls.parameters)
+            .map(String::as_str)
+            .collect()
+    }
+
+    fn calls_in(&self, scalar: &str) -> impl Iterator<Item = &Calls> {
         let mut seen = HashSet::new();
         scalar
             .chars()
             .filter_map(action_index)
-            .filter(|&index| seen.insert(index))
+            .filter(move |&index| seen.insert(index))
             .filter_map(|index| self.actions.get(index))
-            .flat_map(|action| &action.references)
-            .collect()
+            .map(|action| &action.calls)
     }
 
     /// `scalar` with the actions that write a value as they were written.
@@ -179,12 +209,18 @@ enum Token {
     Other,
 }
 
-/// The addresses that `tfstate` and `tfstatef` calls take, with or without a function prefix.
-fn references(action: &str, first_line: usize) -> Vec<Reference> {
-    let mut found = Vec::new();
+enum Function {
+    Tfstate { formatted: bool },
+    Ssm { formatted: bool },
+}
+
+/// The addresses that `tfstate` and `tfstatef` calls take, with or without a function prefix, and
+/// the paths that `ssm` calls take.
+fn calls(action: &str, first_line: usize) -> Calls {
+    let mut found = Calls::default();
     let mut characters = action.chars().peekable();
     let mut line = first_line;
-    let mut function: Option<bool> = None;
+    let mut function = None;
     while let Some(character) = characters.next() {
         let token = match character {
             '\n' => {
@@ -227,25 +263,55 @@ fn references(action: &str, first_line: usize) -> Vec<Reference> {
             _ if character.is_whitespace() => continue,
             _ => Token::Other,
         };
-        let formatted = function.take();
+        // `ssm (printf …)` formats the path before the call.
+        if matches!(function, Some(Function::Ssm { .. })) {
+            match &token {
+                Token::Other => continue,
+                Token::Word(word) if word == "printf" => {
+                    function = Some(Function::Ssm { formatted: true });
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let called = function.take();
         match token {
             Token::Word(word) if !word.starts_with(['.', '$']) => {
                 if word.ends_with("tfstatef") {
-                    function = Some(true);
+                    function = Some(Function::Tfstate { formatted: true });
                 } else if word.ends_with("tfstate") {
-                    function = Some(false);
+                    function = Some(Function::Tfstate { formatted: false });
+                } else if word == "ssm" {
+                    function = Some(Function::Ssm { formatted: false });
                 }
             }
-            Token::Text(text) => {
-                let address = formatted.and_then(|formatted| tfstate::address(&text, formatted));
-                if let Some(address) = address {
-                    found.push(Reference { line, address });
+            Token::Text(text) => match called {
+                Some(Function::Tfstate { formatted }) => {
+                    if let Some(address) = tfstate::address(&text, formatted) {
+                        found.references.push(Reference { line, address });
+                    }
                 }
-            }
+                Some(Function::Ssm { formatted }) => found.parameters.push(if formatted {
+                    without_verbs(&text)
+                } else {
+                    text
+                }),
+                None => {}
+            },
             _ => {}
         }
     }
     found
+}
+
+/// The format of `printf` with a placeholder for each value that it writes.
+fn without_verbs(format: &str) -> String {
+    let placeholder = PLACEHOLDER.to_string();
+    ["%s", "%d", "%v"]
+        .iter()
+        .fold(format.to_string(), |text, verb| {
+            text.replace(verb, &placeholder)
+        })
 }
 
 fn is_word(character: char) -> bool {

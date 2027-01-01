@@ -1,5 +1,8 @@
+use hcl_edit::Span;
+
 use super::Graph;
 use crate::model::Rule;
+use crate::names;
 
 const IGNORED: [&str; 31] = [
     "access_log_settings",
@@ -76,6 +79,7 @@ fn is_ignored(resource_type: Option<&str>, name: &str) -> bool {
 }
 
 pub(super) fn find(graph: &mut Graph) {
+    find_scheduled_tasks(graph);
     for component in graph.components.clone() {
         let resource_type = graph.resource_type(component);
         let terms = graph.attributes(&graph.bodies(component), |names| {
@@ -88,6 +92,41 @@ pub(super) fn find(graph: &mut Graph) {
                     continue;
                 }
                 graph.connect(component, target, Rule::Reference, &location);
+            }
+        }
+    }
+}
+
+/// A schedule that calls `runTask` names the task definition in the JSON of its input.
+fn find_scheduled_tasks(graph: &mut Graph) {
+    for component in graph.components.clone() {
+        if graph.resource_type(component) != Some("aws_scheduler_schedule") {
+            continue;
+        }
+        let inputs = graph.attributes(&[graph.body(component)], |names| {
+            names == ["target", "input"]
+        });
+        for input in inputs {
+            let location = input.file.location(input.expression.span());
+            let evaluator = &graph.resolver.evaluator;
+            let mut found = Vec::new();
+            for task in evaluator.task_definitions(&input.scope, input.expression) {
+                // An ARN is followed as a reference.
+                if task.pattern.starts_with("arn:") {
+                    continue;
+                }
+                // A revision can follow the family.
+                let family = task.pattern.split(&[':']).swap_remove(0);
+                let named = evaluator.find(names::TASK_DEFINITION, &family, input.scope.instance);
+                found.extend(
+                    named
+                        .nodes
+                        .into_iter()
+                        .filter(|node| !task.references.contains(node)),
+                );
+            }
+            for task in found {
+                graph.connect(component, task, Rule::Reference, &location);
             }
         }
     }

@@ -110,6 +110,7 @@ pub enum Rule {
     Trigger,
     Routing,
     SecurityGroup,
+    ParameterName,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]

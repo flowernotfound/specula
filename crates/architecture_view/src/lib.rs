@@ -75,8 +75,8 @@ pub struct Selection {
     /// environment is the empty string.
     pub environment: Option<String>,
     /// The directory to show, relative to the folder and empty for the folder itself. It is where
-    /// Terraform runs, or the directory of a task definition that has no Terraform root. `None`
-    /// shows every directory.
+    /// Terraform runs, or the directory of a task definition that has no Terraform root. What is
+    /// directly connected to it in other directories is shown too. `None` shows every directory.
     pub directory: Option<PathBuf>,
 }
 
@@ -684,7 +684,13 @@ impl ArchitectureView {
             });
         let legend = self
             .shown()
-            .is_some_and(|shown| shown.graph.edges.iter().any(|edge| edge.iam_only))
+            .is_some_and(|shown| {
+                shown
+                    .graph
+                    .edges
+                    .iter()
+                    .any(|edge| edge.policy_or_name_only)
+            })
             .then(|| {
                 div()
                     .debug_selector(|| "architecture-legend".to_string())
@@ -703,7 +709,7 @@ impl ArchitectureView {
                             .border_dashed()
                             .border_color(theme.text.faint),
                     )
-                    .child(div().min_w_0().truncate().child(texts.iam_legend))
+                    .child(div().min_w_0().truncate().child(texts.dashed_legend))
             });
         let unreadable = &loaded.analyzed.unreadable;
         let unreadable = (!unreadable.is_empty()).then(|| {

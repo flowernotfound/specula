@@ -22,7 +22,7 @@ pub(crate) struct Texts {
 
     /// Takes the number of components.
     pub(crate) isolated: fn(usize) -> String,
-    pub(crate) iam_legend: &'static str,
+    pub(crate) dashed_legend: &'static str,
 }
 
 pub(crate) fn texts_for(language: Language) -> &'static Texts {
@@ -55,7 +55,7 @@ const EN: Texts = Texts {
     fit_all: "Show All",
 
     isolated: |count| format!("Components with no dependencies found ({count})"),
-    iam_legend: "Dashed: the only evidence is an IAM policy",
+    dashed_legend: "Dashed: the only evidence is an IAM policy or a name",
 };
 
 const JA: Texts = Texts {
@@ -74,5 +74,5 @@ const JA: Texts = Texts {
     fit_all: "全体を表示",
 
     isolated: |count| format!("依存関係が見つからなかったコンポーネント（{count}）"),
-    iam_legend: "破線: IAM ポリシーだけが根拠",
+    dashed_legend: "破線: IAM ポリシーか名前だけが根拠",
 };

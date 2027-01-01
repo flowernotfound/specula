@@ -16,37 +16,109 @@ const MAX_EXPANSIONS: usize = 2000;
 
 pub(crate) type NodeId = usize;
 
+#[derive(Clone, Copy)]
 pub(crate) enum Child {
     Local(usize),
     External(NodeId),
 }
 
+#[derive(Clone)]
 pub(crate) struct Instance<'a> {
     pub(crate) module: &'a Module<'a>,
     directory: &'a Path,
     pub(crate) prefix: String,
+    /// The instance of the root module that this one belongs to.
+    pub(crate) root: usize,
+    /// Whether the path of the root names an environment.
+    pub(crate) has_environment: bool,
     pub(crate) name: Option<&'a str>,
     pub(crate) caller: Option<(usize, &'a Call<'a>)>,
     pub(crate) resources: HashMap<(&'a str, &'a str), NodeId>,
     pub(crate) children: HashMap<&'a str, Child>,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum NodeSource<'a> {
     Resource(&'a Resource<'a>),
     External(&'a Call<'a>, ModuleClass),
     Definition(&'a Definition),
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct Node<'a> {
     pub(crate) instance: usize,
     pub(crate) source: NodeSource<'a>,
 }
 
+/// The instances and nodes of one or more root modules.
+#[derive(Default)]
 pub(crate) struct Tree<'a> {
-    pub(crate) root: PathBuf,
     pub(crate) instances: Vec<Instance<'a>>,
     pub(crate) nodes: Vec<Node<'a>>,
     pub(crate) has_problem: bool,
+}
+
+impl<'a> Tree<'a> {
+    /// The directory of the first root.
+    pub(crate) fn root(&self) -> &'a Path {
+        self.instances[0].directory
+    }
+
+    pub(crate) fn root_directory(&self, instance: usize) -> &'a Path {
+        self.instances[self.instances[instance].root].directory
+    }
+
+    /// Adds the instances and nodes of `other`, and returns the instance of its first root.
+    pub(crate) fn include(&mut self, other: &Tree<'a>) -> usize {
+        let instances = self.instances.len();
+        let nodes = self.nodes.len();
+        self.has_problem |= other.has_problem;
+        self.instances
+            .extend(other.instances.iter().map(|instance| {
+                let mut instance = instance.clone();
+                instance.root += instances;
+                if let Some((caller, _)) = &mut instance.caller {
+                    *caller += instances;
+                }
+                for node in instance.resources.values_mut() {
+                    *node += nodes;
+                }
+                for child in instance.children.values_mut() {
+                    match child {
+                        Child::Local(instance) => *instance += instances,
+                        Child::External(node) => *node += nodes,
+                    }
+                }
+                instance
+            }));
+        self.nodes.extend(other.nodes.iter().map(|&node| Node {
+            instance: node.instance + instances,
+            ..node
+        }));
+        instances
+    }
+
+    /// Adds a root with nothing in it, for the nodes that belong to no Terraform root.
+    pub(crate) fn add_empty_root(
+        &mut self,
+        module: &'a Module<'a>,
+        directory: &'a Path,
+        has_environment: bool,
+    ) -> usize {
+        let index = self.instances.len();
+        self.instances.push(Instance {
+            module,
+            directory,
+            prefix: String::new(),
+            root: index,
+            has_environment,
+            name: None,
+            caller: None,
+            resources: HashMap::new(),
+            children: HashMap::new(),
+        });
+        index
+    }
 }
 
 pub(crate) struct Expander<'a> {
@@ -97,12 +169,7 @@ impl<'a> Expander<'a> {
     }
 
     fn expand(&mut self, directory: &'a Path) -> Tree<'a> {
-        let mut tree = Tree {
-            root: directory.to_path_buf(),
-            instances: Vec::new(),
-            nodes: Vec::new(),
-            has_problem: false,
-        };
+        let mut tree = Tree::default();
         self.instantiate(&mut tree, directory, String::new(), None, &mut Vec::new());
         tree
     }
@@ -122,6 +189,13 @@ impl<'a> Expander<'a> {
             module,
             directory,
             prefix,
+            root: 0,
+            has_environment: root::environment(
+                tree.instances
+                    .first()
+                    .map_or(directory, |root| root.directory),
+            )
+            .is_some(),
             name: caller.map(|(_, call)| call.name),
             caller,
             resources: HashMap::new(),
