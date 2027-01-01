@@ -59,8 +59,7 @@ pub(crate) struct Tree<'a> {
 }
 
 impl<'a> Tree<'a> {
-    /// The directory of the first root.
-    pub(crate) fn root(&self) -> &'a Path {
+    pub(crate) fn first_root_directory(&self) -> &'a Path {
         self.instances[0].directory
     }
 

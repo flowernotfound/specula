@@ -1,9 +1,10 @@
 //! Inputs on which evaluating names stops at a limit.
 
-use super::{analyze_files, dependencies};
+use std::path::Path;
 
-/// A queue named `name`, and a function whose environment holds the ARN written as `arn`, after
-/// the blocks of `declarations`.
+use super::{analyze_files, dependencies};
+use crate::{SourceFile, analyze_within};
+
 fn reached(declarations: &str, name: &str, arn: &str) -> Vec<String> {
     let main = format!(
         r#"{declarations}
@@ -20,7 +21,6 @@ resource "aws_lambda_function" "checkout" {{
     dependencies(&analyze_files(&[("envs/dev/main.tf", &main)]))
 }
 
-/// `locals` named `l0` to `l<count>`, each written by `next` from the one before it.
 fn chain(count: usize, first: &str, next: impl Fn(usize) -> String) -> String {
     let mut locals = format!("locals {{\n  l0 = {first}\n");
     for index in 1..=count {
@@ -49,7 +49,7 @@ fn deep_chain_of_locals_stops() {
     }
 }
 
-// Summary: Locals and variables that refer to themselves end the evaluation.
+// Summary: Locals that refer to each other end the evaluation.
 #[test]
 fn cycles_end() {
     // Arrange: Two locals in a cycle, and an ARN that holds one of them.
@@ -184,4 +184,140 @@ resource "aws_sqs_queue" "orders" {{
 
     // Assert: The written ARN is no longer matched.
     assert_eq!(dependencies(&result), [""; 0]);
+}
+
+// Summary: Splats that are stacked beyond the depth limit end on a small stack.
+#[test]
+fn stacked_splats_stop() {
+    // Arrange: An ARN that takes 50,000 splats of a variable, and a stack of 2 MB.
+    let arn = format!("\"arn:aws:sqs:r:1:${{var.x{}}}\"", "[*]".repeat(50_000));
+    let thread = std::thread::Builder::new().stack_size(2 * 1024 * 1024);
+
+    // Act: Analyze a function that holds the ARN.
+    let result = thread
+        .spawn(move || reached("variable \"x\" {}", "shop-orders", &arn))
+        .expect("the thread starts")
+        .join()
+        .expect("the analysis ends");
+
+    // Assert: The ARN matches nothing.
+    assert_eq!(result, [""; 0]);
+}
+
+// Summary: A `for_each` over more keys than the limit has unknown names.
+#[test]
+fn large_for_each_is_unknown() {
+    let cases = [(256, 1), (257, 0)];
+    for (count, expected) in cases {
+        // Arrange: Queues over a set of `count` names, and a function that holds one of the ARNs.
+        let names: Vec<String> = (0..count).map(|index| format!("\"q-{index}\"")).collect();
+        let main = format!(
+            r#"resource "aws_sqs_queue" "queues" {{
+  for_each = toset([{}])
+  name     = each.key
+}}
+resource "aws_lambda_function" "checkout" {{
+  environment {{
+    variables = {{ QUEUE = "arn:aws:sqs:r:1:q-7" }}
+  }}
+}}
+"#,
+            names.join(", ")
+        );
+
+        // Act: Analyze the file.
+        let result = analyze_files(&[("envs/dev/main.tf", &main)]);
+
+        // Assert: Only the set within the limit has names.
+        assert_eq!(dependencies(&result).len(), expected, "{count}");
+    }
+}
+
+fn parameters_and_secrets(count: usize) -> String {
+    let mut main = String::new();
+    let mut secrets = Vec::new();
+    for index in 0..count {
+        main.push_str(&format!(
+            r#"resource "aws_sqs_queue" "q{index}" {{}}
+resource "aws_ssm_parameter" "p{index}" {{
+  name  = "/shop/p{index}"
+  value = aws_sqs_queue.q{index}.url
+}}
+"#
+        ));
+        secrets.push(format!(
+            r#"{{ name = "Q{index}", valueFrom = "arn:aws:ssm:r:1:parameter/shop/p{index}" }}"#
+        ));
+    }
+    main.push_str(&format!(
+        r#"resource "aws_ecs_task_definition" "api" {{
+  container_definitions = jsonencode([{{ secrets = [
+    {}
+  ] }}])
+}}
+"#,
+        secrets.join(",\n    ")
+    ));
+    main
+}
+
+// Summary: A thousand parameters and secrets in each of two environments all give dependencies.
+#[test]
+fn many_parameters_are_all_followed() {
+    // Arrange: The same root in two environments.
+    let main = parameters_and_secrets(1_000);
+
+    // Act: Analyze both.
+    let result = analyze_files(&[("envs/dev/main.tf", &main), ("envs/prod/main.tf", &main)]);
+
+    // Assert: Every secret of each environment leads to its queue.
+    let found: Vec<usize> = result
+        .diagrams
+        .iter()
+        .map(|diagram| diagram.dependencies.len())
+        .collect();
+    assert_eq!(found, [1_000, 1_000]);
+}
+
+// Summary: A match that the work runs out on gives nothing.
+#[test]
+fn match_that_runs_out_of_work_gives_nothing() {
+    // Arrange: The closest queue, and after it names that take long to compare.
+    let long = "a".repeat(190);
+    let mut main = format!(
+        r#"variable "e" {{}}
+variable "s" {{}}
+resource "aws_sqs_queue" "closest" {{
+  name = "{long}${{var.e}}{long}"
+}}
+"#
+    );
+    for index in 0..20 {
+        main.push_str(&format!(
+            r#"resource "aws_sqs_queue" "filler{index}" {{
+  name = "{long}-{index}-{long}"
+}}
+"#
+        ));
+    }
+    main.push_str(&format!(
+        r#"resource "aws_lambda_function" "checkout" {{
+  environment {{
+    variables = {{ QUEUE = "arn:aws:sqs:r:1:{long}${{var.s}}{long}" }}
+  }}
+}}
+"#
+    ));
+    let file = SourceFile {
+        path: Path::new("envs/dev/main.tf"),
+        text: &main,
+    };
+    let cases = [(1_000_000, 1), (100_000, 0)];
+    for (work, expected) in cases {
+        // Act: Analyze the file with that much work.
+        let result = analyze_within(std::slice::from_ref(&file), work);
+
+        // Assert: The queue is chosen only when every name was compared.
+        assert_eq!(dependencies(&result).len(), expected, "{work}");
+    }
 }

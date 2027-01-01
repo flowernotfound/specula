@@ -6,7 +6,6 @@ use crate::template;
 
 pub(crate) const MAX_LENGTH: usize = 400;
 
-/// Where an unknown part comes from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Origin {
     Variable(Rc<str>),
@@ -33,8 +32,7 @@ impl Origin {
 pub(crate) enum Part {
     Text(String),
     Unknown(Origin),
-    /// The `*` of an ARN.
-    Any,
+    Star,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -85,7 +83,7 @@ impl Pattern {
             .iter()
             .map(|part| match part {
                 Part::Text(text) => text.len(),
-                Part::Unknown(_) | Part::Any => 1,
+                Part::Unknown(_) | Part::Star => 1,
             })
             .sum()
     }
@@ -110,18 +108,21 @@ impl Pattern {
     pub(crate) fn known_text(&self) -> impl Iterator<Item = &str> {
         self.parts.iter().filter_map(|part| match part {
             Part::Text(text) => Some(text.as_str()),
-            Part::Unknown(_) | Part::Any => None,
+            Part::Unknown(_) | Part::Star => None,
         })
     }
 
-    /// Whether a letter or a digit is known.
-    pub(crate) fn can_name(&self) -> bool {
+    pub(crate) fn has_known_alphanumeric(&self) -> bool {
         self.known_text()
             .any(|text| text.chars().any(char::is_alphanumeric))
     }
 
-    pub(crate) fn has_any(&self) -> bool {
-        self.parts.contains(&Part::Any)
+    pub(crate) fn has_star(&self) -> bool {
+        self.parts.contains(&Part::Star)
+    }
+
+    pub(crate) fn can_equal(&self) -> bool {
+        !self.has_star() && !self.parts.contains(&Part::Unknown(Origin::Other))
     }
 
     pub(crate) fn starts_with(&self, prefix: &str) -> bool {
@@ -154,7 +155,7 @@ impl Pattern {
         Pattern { parts }
     }
 
-    pub(crate) fn with_stars_as_any(&self) -> Pattern {
+    pub(crate) fn with_star_parts(&self) -> Pattern {
         let mut parts = Vec::new();
         for part in &self.parts {
             let Part::Text(text) = part else {
@@ -163,7 +164,7 @@ impl Pattern {
             };
             for (index, piece) in text.split('*').enumerate() {
                 if index > 0 {
-                    parts.push(Part::Any);
+                    parts.push(Part::Star);
                 }
                 if !piece.is_empty() {
                     parts.push(Part::Text(piece.to_string()));
@@ -195,13 +196,12 @@ impl Pattern {
         pieces
     }
 
-    /// The string with unknown parts written as the places of template actions.
     pub(crate) fn with_placeholders(&self) -> String {
         self.parts
             .iter()
             .map(|part| match part {
                 Part::Text(text) => text.clone(),
-                Part::Unknown(_) | Part::Any => template::PLACEHOLDER.to_string(),
+                Part::Unknown(_) | Part::Star => template::PLACEHOLDER.to_string(),
             })
             .collect()
     }
@@ -213,13 +213,12 @@ impl Pattern {
             .map(|part| match part {
                 Part::Text(text) => text.clone(),
                 Part::Unknown(origin) => format!("\0{origin:?}\0"),
-                Part::Any => "\0*\0".to_string(),
+                Part::Star => "\0*\0".to_string(),
             })
             .collect()
     }
 
-    /// Whether the known text at the ends of the two can be in one string.
-    fn has_compatible_ends(&self, other: &Pattern) -> bool {
+    pub(crate) fn has_compatible_ends(&self, other: &Pattern) -> bool {
         let starts = match (self.parts.first(), other.parts.first()) {
             (Some(Part::Text(a)), Some(Part::Text(b))) => a.starts_with(b) || b.starts_with(a),
             _ => true,
@@ -241,12 +240,11 @@ pub(crate) enum Fit {
     Partial(u32),
 }
 
-/// `query` can hold `Part::Any`, `name` cannot.
 pub(crate) fn exact(query: &Pattern, name: &Pattern) -> Option<Fit> {
     if !query.has_compatible_ends(name) {
         return None;
     }
-    cost(&tokens(query, false), &tokens(name, false), false).map(|_| Fit::Exact)
+    least_cost(&tokens(query, false), &tokens(name, false), false).map(|_| Fit::Exact)
 }
 
 /// An unknown part takes one or more characters other than `/` and `:`.
@@ -254,17 +252,15 @@ pub(crate) fn partial(query: &Pattern, name: &Pattern) -> Option<Fit> {
     if !query.has_compatible_ends(name) {
         return None;
     }
-    cost(&tokens(query, true), &tokens(name, true), true).map(Fit::Partial)
+    least_cost(&tokens(query, true), &tokens(name, true), true).map(Fit::Partial)
 }
 
 #[derive(Clone, Copy)]
 enum Token<'p> {
     Character(char),
-    /// One character of an unknown part.
     Unknown(&'p Origin),
-    /// The other characters of an unknown part.
-    Rest,
-    Any,
+    UnknownRest,
+    Star,
 }
 
 fn tokens(pattern: &Pattern, loose: bool) -> Vec<Token<'_>> {
@@ -275,10 +271,10 @@ fn tokens(pattern: &Pattern, loose: bool) -> Vec<Token<'_>> {
             Part::Unknown(origin) => {
                 found.push(Token::Unknown(origin));
                 if loose {
-                    found.push(Token::Rest);
+                    found.push(Token::UnknownRest);
                 }
             }
-            Part::Any => found.push(Token::Any),
+            Part::Star => found.push(Token::Star),
         }
     }
     found
@@ -288,17 +284,17 @@ fn is_separator(character: char) -> bool {
     matches!(character, '/' | ':')
 }
 
-/// The cost of `repeated`, which takes any number of tokens, taking `token`.
 fn absorbed(repeated: Token<'_>, token: Token<'_>) -> Option<u32> {
     match (repeated, token) {
-        (Token::Any, _) => Some(0),
-        (Token::Rest, Token::Character(character)) => (!is_separator(character)).then_some(1),
-        (Token::Rest, Token::Unknown(_)) => Some(1),
+        (Token::Star, _) => Some(0),
+        (Token::UnknownRest, Token::Character(character)) => {
+            (!is_separator(character)).then_some(1)
+        }
+        (Token::UnknownRest, Token::Unknown(_)) => Some(1),
         _ => None,
     }
 }
 
-/// The cost of one token of each side standing for the same character.
 fn paired(a: Token<'_>, b: Token<'_>, loose: bool) -> Option<u32> {
     match (a, b) {
         (Token::Character(a), Token::Character(b)) => (a == b).then_some(0),
@@ -312,8 +308,7 @@ fn paired(a: Token<'_>, b: Token<'_>, loose: bool) -> Option<u32> {
     }
 }
 
-/// The least number of characters that unknown parts take in a string that both stand for.
-fn cost(a: &[Token<'_>], b: &[Token<'_>], loose: bool) -> Option<u32> {
+fn least_cost(a: &[Token<'_>], b: &[Token<'_>], loose: bool) -> Option<u32> {
     let width = b.len() + 1;
     let at = |i: usize, j: usize| i * width + j;
     let mut costs: Vec<Option<u32>> = vec![None; (a.len() + 1) * width];
@@ -327,13 +322,13 @@ fn cost(a: &[Token<'_>], b: &[Token<'_>], loose: bool) -> Option<u32> {
                     best = Some(best.map_or(next + step, |best| best.min(next + step)));
                 }
             };
-            if let Some(repeated @ (Token::Rest | Token::Any)) = first {
+            if let Some(repeated @ (Token::UnknownRest | Token::Star)) = first {
                 offer(costs[at(i + 1, j)], Some(0));
                 if let Some(token) = second {
                     offer(costs[at(i, j + 1)], absorbed(repeated, token));
                 }
             }
-            if let Some(repeated @ (Token::Rest | Token::Any)) = second {
+            if let Some(repeated @ (Token::UnknownRest | Token::Star)) = second {
                 offer(costs[at(i, j + 1)], Some(0));
                 if let Some(token) = first {
                     offer(costs[at(i + 1, j)], absorbed(repeated, token));

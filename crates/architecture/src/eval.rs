@@ -7,7 +7,7 @@ use std::rc::Rc;
 use hcl_edit::expr::{Expression, ForExpr, FuncCall, ObjectKey, Traversal, TraversalOperator};
 use hcl_edit::template::Element;
 
-use crate::names::{self, Index};
+use crate::names::{self, Index, Referrer};
 use crate::pattern::{MAX_LENGTH, Origin, Pattern};
 use crate::resolve::{Scope, StandsFor};
 use crate::template;
@@ -16,12 +16,9 @@ use crate::tree::{Child, NodeId, NodeSource, Tree};
 const MAX_CANDIDATES: usize = 64;
 const MAX_ELEMENTS: usize = 256;
 const MAX_DEPTH: usize = 48;
-/// The strings, lists and objects in one value.
-const MAX_VALUE_SIZE: usize = 10_000;
-/// The work of all evaluations and name matches of one analysis.
-pub(crate) const MAX_WORK: usize = 5_000_000;
+const MAX_ITEMS_IN_VALUE: usize = 10_000;
+pub(crate) const MAX_WORK_PER_ANALYSIS: usize = 5_000_000;
 
-/// What is left of `MAX_WORK`. Nothing is evaluated once it is used up.
 pub(crate) struct Budget(Cell<usize>);
 
 impl Budget {
@@ -50,8 +47,7 @@ pub(crate) enum Value {
     List(Rc<Composite<Vec<Value>>>),
     /// By `Pattern::key` of each key.
     Map(Rc<Composite<BTreeMap<String, Entry>>>),
-    /// One of these.
-    Any(Rc<Composite<Vec<Value>>>),
+    OneOf(Rc<Composite<Vec<Value>>>),
     /// A resource or an external module, and the index of the element of its `for_each`.
     Resource(NodeId, Option<usize>),
 }
@@ -72,7 +68,7 @@ impl Value {
     fn size(&self) -> usize {
         match self {
             Value::Null | Value::Text(_) | Value::Resource(..) => 1,
-            Value::List(list) | Value::Any(list) => list.size,
+            Value::List(list) | Value::OneOf(list) => list.size,
             Value::Map(map) => map.size,
         }
     }
@@ -80,7 +76,7 @@ impl Value {
     fn depth(&self) -> usize {
         match self {
             Value::Null | Value::Text(_) | Value::Resource(..) => 0,
-            Value::List(list) | Value::Any(list) => list.depth,
+            Value::List(list) | Value::OneOf(list) => list.depth,
             Value::Map(map) => map.depth,
         }
     }
@@ -117,10 +113,9 @@ impl Value {
         }
     }
 
-    /// The values that this is one of.
     pub(crate) fn alternatives(&self) -> &[Value] {
         match self {
-            Value::Any(any) => &any.items,
+            Value::OneOf(any) => &any.items,
             other => std::slice::from_ref(other),
         }
     }
@@ -128,7 +123,11 @@ impl Value {
 
 const TASK_KEY: &str = "TaskDefinition";
 
-/// The names that are visible to an expression.
+pub(crate) struct TaskDefinition {
+    pub(crate) text: Rc<Text>,
+    pub(crate) arn_is_followed_as_reference: bool,
+}
+
 #[derive(Clone)]
 pub(crate) struct Env<'a> {
     scope: Scope<'a>,
@@ -146,21 +145,25 @@ impl<'a> Env<'a> {
 }
 
 type Memo<T> = RefCell<HashMap<(usize, String), T>>;
-/// The keys and values of a `for_each`.
-type Elements = Rc<Vec<(Value, Value)>>;
+
+#[derive(Default)]
+pub(crate) struct Elements {
+    pub(crate) pairs: Vec<(Value, Value)>,
+    positions_by_key: OnceCell<HashMap<String, usize>>,
+    each_of_any_element: OnceCell<Value>,
+}
+
+pub(crate) struct WrittenEvaluator<'t, 'a>(pub(crate) Evaluator<'t, 'a>);
 
 pub(crate) struct Evaluator<'t, 'a> {
     pub(crate) tree: &'t Tree<'a>,
     pub(crate) budget: &'t Budget,
     index: OnceCell<Index>,
-    /// `local.` and `var.` values by instance.
-    values: Memo<Value>,
-    elements: RefCell<HashMap<NodeId, Elements>>,
-    /// What is being evaluated, to end cycles.
-    active: RefCell<HashSet<(usize, String)>>,
+    locals_and_variables: Memo<Value>,
+    elements: RefCell<HashMap<NodeId, Rc<Elements>>>,
+    pub(crate) referrer: Referrer,
+    being_evaluated: RefCell<HashSet<(usize, String)>>,
     depth: Cell<usize>,
-    /// Whether variables, data sources and conditions are unknown, so that a value that is known
-    /// is made of written characters alone.
     written_only: bool,
 }
 
@@ -170,33 +173,35 @@ impl<'t, 'a> Evaluator<'t, 'a> {
             tree,
             budget,
             index: OnceCell::new(),
-            values: RefCell::default(),
+            locals_and_variables: RefCell::default(),
             elements: RefCell::default(),
-            active: RefCell::default(),
+            referrer: Referrer::default(),
+            being_evaluated: RefCell::default(),
             depth: Cell::new(0),
             written_only: false,
         }
     }
 
-    /// An evaluator of what is written without variables, data sources and conditions.
-    pub(crate) fn written(&self) -> Self {
-        Self {
+    pub(crate) fn written(&self) -> WrittenEvaluator<'t, 'a> {
+        WrittenEvaluator(Self {
             written_only: true,
             ..Self::new(self.tree, self.budget)
-        }
+        })
     }
 
     pub(crate) fn index(&self) -> &Index {
         self.index.get_or_init(|| {
             let index = Index::build(self);
-            // What was evaluated without an index has no references from name lookups.
-            self.values.borrow_mut().clear();
-            self.elements.borrow_mut().clear();
+            self.forget_what_was_evaluated_without_index();
             index
         })
     }
 
-    /// The strings that `expression` can be.
+    fn forget_what_was_evaluated_without_index(&self) {
+        self.locals_and_variables.borrow_mut().clear();
+        self.elements.borrow_mut().clear();
+    }
+
     pub(crate) fn strings(&self, scope: &Scope<'a>, expression: &'a Expression) -> Vec<Rc<Text>> {
         self.index();
         self.texts(&self.eval(expression, &Env::new(scope.clone())))
@@ -212,18 +217,27 @@ impl<'t, 'a> Evaluator<'t, 'a> {
         &self,
         scope: &Scope<'a>,
         expression: &'a Expression,
-    ) -> Vec<Rc<Text>> {
+    ) -> Vec<TaskDefinition> {
         self.index();
         let env = Env::new(scope.clone());
-        // JSON text is longer than the strings that are evaluated, so its parts are joined here.
         let json = match expression {
             Expression::String(text) => Some(text.value().to_string()),
-            Expression::StringTemplate(template) => self.json_text(template.into_iter(), &env),
-            Expression::HeredocTemplate(heredoc) => self.json_text(heredoc.template.iter(), &env),
+            Expression::StringTemplate(template) => {
+                self.json_text_of_any_length(template.into_iter(), &env)
+            }
+            Expression::HeredocTemplate(heredoc) => {
+                self.json_text_of_any_length(heredoc.template.iter(), &env)
+            }
             _ => None,
         };
+        let in_json = |json: &str| {
+            task_definition_of_json(json).map(|text| TaskDefinition {
+                text,
+                arn_is_followed_as_reference: false,
+            })
+        };
         if let Some(json) = json {
-            return task_definition_of_json(&json).into_iter().collect();
+            return in_json(&json).into_iter().collect();
         }
         let input = self.eval(expression, &env);
         let mut found = Vec::new();
@@ -231,12 +245,16 @@ impl<'t, 'a> Evaluator<'t, 'a> {
             match input {
                 Value::Map(map) => {
                     if let Some(entry) = map.items.get(&Pattern::literal(TASK_KEY).key()) {
-                        found.extend(self.texts(&entry.value));
+                        found.extend(self.texts(&entry.value).into_iter().map(|text| {
+                            TaskDefinition {
+                                text,
+                                arn_is_followed_as_reference: true,
+                            }
+                        }));
                     }
                 }
                 Value::Text(text) => {
-                    let json = text.pattern.as_text().and_then(task_definition_of_json);
-                    found.extend(json);
+                    found.extend(text.pattern.as_text().and_then(in_json));
                 }
                 _ => {}
             }
@@ -244,8 +262,7 @@ impl<'t, 'a> Evaluator<'t, 'a> {
         found
     }
 
-    /// The text of a template, with a placeholder for each interpolation that is not one string.
-    fn json_text(
+    fn json_text_of_any_length(
         &self,
         elements: impl Iterator<Item = &'a Element>,
         env: &Env<'a>,
@@ -306,7 +323,6 @@ impl<'t, 'a> Evaluator<'t, 'a> {
             }
             Expression::StringTemplate(template) => self.template(template.into_iter(), env),
             Expression::HeredocTemplate(heredoc) => self.template(heredoc.template.iter(), env),
-            // Which of the two it is depends on more than what is written.
             Expression::Conditional(_) if self.written_only => Value::unknown(),
             Expression::Conditional(conditional) => self.any(vec![
                 self.eval(&conditional.true_expr, env),
@@ -352,13 +368,12 @@ impl<'t, 'a> Evaluator<'t, 'a> {
         }
         match self.measure(items.iter()) {
             Some((size, depth)) if !items.is_empty() => {
-                Value::Any(Rc::new(Composite { items, size, depth }))
+                Value::OneOf(Rc::new(Composite { items, size, depth }))
             }
             _ => Value::unknown(),
         }
     }
 
-    /// The size and depth of a value of these items, or `None` when it is too large.
     fn measure<'v>(&self, items: impl Iterator<Item = &'v Value>) -> Option<(usize, usize)> {
         let mut size = 1_usize;
         let mut depth = 1;
@@ -369,10 +384,9 @@ impl<'t, 'a> Evaluator<'t, 'a> {
                 return None;
             }
         }
-        (size <= MAX_VALUE_SIZE && depth <= MAX_DEPTH).then_some((size, depth))
+        (size <= MAX_ITEMS_IN_VALUE && depth <= MAX_DEPTH).then_some((size, depth))
     }
 
-    /// The strings that `value` can be.
     pub(crate) fn texts(&self, value: &Value) -> Vec<Rc<Text>> {
         let mut found = Vec::new();
         for value in value.alternatives() {
@@ -392,7 +406,6 @@ impl<'t, 'a> Evaluator<'t, 'a> {
         found
     }
 
-    /// The resources in `value`.
     pub(crate) fn references(&self, value: &Value) -> BTreeSet<NodeId> {
         let mut found = BTreeSet::new();
         let mut pending = vec![value];
@@ -403,7 +416,7 @@ impl<'t, 'a> Evaluator<'t, 'a> {
             match value {
                 Value::Null => {}
                 Value::Text(text) => found.extend(&text.references),
-                Value::List(list) | Value::Any(list) => pending.extend(&list.items),
+                Value::List(list) | Value::OneOf(list) => pending.extend(&list.items),
                 Value::Map(map) => pending.extend(map.items.values().map(|entry| &entry.value)),
                 &Value::Resource(node, _) => {
                     found.insert(node);
@@ -413,7 +426,6 @@ impl<'t, 'a> Evaluator<'t, 'a> {
         found
     }
 
-    /// Every way to take one string of each of `pieces` and join them.
     fn concatenate(&self, pieces: Vec<Vec<Rc<Text>>>) -> Value {
         let mut candidates = vec![Text::default()];
         for piece in &pieces {
@@ -464,6 +476,9 @@ impl<'t, 'a> Evaluator<'t, 'a> {
     }
 
     fn for_expression(&self, for_expr: &'a ForExpr, env: &Env<'a>) -> Value {
+        if self.written_only && for_expr.cond.is_some() {
+            return Value::unknown();
+        }
         let intro = &for_expr.intro;
         let collection = self.eval(&intro.collection_expr, env);
         let mut list = Vec::new();
@@ -504,7 +519,6 @@ impl<'t, 'a> Evaluator<'t, 'a> {
         self.map(groups)
     }
 
-    /// The keys and values that a `for` expression goes through.
     fn entries(&self, value: &Value) -> Vec<(Value, Value)> {
         let too_many = |references| vec![(Value::unknown(), Value::unknown_from(references))];
         if !self.budget.spend(value.size()) {
@@ -519,14 +533,14 @@ impl<'t, 'a> Evaluator<'t, 'a> {
                         .values()
                         .map(|entry| (Value::Text(entry.key.clone()), entry.value.clone())),
                 ),
-                Value::List(list) | Value::Any(list) => found.extend(
+                Value::List(list) | Value::OneOf(list) => found.extend(
                     list.items
                         .iter()
                         .enumerate()
                         .map(|(index, item)| (Value::literal(&index.to_string()), item.clone())),
                 ),
                 &Value::Resource(node, None) if self.has_for_each(node) => {
-                    found.extend(self.elements(node).iter().enumerate().map(
+                    found.extend(self.elements(node).pairs.iter().enumerate().map(
                         |(element, (key, _))| (key.clone(), Value::Resource(node, Some(element))),
                     ));
                 }
@@ -556,8 +570,7 @@ impl<'t, 'a> Evaluator<'t, 'a> {
         }
     }
 
-    /// The keys and values of the `for_each` of the resource `node`.
-    pub(crate) fn elements(&self, node: NodeId) -> Elements {
+    pub(crate) fn elements(&self, node: NodeId) -> Rc<Elements> {
         if let Some(found) = self.elements.borrow().get(&node) {
             return found.clone();
         }
@@ -568,22 +581,25 @@ impl<'t, 'a> Evaluator<'t, 'a> {
             return Rc::default();
         };
         let guard = (node, "for_each".to_string());
-        if !self.active.borrow_mut().insert(guard.clone()) {
+        if !self.being_evaluated.borrow_mut().insert(guard.clone()) {
             return Rc::default();
         }
         let env = Env::new(Scope::new(self.tree.nodes[node].instance));
         let collection = self.eval(&for_each.value, &env);
-        let elements = match &collection {
+        let pairs = match &collection {
             // Each element of a set is its own key.
-            Value::List(list) => list
+            Value::List(list) if list.items.len() <= MAX_ELEMENTS => list
                 .items
                 .iter()
                 .map(|item| (item.clone(), item.clone()))
                 .collect(),
             other => self.entries(other),
         };
-        let elements = Rc::new(elements);
-        self.active.borrow_mut().remove(&guard);
+        let elements = Rc::new(Elements {
+            pairs,
+            ..Elements::default()
+        });
+        self.being_evaluated.borrow_mut().remove(&guard);
         self.elements.borrow_mut().insert(node, elements.clone());
         elements
     }
@@ -594,16 +610,33 @@ impl<'t, 'a> Evaluator<'t, 'a> {
         let mut env = Env::new(Scope::new(self.tree.nodes[node].instance));
         if self.has_for_each(node) {
             let elements = self.elements(node);
-            let (key, value) = match element.and_then(|element| elements.get(element)) {
-                Some(found) => found.clone(),
-                None => (
-                    self.any(elements.iter().map(|(key, _)| key.clone()).collect()),
-                    self.any(elements.iter().map(|(_, value)| value.clone()).collect()),
-                ),
+            let each = match element.and_then(|element| elements.pairs.get(element)) {
+                Some((key, value)) => self.pair(key.clone(), value.clone()),
+                None => elements
+                    .each_of_any_element
+                    .get_or_init(|| {
+                        let (keys, values) = elements.pairs.iter().cloned().unzip();
+                        self.pair(self.any(keys), self.any(values))
+                    })
+                    .clone(),
             };
-            env.bound.push(("each", self.pair(key, value)));
+            env.bound.push(("each", each));
         }
         env
+    }
+
+    pub(crate) fn position(&self, node: NodeId, key: &str) -> Option<usize> {
+        let elements = self.elements(node);
+        let positions = elements.positions_by_key.get_or_init(|| {
+            let mut positions = HashMap::new();
+            for (position, (found, _)) in elements.pairs.iter().enumerate() {
+                if let Some(found) = found.as_literal() {
+                    positions.entry(found.to_string()).or_insert(position);
+                }
+            }
+            positions
+        });
+        positions.get(key).copied()
     }
 
     fn pair(&self, key: Value, value: Value) -> Value {
@@ -630,7 +663,6 @@ impl<'t, 'a> Evaluator<'t, 'a> {
             StandsFor::Value => self.any(values),
             StandsFor::Key => self.any(keys),
             StandsFor::Entry => {
-                // A set has no keys of its own.
                 let keys = match &collection {
                     Value::List(_) => values.clone(),
                     _ => keys,
@@ -744,12 +776,16 @@ impl<'t, 'a> Evaluator<'t, 'a> {
                 }
                 TraversalOperator::Index(index) => self.index_into(&value, &self.eval(index, env)),
                 TraversalOperator::AttrSplat(_) | TraversalOperator::FullSplat(_) => {
-                    let elements = self.entries(&value);
-                    let rest: Vec<&TraversalOperator> = operators.collect();
-                    let items = elements
+                    if self.depth.get() >= MAX_DEPTH {
+                        return Value::unknown_from(self.references(&value));
+                    }
+                    self.depth.set(self.depth.get() + 1);
+                    let items = self
+                        .entries(&value)
                         .into_iter()
-                        .map(|(_, element)| self.apply(element, rest.iter().copied(), env))
+                        .map(|(_, element)| self.apply(element, operators.clone(), env))
                         .collect();
+                    self.depth.set(self.depth.get() - 1);
                     return self.list(items);
                 }
             };
@@ -777,7 +813,7 @@ impl<'t, 'a> Evaluator<'t, 'a> {
                         references: text.references.clone(),
                     }))
                 }
-                Value::Null | Value::List(_) | Value::Any(_) => Value::unknown(),
+                Value::Null | Value::List(_) | Value::OneOf(_) => Value::unknown(),
             })
             .collect();
         self.any(found)
@@ -788,6 +824,14 @@ impl<'t, 'a> Evaluator<'t, 'a> {
             return Value::unknown();
         }
         let key = index.as_literal();
+        let takes_unknown_element = |value: &Value| match value {
+            Value::Map(_) => key.is_none(),
+            Value::List(_) => key.is_none_or(|key| key.parse::<usize>().is_err()),
+            _ => false,
+        };
+        if self.written_only && value.alternatives().iter().any(takes_unknown_element) {
+            return Value::unknown();
+        }
         let found = value
             .alternatives()
             .iter()
@@ -811,11 +855,7 @@ impl<'t, 'a> Evaluator<'t, 'a> {
                     None => self.any(list.items.clone()),
                 },
                 (&Value::Resource(node, None), Some(key)) if self.has_for_each(node) => {
-                    let element = self
-                        .elements(node)
-                        .iter()
-                        .position(|(candidate, _)| candidate.as_literal() == Some(key));
-                    Value::Resource(node, element)
+                    Value::Resource(node, self.position(node, key))
                 }
                 (Value::Resource(..), _) => value.clone(),
                 _ => Value::unknown_from(self.references(value)),
@@ -824,7 +864,6 @@ impl<'t, 'a> Evaluator<'t, 'a> {
         self.any(found)
     }
 
-    /// The name attributes of a resource are its names. Any other attribute is unknown.
     fn attribute(&self, node: NodeId, element: Option<usize>, name: &str) -> Value {
         let unknown = || Value::unknown_from(BTreeSet::from([node]));
         let NodeSource::Resource(resource) = self.tree.nodes[node].source else {
@@ -836,11 +875,11 @@ impl<'t, 'a> Evaluator<'t, 'a> {
             return unknown();
         };
         let guard = (node, format!("{element:?}.{name}"));
-        if !self.active.borrow_mut().insert(guard.clone()) {
+        if !self.being_evaluated.borrow_mut().insert(guard.clone()) {
             return unknown();
         }
         let value = self.eval(&written.value, &self.inside(node, element));
-        self.active.borrow_mut().remove(&guard);
+        self.being_evaluated.borrow_mut().remove(&guard);
         let named = self
             .texts(&value)
             .into_iter()
@@ -858,8 +897,7 @@ impl<'t, 'a> Evaluator<'t, 'a> {
 
     fn input_variable(&self, instance: usize, name: &str) -> Value {
         if self.written_only {
-            // Not `Origin::Other`, which `try` and `coalesce` pass over.
-            return Value::text(Pattern::unknown(Origin::Variable(name.into())));
+            return Value::unknown();
         }
         self.memoized(instance, format!("var.{name}"), || {
             let found = &self.tree.instances[instance];
@@ -887,15 +925,17 @@ impl<'t, 'a> Evaluator<'t, 'a> {
 
     fn memoized(&self, instance: usize, name: String, eval: impl FnOnce() -> Value) -> Value {
         let key = (instance, name);
-        if let Some(value) = self.values.borrow().get(&key) {
+        if let Some(value) = self.locals_and_variables.borrow().get(&key) {
             return value.clone();
         }
-        if !self.active.borrow_mut().insert(key.clone()) {
+        if !self.being_evaluated.borrow_mut().insert(key.clone()) {
             return Value::unknown();
         }
         let value = eval();
-        self.active.borrow_mut().remove(&key);
-        self.values.borrow_mut().insert(key, value.clone());
+        self.being_evaluated.borrow_mut().remove(&key);
+        self.locals_and_variables
+            .borrow_mut()
+            .insert(key, value.clone());
         value
     }
 
@@ -907,7 +947,7 @@ impl<'t, 'a> Evaluator<'t, 'a> {
         attribute: Option<&str>,
     ) -> Value {
         if self.written_only {
-            return Value::text(Pattern::unknown(Origin::Data(data_type.into())));
+            return Value::unknown();
         }
         if matches!(
             data_type,
@@ -926,19 +966,20 @@ impl<'t, 'a> Evaluator<'t, 'a> {
             return Value::unknown();
         }
         let guard = (instance, format!("data.{data_type}.{name}"));
-        if !self.active.borrow_mut().insert(guard.clone()) {
+        if !self.being_evaluated.borrow_mut().insert(guard.clone()) {
             return Value::unknown();
         }
-        let found = self.data_targets(instance, data_type, name);
+        let found = self
+            .referrer
+            .without(|| self.data_targets(instance, data_type, name));
         let mut references: BTreeSet<NodeId> = found.nodes.into_iter().collect();
         for (node, element) in found.parameters {
             references.extend(self.parameter_references(node, element));
         }
-        self.active.borrow_mut().remove(&guard);
+        self.being_evaluated.borrow_mut().remove(&guard);
         Value::unknown_from(references)
     }
 
-    /// The name that a data source is looked up by, and the scope in which it is written.
     pub(crate) fn query(
         &self,
         instance: usize,
@@ -981,8 +1022,34 @@ impl<'t, 'a> Evaluator<'t, 'a> {
             return Value::unknown();
         };
         let literal = |index: usize| arguments.get(index).and_then(Value::as_literal);
+        let may_override_written = |wanted: fn(&Value) -> bool| {
+            self.written_only
+                && !arguments
+                    .iter()
+                    .flat_map(Value::alternatives)
+                    .all(|value| matches!(value, Value::Null) || wanted(value))
+        };
         match name {
             "jsonencode" | "toset" | "sort" | "nonsensitive" => first.clone(),
+            "merge" if may_override_written(|value| matches!(value, Value::Map(_))) => unknown(),
+            "concat" if may_override_written(|value| matches!(value, Value::List(_))) => unknown(),
+            "lookup" => {
+                let Some(key) = arguments.get(1) else {
+                    return unknown();
+                };
+                let found = self.index_into(first, key);
+                let is_absent = |value: &Value| match (value, key.as_literal()) {
+                    (Value::Map(map), Some(key)) => {
+                        !map.items.contains_key(&Pattern::literal(key).key())
+                    }
+                    _ => false,
+                };
+                match arguments.get(2) {
+                    Some(default) if first.alternatives().iter().all(is_absent) => default.clone(),
+                    Some(default) => self.any(vec![found, default.clone()]),
+                    None => found,
+                }
+            }
             "merge" => {
                 let mut entries = Vec::new();
                 for argument in arguments.iter().flat_map(Value::alternatives) {
@@ -1023,8 +1090,10 @@ impl<'t, 'a> Evaluator<'t, 'a> {
                 .find(|argument| match argument {
                     Value::Null => false,
                     Value::Text(text) => {
-                        text.pattern.as_unknown() != Some(&Origin::Other)
-                            && text.pattern.as_text() != Some("")
+                        let is_missing = !self.written_only
+                            && text.references.is_empty()
+                            && text.pattern.as_unknown() == Some(&Origin::Other);
+                        !is_missing && text.pattern.as_text() != Some("")
                     }
                     _ => true,
                 })

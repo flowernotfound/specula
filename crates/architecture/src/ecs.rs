@@ -26,10 +26,8 @@ const MAX_NUMBER_DIGITS: usize = 15;
 
 pub(crate) struct Definition {
     id: ComponentId,
-    /// As written, with placeholders where template actions are.
-    pub(crate) family: Option<String>,
-    /// The service of the ecspresso configuration, written as `family` is.
-    pub(crate) service: Option<String>,
+    pub(crate) templated_family: Option<String>,
+    pub(crate) templated_service: Option<String>,
     name: String,
     location: Location,
     pub(crate) directory: PathBuf,
@@ -239,8 +237,8 @@ fn define(
     };
     Some(Ok(Definition {
         id: ComponentId::new(&directory, &file_name),
-        family: node.get("family").and_then(Node::text).map(str::to_string),
-        service: configuration
+        templated_family: node.get("family").and_then(Node::text).map(str::to_string),
+        templated_service: configuration
             .and_then(|configuration| configuration.root.get("service")?.text())
             .map(str::to_string),
         name,
@@ -355,7 +353,6 @@ impl Writer {
         self.line("}", start);
     }
 
-    /// Writes what `node`, the value of `key`, reads from outside the file.
     fn referencing_value(
         &mut self,
         lead: &str,
@@ -376,11 +373,10 @@ impl Writer {
                         values.entry(key).or_default().push(value);
                     }
                 }
-                // The name of an environment variable or a secret says what its value is.
-                let is_variable = values
+                let holds_variable_value = values
                     .keys()
                     .any(|key| matches!(*key, "value" | "valueFrom"));
-                if is_variable
+                if holds_variable_value
                     && !values.contains_key("name")
                     && let Some(name) = node.get("name").and_then(Node::text)
                 {
@@ -444,9 +440,6 @@ fn holds_reference(key: &str, node: &Node, source: &Parsed<'_>) -> bool {
     }
 }
 
-/// The HCL expressions for what `node`, the value of `key`, reads, each with its line: the
-/// `tfstate` addresses and `ssm` paths of its template actions, or else the ARN or the parameter
-/// path that it is.
 fn collect_expressions(
     key: &str,
     node: &Node,

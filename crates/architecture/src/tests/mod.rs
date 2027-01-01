@@ -2,6 +2,7 @@ mod definition_placement;
 mod definition_references;
 mod definitions;
 mod environments;
+mod evaluation;
 mod modules;
 mod name_limits;
 mod names;

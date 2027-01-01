@@ -255,7 +255,7 @@ resource "aws_lambda_function" "worker" {
         assert_eq!(found, [("files", false), ("jobs", false), ("orders", true)]);
     }
 
-    // Summary: A dependency is marked when each of its evidences is an IAM policy or a name.
+    // Summary: A dependency is marked only when each of its evidences is an IAM policy or a name.
     #[test]
     fn policies_and_names_are_marked() {
         let cases: [(&str, &[Rule], bool); 4] = [

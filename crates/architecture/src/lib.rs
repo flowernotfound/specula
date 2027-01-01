@@ -23,7 +23,7 @@ mod tree;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use eval::{Budget, MAX_WORK};
+use eval::{Budget, MAX_WORK_PER_ANALYSIS};
 pub use model::{
     Architecture, Component, ComponentId, Dependency, Diagram, Evidence, Kind, Location, Problem,
     Rule, SourceFile,
@@ -44,6 +44,10 @@ pub fn is_source(path: &Path) -> bool {
 /// Analyzes the files for which `is_source` returns true and ignores the others.
 /// The order of `files` does not change the result.
 pub fn analyze(files: &[SourceFile<'_>]) -> Architecture {
+    analyze_within(files, MAX_WORK_PER_ANALYSIS)
+}
+
+fn analyze_within(files: &[SourceFile<'_>], work: usize) -> Architecture {
     let sources = source::Sources::parse(files);
     let mut problems = BTreeSet::new();
     problems.extend(sources.syntax_problems());
@@ -75,7 +79,7 @@ pub fn analyze(files: &[SourceFile<'_>]) -> Architecture {
             source: NodeSource::Definition(definition),
         });
     }
-    let budget = Budget::new(MAX_WORK);
+    let budget = Budget::new(work);
     let mut groups: BTreeMap<Option<String>, Group> = BTreeMap::new();
     for (environment, tree) in &environments {
         let (components, dependencies) = rules::analyze(tree, &budget);

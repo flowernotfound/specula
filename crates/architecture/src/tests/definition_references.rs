@@ -663,3 +663,34 @@ output "q" { value = { "1st" = aws_sqs_queue.jobs.url, "2nd" = aws_s3_bucket.fil
     );
     assert_eq!(result.problems, []);
 }
+
+// Summary: An address that only another root of the environment has leads nowhere.
+#[test]
+fn address_of_another_root_is_not_followed() {
+    // Arrange: A definition that reads two queues of one root and one queue of another root.
+    let chosen = r#"resource "aws_sqs_queue" "orders" {}
+resource "aws_sqs_queue" "mail" {}"#;
+    let other = r#"resource "aws_sqs_queue" "returns" {}"#;
+    let task = r#"{ "containerDefinitions": [{ "environment": [
+  { "name": "ORDERS", "value": "{{ tfstate `aws_sqs_queue.orders.url` }}" },
+  { "name": "MAIL", "value": "{{ tfstate `aws_sqs_queue.mail.url` }}" },
+  { "name": "RETURNS", "value": "{{ tfstate `aws_sqs_queue.returns.url` }}" }] }] }"#;
+
+    // Act: Analyze the files.
+    let result = analyze_files(&[
+        ("envs/dev/a/main.tf", chosen),
+        ("envs/dev/b/main.tf", other),
+        ("deploy/dev/taskdef.json", task),
+    ]);
+
+    // Assert: The definition depends on the queues of the root with most addresses alone.
+    assert_eq!(
+        dependencies(&result),
+        [
+            "deploy/dev:taskdef.json -> envs/dev/a:aws_sqs_queue.mail \
+             | Reference deploy/dev/taskdef.json:3",
+            "deploy/dev:taskdef.json -> envs/dev/a:aws_sqs_queue.orders \
+             | Reference deploy/dev/taskdef.json:2",
+        ]
+    );
+}

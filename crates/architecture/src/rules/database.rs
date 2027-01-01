@@ -7,7 +7,7 @@ use hcl_edit::Span;
 use hcl_edit::structure::Body;
 
 use super::{Graph, NodeBody};
-use crate::eval::Evaluator;
+use crate::eval::WrittenEvaluator;
 use crate::model::{Kind, Rule};
 use crate::resolve::{Term, object_key};
 use crate::tree::NodeId;
@@ -30,7 +30,12 @@ const DATABASE_WORDS: [&str; 13] = [
 
 const VALUE_KEYS: [&str; 3] = ["value", "valueFrom", "value_from"];
 /// The arguments whose object maps each environment variable to its value.
-const VARIABLE_MAPS: [&str; 2] = ["variables", "environment_variables"];
+const VARIABLE_MAPS: [&str; 4] = [
+    "variables",
+    "environment_variables",
+    "runtime_environment_variables",
+    "runtime_environment_secrets",
+];
 const VARIABLE_BLOCKS: [&str; 2] = ["environment", "secret"];
 
 struct Variable<'a> {
@@ -66,19 +71,17 @@ pub(super) fn find(graph: &mut Graph) {
     }
 }
 
-/// The database that a variable named `name` that reads the parameter connects to.
 fn guess(
     graph: &Graph,
-    written: &Evaluator,
+    written: &WrittenEvaluator,
     name: &str,
     parameter: NodeId,
     element: Option<usize>,
 ) -> Option<NodeId> {
     let evaluator = &graph.resolver.evaluator;
     let names_database = std::iter::once(name.to_string())
-        .chain(evaluator.parameter_paths(parameter, element))
+        .chain(evaluator.known_parameter_paths(parameter, element))
         .any(|name| is_database_name(&name));
-    // A value with a variable can point at a database of another place.
     if !names_database || !written.is_written_value(parameter, element) {
         return None;
     }

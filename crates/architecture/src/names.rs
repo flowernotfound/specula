@@ -1,25 +1,26 @@
 //! The names of the resources of one tree, and which of them a name, an ARN or an SSM parameter
 //! path stands for.
 
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
+use std::rc::Rc;
 
 use crate::catalog::ModuleClass;
-use crate::eval::{Env, Evaluator, Value};
+use crate::eval::{Env, Evaluator, Value, WrittenEvaluator};
 use crate::model::Kind;
 use crate::pattern::{self, Fit, MAX_LENGTH, Pattern};
 use crate::resolve::Scope;
 use crate::tree::{NodeId, NodeSource};
 
+const WORK_PER_FOUND_TARGET: usize = 4;
 pub(crate) const PARAMETER: &str = "aws_ssm_parameter";
 pub(crate) const TASK_DEFINITION: &str = "aws_ecs_task_definition";
 
 struct NamedType {
     resource_type: &'static str,
     attribute: &'static str,
-    /// Whether `id` is the name too.
-    is_also_id: bool,
-    /// The data source that looks a resource up by name, and the argument with the name.
-    data: Option<(&'static str, &'static str)>,
+    id_is_name: bool,
+    data_lookup: Option<(&'static str, &'static str)>,
 }
 
 const fn named(
@@ -30,8 +31,8 @@ const fn named(
     NamedType {
         resource_type,
         attribute,
-        is_also_id: false,
-        data,
+        id_is_name: false,
+        data_lookup: data,
     }
 }
 
@@ -43,8 +44,8 @@ const fn identified(
     NamedType {
         resource_type,
         attribute,
-        is_also_id: true,
-        data,
+        id_is_name: true,
+        data_lookup: data,
     }
 }
 
@@ -144,15 +145,14 @@ fn looked_up(data_type: &str) -> Option<(&'static NamedType, &'static str)> {
         other => other,
     };
     NAMED_TYPES.iter().find_map(|named| {
-        let (found, attribute) = named.data?;
+        let (found, attribute) = named.data_lookup?;
         (found == data_type).then_some((named, attribute))
     })
 }
 
-/// The argument of `resource_type` whose value the attribute `attribute` is.
 pub(crate) fn name_attribute(resource_type: &str, attribute: &str) -> Option<&'static str> {
     let named = named_type(resource_type)?;
-    (attribute == named.attribute || (named.is_also_id && attribute == "id"))
+    (attribute == named.attribute || (named.id_is_name && attribute == "id"))
         .then_some(named.attribute)
 }
 
@@ -160,15 +160,13 @@ pub(crate) fn query_attribute(data_type: &str) -> Option<&'static str> {
     looked_up(data_type).map(|(_, attribute)| attribute)
 }
 
-/// Whether the attribute of a data source is the name that it is looked up by.
 pub(crate) fn is_query(data_type: &str, attribute: &str) -> bool {
     looked_up(data_type).is_some_and(|(named, query)| {
         attribute == query || name_attribute(named.resource_type, attribute).is_some()
     })
 }
 
-/// The resource type and the name argument of the resource that an external module makes.
-fn module_name(class: ModuleClass) -> Option<(&'static str, &'static str)> {
+fn module_name_argument(class: ModuleClass) -> Option<(&'static str, &'static str)> {
     let ModuleClass::Component(kind, service) = class else {
         return None;
     };
@@ -190,14 +188,65 @@ fn module_name(class: ModuleClass) -> Option<(&'static str, &'static str)> {
 struct Name {
     pattern: Pattern,
     node: NodeId,
-    /// The element of the `for_each` of an SSM parameter. The other resources with `for_each` are
-    /// one node for all of them.
-    element: Option<usize>,
+    parameter_element: Option<usize>,
 }
 
 #[derive(Default)]
+struct Names {
+    all: Vec<Name>,
+    by_key: HashMap<String, Vec<usize>>,
+    with_unknowns: Vec<usize>,
+    by_node: HashMap<NodeId, Vec<usize>>,
+}
+
+type Target = (NodeId, Option<usize>);
+
+struct Match {
+    chosen: Vec<Target>,
+    deciding: Vec<NodeId>,
+}
+
+type MatchKey = (&'static str, String, usize);
+
+#[derive(Default)]
 pub(crate) struct Index {
-    names: HashMap<&'static str, Vec<Name>>,
+    names: HashMap<&'static str, Names>,
+    matches: RefCell<HashMap<MatchKey, Rc<Match>>>,
+}
+
+#[derive(Default)]
+pub(crate) struct Referrer {
+    nodes: RefCell<Vec<NodeId>>,
+    deciding: RefCell<BTreeSet<NodeId>>,
+}
+
+impl Referrer {
+    pub(crate) fn set(&self, nodes: Vec<NodeId>) {
+        self.nodes.replace(nodes);
+    }
+
+    pub(crate) fn clear(&self) {
+        self.nodes.borrow_mut().clear();
+    }
+
+    pub(crate) fn without<T>(&self, look_up: impl FnOnce() -> T) -> T {
+        let nodes = self.nodes.take();
+        let found = look_up();
+        self.nodes.replace(nodes);
+        found
+    }
+
+    pub(crate) fn is_any_of(&self, nodes: &BTreeSet<NodeId>) -> bool {
+        self.nodes.borrow().iter().any(|node| nodes.contains(node))
+    }
+
+    pub(crate) fn take_deciding(&self) -> BTreeSet<NodeId> {
+        self.deciding.take()
+    }
+
+    pub(crate) fn add_deciding(&self, nodes: impl IntoIterator<Item = NodeId>) {
+        self.deciding.borrow_mut().extend(nodes);
+    }
 }
 
 impl Index {
@@ -213,7 +262,7 @@ impl Index {
                     let Some(attribute) = body.get_attribute(named.attribute) else {
                         continue;
                     };
-                    let elements = evaluator.elements(node).len();
+                    let elements = evaluator.elements(node).pairs.len();
                     let elements: Vec<Option<usize>> = if elements == 0 {
                         vec![None]
                     } else {
@@ -227,7 +276,7 @@ impl Index {
                     }
                 }
                 NodeSource::External(call, class) => {
-                    let Some((resource_type, argument)) = module_name(class) else {
+                    let Some((resource_type, argument)) = module_name_argument(class) else {
                         continue;
                     };
                     let Some(attribute) = call.declared.block.body.get_attribute(argument) else {
@@ -240,8 +289,8 @@ impl Index {
                 }
                 NodeSource::Definition(definition) => {
                     for (resource_type, written) in [
-                        (TASK_DEFINITION, &definition.family),
-                        ("aws_ecs_service", &definition.service),
+                        (TASK_DEFINITION, &definition.templated_family),
+                        ("aws_ecs_service", &definition.templated_service),
                     ] {
                         if let Some(written) = written {
                             index.insert(resource_type, Pattern::literal(written), node, None);
@@ -274,17 +323,31 @@ impl Index {
         element: Option<usize>,
     ) {
         let pattern = normalized(resource_type, pattern);
-        if pattern.len() <= MAX_LENGTH && pattern.can_name() {
-            self.names.entry(resource_type).or_default().push(Name {
+        if pattern.len() <= MAX_LENGTH && pattern.has_known_alphanumeric() {
+            let names = self.names.entry(resource_type).or_default();
+            let position = names.all.len();
+            if pattern.can_equal() {
+                names
+                    .by_key
+                    .entry(pattern.key())
+                    .or_default()
+                    .push(position);
+            }
+            if pattern.as_text().is_none() {
+                names.with_unknowns.push(position);
+            }
+            names.by_node.entry(node).or_default().push(position);
+            names.all.push(Name {
                 pattern,
                 node,
-                element,
+                parameter_element: element,
             });
         }
     }
 }
 
-/// A parameter name is the same with and without its first `/`.
+// An ARN writes the parameter `/a/b` as `parameter/a/b`:
+// https://servicereference.us-east-1.amazonaws.com/v1/ssm/ssm.json
 fn normalized(resource_type: &str, pattern: Pattern) -> Pattern {
     match pattern.without_prefix("/") {
         Some(rest) if resource_type == PARAMETER => rest,
@@ -292,15 +355,17 @@ fn normalized(resource_type: &str, pattern: Pattern) -> Pattern {
     }
 }
 
-/// What a name, an ARN or a path stands for.
 #[derive(Default)]
 pub(crate) struct Found {
     pub(crate) nodes: Vec<NodeId>,
-    /// SSM parameters, each with the element of its `for_each`.
     pub(crate) parameters: Vec<(NodeId, Option<usize>)>,
 }
 
 impl Found {
+    pub(crate) fn drop_nodes(&mut self, dropped: &BTreeSet<NodeId>) {
+        self.nodes.retain(|node| !dropped.contains(node));
+    }
+
     pub(crate) fn extend(&mut self, other: Found) {
         self.nodes.extend(other.nodes);
         self.parameters.extend(other.parameters);
@@ -308,7 +373,6 @@ impl Found {
 }
 
 impl<'a> Evaluator<'_, 'a> {
-    /// The resources of `resource_type` that `query`, written in `instance`, names.
     pub(crate) fn find(&self, resource_type: &str, query: &Pattern, instance: usize) -> Found {
         let mut found = Found::default();
         let Some(named) = named_type(resource_type) else {
@@ -316,72 +380,152 @@ impl<'a> Evaluator<'_, 'a> {
         };
         let resource_type = named.resource_type;
         let query = normalized(resource_type, query.clone());
-        // A `*` in a path would match the parameters of every component.
-        if query.len() > MAX_LENGTH
-            || !query.can_name()
-            || (resource_type == PARAMETER && query.has_any())
+        if !self.budget.spend(1 + query.len() / 16)
+            || query.len() > MAX_LENGTH
+            || !query.has_known_alphanumeric()
+            || (resource_type == PARAMETER && query.has_star())
         {
             return found;
         }
-        let Some(names) = self.index().names.get(resource_type) else {
+        let index = self.index();
+        let Some(names) = index.names.get(resource_type) else {
             return found;
         };
-        let instances = &self.tree.instances;
-        let root = instances[instance].root;
-        let mut exact = BTreeSet::new();
-        let mut partial = Vec::new();
-        for name in names {
-            let cells = (query.len() + 1) * (name.pattern.len() + 1);
-            if !self.budget.spend(1 + cells / 16) {
-                break;
-            }
-            let target = (name.node, name.element);
-            let other = instances[self.tree.nodes[name.node].instance].root;
-            if pattern::exact(&query, &name.pattern).is_some() {
-                exact.insert(target);
-            } else if (root == other
-                || (instances[root].has_environment && instances[other].has_environment))
-                && let Some(Fit::Partial(cost)) = pattern::partial(&query, &name.pattern)
-            {
-                partial.push((cost, target));
-            }
-        }
-        let chosen: BTreeSet<(NodeId, Option<usize>)> = if query.has_any() {
-            exact
-                .into_iter()
-                .chain(partial.into_iter().map(|(_, target)| target))
-                .collect()
-        } else if !exact.is_empty() {
-            exact
-        } else {
-            let least = partial.iter().map(|&(cost, _)| cost).min();
-            let closest: BTreeSet<(NodeId, Option<usize>)> = partial
-                .into_iter()
-                .filter(|&(cost, _)| Some(cost) == least)
-                .map(|(_, target)| target)
-                .collect();
-            if closest.len() == 1 {
-                closest
-            } else {
-                BTreeSet::new()
+        let root = self.tree.instances[instance].root;
+        let key = (resource_type, query.key(), root);
+        let memoized = index.matches.borrow().get(&key).cloned();
+        let mut matched = match memoized {
+            Some(matched) => matched,
+            None => {
+                let Some(matched) = self.match_names(names, &query, root, &[]) else {
+                    return found;
+                };
+                let matched = Rc::new(matched);
+                index.matches.borrow_mut().insert(key, matched.clone());
+                matched
             }
         };
+        self.referrer.add_deciding(matched.deciding.iter().copied());
+        let excluded = self.referrer.nodes.borrow().clone();
+        if matched.deciding.iter().any(|node| excluded.contains(node)) {
+            let Some(without) = self.match_names(names, &query, root, &excluded) else {
+                return found;
+            };
+            matched = Rc::new(without);
+        }
+        if !self
+            .budget
+            .spend(matched.chosen.len() * WORK_PER_FOUND_TARGET)
+        {
+            return found;
+        }
+        let chosen = matched.chosen.iter().copied();
         if resource_type == PARAMETER {
             found.parameters.extend(chosen);
         } else {
-            found.nodes.extend(chosen.into_iter().map(|(node, _)| node));
+            found.nodes.extend(chosen.map(|(node, _)| node));
         }
         found
     }
 
+    /// What `query`, written in the root instance `root`, stands for among `names` apart from
+    /// `excluded`, or `None` when the work was used up.
+    fn match_names(
+        &self,
+        names: &Names,
+        query: &Pattern,
+        root: usize,
+        excluded: &[NodeId],
+    ) -> Option<Match> {
+        let instances = &self.tree.instances;
+        let target = |name: &Name| (name.node, name.parameter_element);
+        let mut exact = BTreeSet::new();
+        let mut partial = Vec::new();
+        let mut is_own_name = false;
+        if !query.has_star() {
+            let equal = names.by_key.get(&query.key());
+            for &position in equal.into_iter().flatten() {
+                if !self.budget.spend(1) {
+                    return None;
+                }
+                let name = &names.all[position];
+                if excluded.contains(&name.node) {
+                    is_own_name = true;
+                } else {
+                    exact.insert(target(name));
+                }
+            }
+        }
+        if exact.is_empty() && !is_own_name {
+            let positions: Box<dyn Iterator<Item = usize>> = match query.as_text() {
+                Some(_) => Box::new(names.with_unknowns.iter().copied()),
+                None => Box::new(0..names.all.len()),
+            };
+            for position in positions {
+                let name = &names.all[position];
+                let is_compared =
+                    !excluded.contains(&name.node) && query.has_compatible_ends(&name.pattern);
+                let cells = if is_compared {
+                    (query.len() + 1) * (name.pattern.len() + 1)
+                } else {
+                    0
+                };
+                if !self.budget.spend(1 + cells / 16) {
+                    return None;
+                }
+                if !is_compared {
+                    continue;
+                }
+                let other = instances[self.tree.nodes[name.node].instance].root;
+                if query.has_star() && pattern::exact(query, &name.pattern).is_some() {
+                    exact.insert(target(name));
+                } else if (root == other
+                    || (instances[root].has_environment && instances[other].has_environment))
+                    && let Some(Fit::Partial(cost)) = pattern::partial(query, &name.pattern)
+                {
+                    partial.push((cost, target(name)));
+                }
+            }
+        }
+        if query.has_star() {
+            exact.extend(partial.into_iter().map(|(_, target)| target));
+            return Some(Match {
+                chosen: exact.into_iter().collect(),
+                deciding: Vec::new(),
+            });
+        }
+        let deciding: BTreeSet<Target> = if exact.is_empty() {
+            let least = partial.iter().map(|&(cost, _)| cost).min();
+            partial
+                .into_iter()
+                .filter(|&(cost, _)| Some(cost) == least)
+                .map(|(_, target)| target)
+                .collect()
+        } else {
+            exact.clone()
+        };
+        let nodes = deciding.iter().map(|&(node, _)| node).collect();
+        let chosen = if !exact.is_empty() || deciding.len() == 1 {
+            deciding
+        } else {
+            BTreeSet::new()
+        };
+        Some(Match {
+            chosen: chosen.into_iter().collect(),
+            deciding: nodes,
+        })
+    }
+
     pub(crate) fn find_arn(&self, arn: &Pattern, instance: usize) -> Found {
+        if !self.budget.spend(arn.len()) {
+            return Found::default();
+        }
         match arn_name(arn) {
             Some((resource_type, name)) => self.find(resource_type, &name, instance),
             None => Found::default(),
         }
     }
 
-    /// What the data source `data.<data_type>.<name>` of `instance` looks up by name.
     pub(crate) fn data_targets(&self, instance: usize, data_type: &'a str, name: &'a str) -> Found {
         let mut found = Found::default();
         let Some((named, _)) = looked_up(data_type) else {
@@ -397,7 +541,6 @@ impl<'a> Evaluator<'_, 'a> {
         found
     }
 
-    /// The resources that the value of the SSM parameter refers to.
     pub(crate) fn parameter_references(
         &self,
         node: NodeId,
@@ -418,10 +561,40 @@ impl<'a> Evaluator<'_, 'a> {
         self.references(&value)
     }
 
-    /// Whether the value of the SSM parameter is made of written characters alone. `self` is an
-    /// evaluator from `written`.
+    pub(crate) fn element_of(&self, node: NodeId, key: &str) -> Option<usize> {
+        self.index();
+        self.position(node, key)
+    }
+
+    pub(crate) fn has_parameters(&self) -> bool {
+        self.index().names.contains_key(PARAMETER)
+    }
+
+    pub(crate) fn known_parameter_paths(
+        &self,
+        node: NodeId,
+        element: Option<usize>,
+    ) -> Vec<String> {
+        let Some(names) = self.index().names.get(PARAMETER) else {
+            return Vec::new();
+        };
+        let positions = names.by_node.get(&node).map(Vec::as_slice);
+        let positions = positions.unwrap_or_default();
+        if !self.budget.spend(positions.len()) {
+            return Vec::new();
+        }
+        positions
+            .iter()
+            .map(|&position| &names.all[position])
+            .filter(|name| element.is_none() || name.parameter_element == element)
+            .map(|name| name.pattern.known_text().collect::<Vec<_>>().join(" "))
+            .collect()
+    }
+}
+
+impl WrittenEvaluator<'_, '_> {
     pub(crate) fn is_written_value(&self, node: NodeId, element: Option<usize>) -> bool {
-        let NodeSource::Resource(resource) = self.tree.nodes[node].source else {
+        let NodeSource::Resource(resource) = self.0.tree.nodes[node].source else {
             return false;
         };
         let body = &resource.declared.block.body;
@@ -431,7 +604,7 @@ impl<'a> Evaluator<'_, 'a> {
         else {
             return false;
         };
-        let value = self.eval(&value.value, &self.inside(node, element));
+        let value = self.0.eval(&value.value, &self.0.inside(node, element));
         let candidates = value.alternatives();
         !candidates.is_empty()
             && candidates.iter().all(|candidate| {
@@ -439,42 +612,13 @@ impl<'a> Evaluator<'_, 'a> {
                     if text.references.is_empty() && text.pattern.as_text().is_some())
             })
     }
-
-    /// The element of the `for_each` of the resource `node` that has the key `key`.
-    pub(crate) fn element_of(&self, node: NodeId, key: &str) -> Option<usize> {
-        self.index();
-        self.elements(node).iter().position(|(found, _)| {
-            self.texts(found)
-                .iter()
-                .any(|text| text.pattern.as_text() == Some(key))
-        })
-    }
-
-    pub(crate) fn has_parameters(&self) -> bool {
-        self.index().names.contains_key(PARAMETER)
-    }
-
-    /// The names of the SSM parameter, as far as they are known.
-    pub(crate) fn parameter_paths(&self, node: NodeId, element: Option<usize>) -> Vec<String> {
-        let names = self.index().names.get(PARAMETER).map(Vec::as_slice);
-        let names = names.unwrap_or_default();
-        if !self.budget.spend(names.len()) {
-            return Vec::new();
-        }
-        names
-            .iter()
-            .filter(|name| name.node == node && (element.is_none() || name.element == element))
-            .map(|name| name.pattern.known_text().collect::<Vec<_>>().join(" "))
-            .collect()
-    }
 }
 
-/// The resource type and the name in an ARN.
 fn arn_name(arn: &Pattern) -> Option<(&'static str, Pattern)> {
     if !arn.starts_with("arn:") {
         return None;
     }
-    let arn = arn.with_stars_as_any();
+    let arn = arn.with_star_parts();
     let fields = arn.split(&[':']);
     let service = fields.get(2)?.as_text()?;
     let resource = fields.get(5..).filter(|rest| !rest.is_empty())?;

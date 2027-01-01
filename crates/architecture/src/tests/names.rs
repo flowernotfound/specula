@@ -303,7 +303,7 @@ resource "aws_lb_listener" "public" {
     );
 }
 
-// Summary: A schedule reaches the task that it names by ARN or by the input of `runTask`.
+// Summary: A schedule reaches the task that it names by ARN or by the `TaskDefinition` of its input.
 #[test]
 fn schedule_reaches_the_task_that_it_names() {
     let cases = [
@@ -313,6 +313,25 @@ fn schedule_reaches_the_task_that_it_names() {
       task_definition_arn = "arn:aws:ecs:${data.aws_region.here.name}:${data.aws_caller_identity.me.account_id}:task-definition/shop-report"
     }"#,
             4,
+        ),
+        (
+            "an ARN in an object",
+            r#"input = jsonencode({
+      TaskDefinition = "arn:aws:ecs:r:1:task-definition/shop-report"
+    })"#,
+            4,
+        ),
+        (
+            "an ARN in a string",
+            r#"input = "{\"TaskDefinition\":\"arn:aws:ecs:r:1:task-definition/shop-report:3\"}""#,
+            3,
+        ),
+        (
+            "an ARN with a variable in JSON text",
+            r#"input = <<JSON
+{"TaskDefinition": "arn:aws:ecs:${var.service}:1:task-definition/shop-report"}
+JSON"#,
+            3,
         ),
         (
             "an object with a family",
@@ -363,8 +382,6 @@ variable "service" {{
     }
 }
 
-/// The bucket names that a function reaches, of the buckets whose `bucket` arguments are `names`,
-/// when the root at `directory` of the function reads `arn`.
 fn reached(directory: &str, names: &[&str], arn: &str) -> Vec<String> {
     let mut buckets = String::from("variable \"env\" {}\nvariable \"stage\" {}\n");
     for (index, name) in names.iter().enumerate() {
@@ -397,7 +414,7 @@ resource "aws_lambda_function" "reader" {{
         .collect()
 }
 
-// Summary: A name with unknown parts matches the closest name within `/` and `:`.
+// Summary: An ARN with unknown parts reaches the one closest bucket, and a star reaches every bucket that it covers.
 #[test]
 fn unknown_parts_match_the_closest_name() {
     type Case = (
@@ -406,7 +423,7 @@ fn unknown_parts_match_the_closest_name() {
         &'static str,
         &'static [&'static str],
     );
-    let cases: [Case; 8] = [
+    let cases: [Case; 9] = [
         (
             "the closest of two",
             &["app-${var.env}-ingest", "app-${var.env}-shipment-ingest"],
@@ -430,6 +447,12 @@ fn unknown_parts_match_the_closest_name() {
             &["app/eu/logs"],
             "arn:aws:s3:::app${var.env}logs",
             &[],
+        ),
+        (
+            "a slash is not taken with the characters after a match",
+            &["app-x/y", "app-blue"],
+            "arn:aws:s3:::app-${var.env}",
+            &["app-blue"],
         ),
         (
             "not across a colon",
@@ -468,7 +491,7 @@ fn unknown_parts_match_the_closest_name() {
 // Summary: Roots without an environment match unknown parts only of the same origin.
 #[test]
 fn unnamed_roots_need_the_same_origin() {
-    let cases: [(&str, &str, &str, usize); 4] = [
+    let cases: [(&str, &str, &str, usize); 11] = [
         (
             "a different variable",
             "app-${var.env}",
@@ -488,6 +511,48 @@ fn unnamed_roots_need_the_same_origin() {
             1,
         ),
         ("two literals", "app-blue", "arn:aws:s3:::app-blue", 1),
+        (
+            "two unsupported functions",
+            "app-${upper(var.env)}",
+            "arn:aws:s3:::app-${upper(var.env)}",
+            0,
+        ),
+        (
+            "the same data attribute",
+            "app-${data.aws_region.here.name}",
+            "arn:aws:s3:::app-${data.aws_region.here.name}",
+            1,
+        ),
+        (
+            "different data sources",
+            "app-${data.aws_region.here.name}",
+            "arn:aws:s3:::app-${data.aws_partition.here.name}",
+            0,
+        ),
+        (
+            "different data attributes",
+            "app-${data.aws_caller_identity.me.account_id}",
+            "arn:aws:s3:::app-${data.aws_caller_identity.me.user_id}",
+            0,
+        ),
+        (
+            "the same attribute of a variable",
+            "app-${var.names.blue}",
+            "arn:aws:s3:::app-${var.names.blue}",
+            1,
+        ),
+        (
+            "different attributes of a variable",
+            "app-${var.names.blue}",
+            "arn:aws:s3:::app-${var.names.gray}",
+            0,
+        ),
+        (
+            "a variable and its attribute",
+            "app-${var.names}",
+            "arn:aws:s3:::app-${var.names.blue}",
+            0,
+        ),
     ];
     for (name, bucket, arn, expected) in cases {
         // Act: Analyze two roots whose paths name no environment.
@@ -562,36 +627,57 @@ fn names_are_evaluated_from_expressions() {
     let cases = [
         (
             "a local and a variable default",
-            r#""${local.prefix}-orders""#,
+            r#"name = "${local.prefix}-orders""#,
         ),
-        ("a module output", r#""${module.naming.prefix}-orders""#),
-        ("a resource name", r#""${aws_sqs_queue.base.name}-orders""#),
+        (
+            "a module output",
+            r#"name = "${module.naming.prefix}-orders""#,
+        ),
+        (
+            "a resource name",
+            r#"name = "${aws_sqs_queue.base.name}-orders""#,
+        ),
         (
             "a conditional",
-            r#"var.flag ? "shop-orders" : "shop-other""#,
+            r#"name = var.flag ? "shop-orders" : "shop-other""#,
         ),
-        ("format", r#"format("%s-%s", "shop", "orders")"#),
-        ("join", r#"join("-", ["shop", "orders"])"#),
-        ("lower", r#"lower("SHOP-ORDERS")"#),
-        ("replace", r#"replace("shop_orders", "_", "-")"#),
-        ("try", r#"try(local.missing, "shop-orders")"#),
-        ("coalesce", r#"coalesce(null, "", "shop-orders")"#),
-        ("merge", r#"merge({ a = "x" }, { a = "shop-orders" })["a"]"#),
-        ("concat", r#"concat([], ["shop-orders"])[0]"#),
+        ("format", r#"name = format("%s-%s", "shop", "orders")"#),
+        ("join", r#"name = join("-", ["shop", "orders"])"#),
+        ("lower", r#"name = lower("SHOP-ORDERS")"#),
+        ("replace", r#"name = replace("shop_orders", "_", "-")"#),
+        ("try", r#"name = try(local.missing, "shop-orders")"#),
+        ("coalesce", r#"name = coalesce(null, "", "shop-orders")"#),
+        (
+            "merge",
+            r#"name = merge({ a = "x" }, { a = "shop-orders" })["a"]"#,
+        ),
+        ("concat", r#"name = concat([], ["shop-orders"])[0]"#),
         (
             "a for expression",
-            r#"{ for name in toset(["orders"]) : name => "shop-${name}" }["orders"]"#,
+            r#"name = { for name in toset(["orders"]) : name => "shop-${name}" }["orders"]"#,
         ),
-        ("keys", r#"sort(keys({ shop-orders = 1 }))[0]"#),
-        ("jsonencode", r#"nonsensitive(jsonencode("shop-orders"))"#),
+        (
+            "the key of a for expression",
+            r#"name = { for key, value in { orders = "shop" } : key => "${value}-${key}" }["orders"]"#,
+        ),
+        (
+            "each key of a set",
+            r#"for_each = toset(["orders"])
+  name     = "shop-${each.key}""#,
+        ),
+        ("keys", r#"name = sort(keys({ shop-orders = 1 }))[0]"#),
+        (
+            "jsonencode",
+            r#"name = nonsensitive(jsonencode("shop-orders"))"#,
+        ),
     ];
     let naming = r#"output "prefix" {
   value = var.prefix
 }
 variable "prefix" {}
 "#;
-    for (name, expression) in cases {
-        // Arrange: A queue named by the expression, and a function that looks it up.
+    for (name, arguments) in cases {
+        // Arrange: A queue named by the arguments, and a function that looks it up.
         let main = format!(
             r#"variable "service" {{
   default = "shop"
@@ -608,7 +694,7 @@ resource "aws_sqs_queue" "base" {{
   name = "shop"
 }}
 resource "aws_sqs_queue" "orders" {{
-  name = {expression}
+  {arguments}
 }}
 "#
         );
@@ -622,19 +708,21 @@ resource "aws_lambda_function" "checkout" {
 }
 "#;
 
-        // Act: Analyze the roots and the module.
+        // Act: Analyze the module and two roots whose paths name no environment.
         let result = analyze_files(&[
-            ("envs/dev/data/main.tf", &main),
-            ("envs/dev/app/main.tf", app),
+            ("projects/data/main.tf", &main),
+            ("projects/app/main.tf", app),
             ("modules/naming/main.tf", naming),
         ]);
 
         // Assert: The function depends on the queue.
-        let dependencies = dependencies(&result);
-        assert!(
-            dependencies.iter().any(|dependency| dependency
-                .contains("aws_lambda_function.checkout -> envs/dev/data:aws_sqs_queue.orders |")),
-            "{name}: {dependencies:?}"
+        assert_eq!(
+            dependencies(&result),
+            [
+                "projects/app:aws_lambda_function.checkout -> projects/data:aws_sqs_queue.orders \
+                 | Reference projects/app/main.tf:6"
+            ],
+            "{name}"
         );
     }
 }
@@ -651,7 +739,7 @@ fn formatted_arn_reaches_an_external_module() {
     let function = r#"resource "aws_lambda_function" "checkout" {
   environment {
     variables = {
-      QUEUE = format("arn:aws:sqs:%s:%s:shop-orders", var.region, var.account)
+      QUEUE = format("arn:aws:sqs:%s:%s:%s-orders", var.region, var.account, "shop")
     }
   }
 }
@@ -669,6 +757,394 @@ fn formatted_arn_reaches_an_external_module() {
         [
             "envs/dev/app:aws_lambda_function.checkout -> envs/dev/data:module.orders \
              | Reference envs/dev/app/main.tf:4"
+        ]
+    );
+}
+
+// Summary: A resource that a `format` ARN takes a value from is a dependency on its line alone.
+#[test]
+fn formatted_arn_of_a_reference_is_read_once() {
+    // Arrange: A function that formats the ARN of a bucket over two lines.
+    let main = r#"resource "aws_s3_bucket" "logs" {
+  bucket = "shop-logs"
+}
+resource "aws_lambda_function" "reader" {
+  environment {
+    variables = {
+      BUCKET = format("arn:aws:s3:::%s",
+      aws_s3_bucket.logs.bucket)
+    }
+  }
+}
+"#;
+
+    // Act: Analyze the file.
+    let result = analyze_files(&[("envs/dev/main.tf", main)]);
+
+    // Assert: The only evidence is the line of the reference.
+    assert_eq!(
+        dependencies(&result),
+        [
+            "envs/dev:aws_lambda_function.reader -> envs/dev:aws_s3_bucket.logs \
+             | Reference envs/dev/main.tf:8"
+        ]
+    );
+}
+
+// Summary: A role ARN in the `role` of a function gives the permissions of the role of that name.
+#[test]
+fn role_arn_names_a_role() {
+    // Arrange: A role that may send to a queue, and a function in another root with its ARN.
+    let data = r#"resource "aws_sqs_queue" "jobs" {}
+resource "aws_iam_role" "worker" {
+  name = "shop-worker"
+}
+resource "aws_iam_role_policy" "worker" {
+  role   = aws_iam_role.worker.id
+  policy = jsonencode({ Statement = [{ Effect = "Allow", Action = "sqs:SendMessage", Resource = aws_sqs_queue.jobs.arn }] })
+}
+"#;
+    let app = r#"resource "aws_lambda_function" "checkout" {
+  role = "arn:aws:iam::111111111111:role/shop-worker"
+}
+"#;
+
+    // Act: Analyze both roots.
+    let result = analyze_files(&[
+        ("envs/dev/data/main.tf", data),
+        ("envs/dev/app/main.tf", app),
+    ]);
+
+    // Assert: The function depends on the queue by the policy.
+    assert_eq!(
+        dependencies(&result),
+        [
+            "envs/dev/app:aws_lambda_function.checkout -> envs/dev/data:aws_sqs_queue.jobs \
+             | IamPolicy envs/dev/data/main.tf:7"
+        ]
+    );
+}
+
+// Summary: An ECS service ARN with a cluster reaches the service of an ecspresso configuration.
+#[test]
+fn service_arn_reaches_an_ecspresso_service() {
+    // Arrange: An ecspresso service, and a function whose environment holds its ARN.
+    let main = r#"resource "aws_lambda_function" "deployer" {
+  environment {
+    variables = { SERVICE = "arn:aws:ecs:r:1:service/main/shop-api" }
+  }
+}
+"#;
+    let configuration = "service: shop-api\ntask_definition: taskdef.json\n";
+    let task = r#"{ "family": "api-task", "containerDefinitions": [] }"#;
+
+    // Act: Analyze the files.
+    let result = analyze_files(&[
+        ("envs/dev/main.tf", main),
+        ("deploy/dev/ecspresso.yml", configuration),
+        ("deploy/dev/taskdef.json", task),
+    ]);
+
+    // Assert: The function depends on the service.
+    assert_eq!(
+        dependencies(&result),
+        [
+            "envs/dev:aws_lambda_function.deployer -> deploy/dev:ecspresso.yml \
+             | Reference envs/dev/main.tf:3"
+        ]
+    );
+}
+
+// Summary: Each data source with a name leads to the resource of its type and name.
+#[test]
+fn data_sources_reach_their_resource_types() {
+    let cases = [
+        ("aws_sqs_queue", "name", "aws_sqs_queue", "name"),
+        ("aws_sns_topic", "name", "aws_sns_topic", "name"),
+        ("aws_s3_bucket", "bucket", "aws_s3_bucket", "bucket"),
+        ("aws_dynamodb_table", "name", "aws_dynamodb_table", "name"),
+        (
+            "aws_lambda_function",
+            "function_name",
+            "aws_lambda_function",
+            "function_name",
+        ),
+        ("aws_ecs_service", "service_name", "aws_ecs_service", "name"),
+        (
+            "aws_sfn_state_machine",
+            "name",
+            "aws_sfn_state_machine",
+            "name",
+        ),
+        ("aws_kinesis_stream", "name", "aws_kinesis_stream", "name"),
+        (
+            "aws_kinesis_firehose_delivery_stream",
+            "name",
+            "aws_kinesis_firehose_delivery_stream",
+            "name",
+        ),
+        (
+            "aws_cloudwatch_event_bus",
+            "name",
+            "aws_cloudwatch_event_bus",
+            "name",
+        ),
+        (
+            "aws_api_gateway_rest_api",
+            "name",
+            "aws_api_gateway_rest_api",
+            "name",
+        ),
+        (
+            "aws_db_instance",
+            "db_instance_identifier",
+            "aws_db_instance",
+            "identifier",
+        ),
+        (
+            "aws_rds_cluster",
+            "cluster_identifier",
+            "aws_rds_cluster",
+            "cluster_identifier",
+        ),
+        (
+            "aws_elasticache_replication_group",
+            "replication_group_id",
+            "aws_elasticache_replication_group",
+            "replication_group_id",
+        ),
+        (
+            "aws_cognito_user_pools",
+            "name",
+            "aws_cognito_user_pool",
+            "name",
+        ),
+        ("aws_lb", "name", "aws_lb", "name"),
+    ];
+    for (data_type, query, resource_type, attribute) in cases {
+        // Arrange: A resource, and a function in another root that looks it up by name.
+        let data = format!(
+            r#"resource "{resource_type}" "named" {{
+  {attribute} = "store"
+}}
+"#
+        );
+        let app = format!(
+            r#"data "{data_type}" "found" {{
+  {query} = "store"
+}}
+resource "aws_lambda_function" "reader" {{
+  environment {{
+    variables = {{ TARGET = data.{data_type}.found.arn }}
+  }}
+}}
+"#
+        );
+
+        // Act: Analyze both roots.
+        let result = analyze_files(&[
+            ("envs/dev/data/main.tf", &data),
+            ("envs/dev/app/main.tf", &app),
+        ]);
+
+        // Assert: The function depends on the resource.
+        assert_eq!(
+            dependencies(&result),
+            [format!(
+                "envs/dev/app:aws_lambda_function.reader -> envs/dev/data:{resource_type}.named \
+                 | Reference envs/dev/app/main.tf:6"
+            )],
+            "{data_type}"
+        );
+    }
+}
+
+// Summary: A target group looked up by name routes from its load balancer.
+#[test]
+fn target_group_data_source_routes() {
+    // Arrange: A load balancer that forwards to a named group, and a service that looks it up.
+    let ingress = r#"resource "aws_lb" "public" {}
+resource "aws_lb_target_group" "api" {
+  name = "shop-api"
+}
+resource "aws_lb_listener" "public" {
+  load_balancer_arn = aws_lb.public.arn
+  default_action {
+    target_group_arn = aws_lb_target_group.api.arn
+  }
+}
+"#;
+    let app = r#"data "aws_lb_target_group" "api" {
+  name = "shop-api"
+}
+resource "aws_ecs_service" "api" {
+  load_balancer {
+    target_group_arn = data.aws_lb_target_group.api.arn
+  }
+}
+"#;
+
+    // Act: Analyze both roots.
+    let result = analyze_files(&[
+        ("envs/dev/ingress/main.tf", ingress),
+        ("envs/dev/app/main.tf", app),
+    ]);
+
+    // Assert: The load balancer routes to the service.
+    assert_eq!(
+        dependencies(&result),
+        [
+            "envs/dev/ingress:aws_lb.public -> envs/dev/app:aws_ecs_service.api \
+             | Routing envs/dev/app/main.tf:6"
+        ]
+    );
+}
+
+// Summary: A security group is not looked up by name, unlike a queue beside it.
+#[test]
+fn security_group_is_not_matched_by_name() {
+    // Arrange: A database that allows a named group, and a function that looks the group up.
+    let data = r#"resource "aws_security_group" "app" {
+  name = "shop-app"
+}
+resource "aws_security_group" "db" {
+  ingress {
+    security_groups = [aws_security_group.app.id]
+  }
+}
+resource "aws_db_instance" "main" {
+  vpc_security_group_ids = [aws_security_group.db.id]
+}
+resource "aws_sqs_queue" "jobs" {
+  name = "shop-jobs"
+}
+"#;
+    let app = r#"data "aws_security_group" "app" {
+  name = "shop-app"
+}
+data "aws_sqs_queue" "jobs" {
+  name = "shop-jobs"
+}
+resource "aws_lambda_function" "api" {
+  vpc_config {
+    security_group_ids = [data.aws_security_group.app.id]
+  }
+  environment {
+    variables = { QUEUE = data.aws_sqs_queue.jobs.url }
+  }
+}
+"#;
+
+    // Act: Analyze both roots.
+    let result = analyze_files(&[
+        ("envs/dev/data/main.tf", data),
+        ("envs/dev/app/main.tf", app),
+    ]);
+
+    // Assert: The queue is the only dependency.
+    assert_eq!(
+        dependencies(&result),
+        [
+            "envs/dev/app:aws_lambda_function.api -> envs/dev/data:aws_sqs_queue.jobs \
+             | Reference envs/dev/app/main.tf:12"
+        ]
+    );
+}
+
+// Summary: The name argument of each kind of external module is matched by ARN.
+#[test]
+fn external_modules_are_matched_by_name() {
+    let cases = [
+        ("sqs", "name", "sqs:r:1:store"),
+        ("sns", "name", "sns:r:1:store"),
+        ("s3-bucket", "bucket", "s3:::store"),
+        ("lambda", "function_name", "lambda:r:1:function:store"),
+        (
+            "alb",
+            "name",
+            "elasticloadbalancing:r:1:loadbalancer/app/store/50dc",
+        ),
+        ("step-functions", "name", "states:r:1:stateMachine:store"),
+        ("eventbridge", "bus_name", "events:r:1:event-bus/store"),
+        ("dynamodb-table", "name", "dynamodb:r:1:table/store"),
+        ("rds-aurora", "name", "rds:r:1:cluster:store"),
+        ("rds", "identifier", "rds:r:1:db:store"),
+    ];
+    for (module, argument, arn) in cases {
+        // Arrange: A registry module, and a function in another root with an ARN of its name.
+        let data = format!(
+            r#"module "named" {{
+  source = "terraform-aws-modules/{module}/aws"
+  {argument} = "store"
+}}
+"#
+        );
+        let app = format!(
+            r#"resource "aws_lambda_function" "reader" {{
+  environment {{
+    variables = {{ TARGET = "arn:aws:{arn}" }}
+  }}
+}}
+"#
+        );
+
+        // Act: Analyze both roots.
+        let result = analyze_files(&[
+            ("envs/dev/data/main.tf", &data),
+            ("envs/dev/app/main.tf", &app),
+        ]);
+
+        // Assert: The function depends on the module.
+        assert_eq!(
+            dependencies(&result),
+            [
+                "envs/dev/app:aws_lambda_function.reader -> envs/dev/data:module.named \
+                 | Reference envs/dev/app/main.tf:3"
+            ],
+            "{module}"
+        );
+    }
+}
+
+// Summary: A root without an environment that a definition brings into one needs the same origin.
+#[test]
+fn unnamed_root_of_an_environment_needs_the_same_origin() {
+    // Arrange: A definition of `dev` reads a root without an environment, beside a `dev` root.
+    let shared = r#"resource "aws_sqs_queue" "jobs" {}
+resource "aws_s3_bucket" "guessed" {
+  bucket = "app-${var.env}"
+}
+resource "aws_s3_bucket" "written" {
+  bucket = "shop-logs"
+}
+"#;
+    let app = r#"resource "aws_lambda_function" "reader" {
+  environment {
+    variables = {
+      GUESSED = "arn:aws:s3:::app-${var.stage}"
+      WRITTEN = "arn:aws:s3:::shop-logs"
+    }
+  }
+}
+"#;
+    let task = r#"{ "family": "api", "containerDefinitions": [
+  { "environment": [{ "name": "QUEUE", "value": "{{ tfstate `aws_sqs_queue.jobs.url` }}" }] } ] }"#;
+
+    // Act: Analyze the files.
+    let result = analyze_files(&[
+        ("shared/main.tf", shared),
+        ("envs/dev/app/main.tf", app),
+        ("deploy/dev/taskdef.json", task),
+    ]);
+
+    // Assert: The function reaches the written name alone, beside the reference of the definition.
+    assert_eq!(
+        dependencies(&result),
+        [
+            "deploy/dev:taskdef.json -> shared:aws_sqs_queue.jobs \
+             | Reference deploy/dev/taskdef.json:2",
+            "envs/dev/app:aws_lambda_function.reader -> shared:aws_s3_bucket.written \
+             | Reference envs/dev/app/main.tf:5",
         ]
     );
 }

@@ -9,7 +9,6 @@ use crate::tfstate;
 /// an action that writes nothing with spaces.
 const FIRST_PLACEHOLDER: u32 = 0xF0000;
 
-/// The first placeholder, for the places where a string is written back with placeholders.
 pub(crate) const PLACEHOLDER: char = '\u{F0000}';
 
 pub(crate) fn is_placeholder(character: char) -> bool {
@@ -29,7 +28,6 @@ struct Action {
     calls: Calls,
 }
 
-/// What an action reads from outside the file.
 #[derive(Default)]
 struct Calls {
     references: Vec<Reference>,
@@ -292,7 +290,7 @@ fn calls(action: &str, first_line: usize) -> Calls {
                     }
                 }
                 Some(Function::Ssm { formatted }) => found.parameters.push(if formatted {
-                    without_verbs(&text)
+                    with_placeholders_for_verbs(&text)
                 } else {
                     text
                 }),
@@ -304,8 +302,7 @@ fn calls(action: &str, first_line: usize) -> Calls {
     found
 }
 
-/// The format of `printf` with a placeholder for each value that it writes.
-fn without_verbs(format: &str) -> String {
+fn with_placeholders_for_verbs(format: &str) -> String {
     let placeholder = PLACEHOLDER.to_string();
     ["%s", "%d", "%v"]
         .iter()

@@ -86,6 +86,7 @@ pub(super) fn find(graph: &mut Graph) {
             !names.iter().any(|name| is_ignored(resource_type, name))
                 && !is_label(resource_type, names)
         });
+        graph.refer_from(component);
         for term in terms {
             for (target, location) in graph.resolver.references(&term) {
                 if graph.absorbs(component, target) {
@@ -95,6 +96,7 @@ pub(super) fn find(graph: &mut Graph) {
             }
         }
     }
+    graph.resolver.evaluator.referrer.clear();
 }
 
 /// A schedule that calls `runTask` names the task definition in the JSON of its input.
@@ -111,18 +113,22 @@ fn find_scheduled_tasks(graph: &mut Graph) {
             let evaluator = &graph.resolver.evaluator;
             let mut found = Vec::new();
             for task in evaluator.task_definitions(&input.scope, input.expression) {
-                // An ARN is followed as a reference.
-                if task.pattern.starts_with("arn:") {
+                let text = &task.text;
+                let instance = input.scope.instance;
+                let named = if !text.pattern.starts_with("arn:") {
+                    // A revision can follow the family.
+                    let family = text.pattern.split(&[':']).swap_remove(0);
+                    evaluator.find(names::TASK_DEFINITION, &family, instance)
+                } else if task.arn_is_followed_as_reference {
                     continue;
-                }
-                // A revision can follow the family.
-                let family = task.pattern.split(&[':']).swap_remove(0);
-                let named = evaluator.find(names::TASK_DEFINITION, &family, input.scope.instance);
+                } else {
+                    evaluator.find_arn(&text.pattern, instance)
+                };
                 found.extend(
                     named
                         .nodes
                         .into_iter()
-                        .filter(|node| !task.references.contains(node)),
+                        .filter(|node| !text.references.contains(node)),
                 );
             }
             for task in found {

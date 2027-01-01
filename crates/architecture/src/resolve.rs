@@ -13,6 +13,7 @@ use hcl_edit::template::{Directive, Element, Template};
 use crate::eval::{Budget, Evaluator};
 use crate::model::Location;
 use crate::names::{self, Found};
+use crate::pattern::{MAX_LENGTH, Pattern};
 use crate::source::{File, Value};
 use crate::tfstate::{self, Target};
 use crate::tree::{Child, NodeId, NodeSource, Tree};
@@ -21,6 +22,8 @@ const MAX_PATH: usize = 16;
 /// The function with which the body of a task definition writes an SSM parameter path.
 pub(crate) const PARAMETER_PATH: &str = "definition_ssm_parameter";
 pub(crate) const MAX_SITES: usize = 10_000;
+pub(crate) const INTERPOLATION_PREFIX: &str = "__reference_";
+const MAX_JSON_ARNS: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Segment {
@@ -158,19 +161,15 @@ impl<'a> Term<'a> {
     }
 }
 
-/// What a site is, when it is not a name that the expression refers to.
-#[derive(Clone, Copy)]
-enum Written<'a> {
-    Reference,
+pub(crate) enum Written<'a> {
+    Reference { head: &'a str, path: Vec<Segment> },
     Arn(&'a Expression),
     ParameterPath(&'a Expression),
+    Json(&'a Template),
 }
 
 pub(crate) struct Site<'a> {
-    written: Written<'a>,
-    /// Empty when `written` is not a reference.
-    pub(crate) head: &'a str,
-    pub(crate) path: Vec<Segment>,
+    pub(crate) written: Written<'a>,
     scope: Scope<'a>,
     file: &'a File,
     offset: Option<std::ops::Range<usize>>,
@@ -185,16 +184,21 @@ impl Site<'_> {
 pub(crate) enum Step<'a> {
     Node(NodeId),
     Follow(Vec<Term<'a>>),
-    /// What a name, an ARN or a path stands for.
     Found(Found),
     End,
 }
 
 type CacheKey = (usize, String, Vec<Segment>);
 
+#[derive(Default)]
+struct Followed {
+    nodes: BTreeSet<NodeId>,
+    deciding: BTreeSet<NodeId>,
+}
+
 pub(crate) struct Resolver<'t, 'a> {
     tree: &'t Tree<'a>,
-    cache: RefCell<HashMap<CacheKey, Rc<BTreeSet<NodeId>>>>,
+    cache: RefCell<HashMap<CacheKey, Rc<Followed>>>,
     pub(crate) evaluator: Evaluator<'t, 'a>,
 }
 
@@ -211,7 +215,7 @@ impl<'t, 'a> Resolver<'t, 'a> {
     pub(crate) fn references(&self, term: &Term<'a>) -> Vec<(NodeId, Location)> {
         let mut found = Vec::new();
         for site in sites(term) {
-            for &node in self.follow(&site).iter() {
+            for &node in &self.follow(&site).nodes {
                 found.push((node, site.location()));
             }
         }
@@ -225,31 +229,43 @@ impl<'t, 'a> Resolver<'t, 'a> {
             .collect()
     }
 
-    fn follow(&self, site: &Site<'a>) -> Rc<BTreeSet<NodeId>> {
-        let cacheable = matches!(site.head, "local" | "module" | "var" | tfstate::HEAD);
-        let key = (
-            site.scope.instance,
-            site.head.to_string(),
-            site.path.clone(),
-        );
-        if cacheable && let Some(found) = self.cache.borrow().get(&key) {
+    fn follow(&self, site: &Site<'a>) -> Rc<Followed> {
+        let key = match &site.written {
+            Written::Reference { head, path }
+                if matches!(*head, "local" | "module" | "var" | tfstate::HEAD) =>
+            {
+                Some((site.scope.instance, head.to_string(), path.clone()))
+            }
+            _ => None,
+        };
+        let referrer = &self.evaluator.referrer;
+        if let Some(key) = &key
+            && let Some(found) = self.cache.borrow().get(key)
+            && !referrer.is_any_of(&found.deciding)
+        {
+            referrer.add_deciding(found.deciding.iter().copied());
             return found.clone();
         }
-        let mut found = BTreeSet::new();
+        let outer = referrer.take_deciding();
+        let mut nodes = BTreeSet::new();
         self.walk(site, |_, step| match step {
             Step::Node(node) => {
-                found.insert(node);
+                nodes.insert(node);
             }
             Step::Found(named) => {
-                found.extend(named.nodes);
+                nodes.extend(named.nodes);
                 for (node, element) in named.parameters {
-                    found.extend(self.evaluator.parameter_references(node, element));
+                    nodes.extend(self.evaluator.parameter_references(node, element));
                 }
             }
             Step::Follow(_) | Step::End => {}
         });
-        let found = Rc::new(found);
-        if cacheable {
+        let deciding = referrer.take_deciding();
+        referrer.add_deciding(outer.into_iter().chain(deciding.iter().copied()));
+        let found = Rc::new(Followed { nodes, deciding });
+        if let Some(key) = key
+            && !referrer.is_any_of(&found.deciding)
+        {
             self.cache.borrow_mut().insert(key, found.clone());
         }
         found
@@ -290,7 +306,6 @@ impl<'t, 'a> Resolver<'t, 'a> {
         queued
     }
 
-    /// The SSM parameters that `term` names or takes the ARN or the name of, each with the element of its `for_each`.
     pub(crate) fn parameters(&self, term: &Term<'a>) -> BTreeSet<(NodeId, Option<usize>)> {
         let mut found = BTreeSet::new();
         for site in sites(term) {
@@ -312,12 +327,18 @@ impl<'t, 'a> Resolver<'t, 'a> {
         let NodeSource::Resource(resource) = self.tree.nodes[node].source else {
             return None;
         };
+        let Written::Reference { path, .. } = &end.written else {
+            return None;
+        };
         if resource.resource_type != names::PARAMETER
-            || !matches!(end.path.last()?.key()?, "arn" | "name")
+            || !matches!(
+                path.last()?.key()?,
+                "arn" | "name" | "value" | "id" | "insecure_value"
+            )
         {
             return None;
         }
-        let element = end.path.iter().find_map(|segment| match segment {
+        let element = path.iter().find_map(|segment| match segment {
             Segment::Index(Some(key)) => self.evaluator.element_of(node, key),
             _ => None,
         });
@@ -333,20 +354,19 @@ impl<'t, 'a> Resolver<'t, 'a> {
     ) {
         let mut seen = HashSet::new();
         let mut pending = vec![term.clone()];
-        let mut selected = 0;
+        let mut selections_with_repeats = 0;
         while let Some(next) = pending.pop() {
             let key = (
                 next.scope.instance,
                 std::ptr::from_ref(next.expression),
                 next.path.clone(),
             );
-            if selected >= MAX_SITES || !seen.insert(key) {
+            if selections_with_repeats >= MAX_SITES || !seen.insert(key) {
                 continue;
             }
             let added = pending.len();
             let parts = select(&next);
-            // A path can select every element of a list, and each of those elements again.
-            selected += parts.len().max(1);
+            selections_with_repeats += parts.len().max(1);
             if !self.evaluator.spend(parts.len()) {
                 break;
             }
@@ -382,7 +402,6 @@ impl<'t, 'a> Resolver<'t, 'a> {
         }
     }
 
-    /// What the data source that `site` refers to looks up by name.
     fn data(&self, site: &Site<'a>, data_type: &str, name: &str) -> Found {
         let instance = site.scope.instance;
         let module = self.tree.instances[instance].module;
@@ -396,10 +415,99 @@ impl<'t, 'a> Resolver<'t, 'a> {
         let mut found = Found::default();
         for text in self.evaluator.strings(&site.scope, expression) {
             let mut named = self.evaluator.find_arn(&text.pattern, site.scope.instance);
-            // The resources that the string takes a value from are followed as references.
-            named.nodes.retain(|node| !text.references.contains(node));
+            named.drop_nodes(&text.references);
             found.extend(named);
         }
+        found
+    }
+
+    fn json_arns(&self, site: &Site<'a>, template: &'a Template) -> Found {
+        let interpolated = |expression| Term {
+            scope: site.scope.clone(),
+            expression,
+            file: site.file,
+            path: Vec::new(),
+        };
+        let mut found = Found::default();
+        let Some((text, interpolations)) = json_template(template, interpolated) else {
+            return found;
+        };
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(text.trim()) else {
+            return found;
+        };
+        let mut pending = vec![&json];
+        while let Some(value) = pending.pop() {
+            match value {
+                serde_json::Value::String(text) => found.nodes.extend(self.named_by_json_arn(
+                    site.scope.instance,
+                    text,
+                    &interpolations,
+                )),
+                serde_json::Value::Array(values) => pending.extend(values),
+                serde_json::Value::Object(object) => pending.extend(
+                    object
+                        .iter()
+                        .filter(|(key, _)| !is_ignored_key(key))
+                        .map(|(_, value)| value),
+                ),
+                _ => {}
+            }
+        }
+        found
+    }
+
+    pub(crate) fn named_by_json_arn(
+        &self,
+        instance: usize,
+        text: &str,
+        interpolations: &[Term<'a>],
+    ) -> Vec<NodeId> {
+        let evaluator = &self.evaluator;
+        if !text.starts_with("arn:") {
+            return Vec::new();
+        }
+        let mut pieces = text.split(INTERPOLATION_PREFIX);
+        let mut arns = vec![Pattern::literal(pieces.next().unwrap_or_default())];
+        let mut references = BTreeSet::new();
+        for piece in pieces {
+            let Some((index, literal)) = piece.split_once('_') else {
+                return Vec::new();
+            };
+            let Some(term) = index
+                .parse::<usize>()
+                .ok()
+                .and_then(|index| interpolations.get(index))
+            else {
+                return Vec::new();
+            };
+            let values = evaluator.strings(&term.scope, term.expression);
+            if arns.len() * values.len() > MAX_JSON_ARNS {
+                return Vec::new();
+            }
+            let mut joined = Vec::new();
+            for arn in &arns {
+                for value in &values {
+                    references.extend(value.references.iter().copied());
+                    let mut arn = arn.clone();
+                    arn.append(&value.pattern);
+                    arn.append(&Pattern::literal(literal));
+                    if arn.len() > MAX_LENGTH || !evaluator.spend(1 + arn.len() / 16) {
+                        return Vec::new();
+                    }
+                    joined.push(arn);
+                }
+            }
+            arns = joined;
+        }
+        let mut found = Vec::new();
+        for arn in &arns {
+            let named = evaluator.find_arn(arn, instance);
+            found.extend(named.nodes);
+            for (node, element) in named.parameters {
+                found.extend(evaluator.parameter_references(node, element));
+            }
+        }
+        found.retain(|node| !references.contains(node));
         found
     }
 
@@ -418,15 +526,15 @@ impl<'t, 'a> Resolver<'t, 'a> {
     }
 
     pub(crate) fn step(&self, site: &Site<'a>) -> Step<'a> {
-        match site.written {
-            Written::Reference => {}
+        let (head, path) = match &site.written {
+            Written::Reference { head, path } => (*head, path.as_slice()),
             Written::Arn(expression) => return Step::Found(self.arn(site, expression)),
             Written::ParameterPath(expression) => {
                 return Step::Found(self.parameter_path(site, expression));
             }
-        }
-        let path = site.path.as_slice();
-        if let Some(binding) = site.scope.lookup(site.head) {
+            Written::Json(template) => return Step::Found(self.json_arns(site, template)),
+        };
+        if let Some(binding) = site.scope.lookup(head) {
             let (part, rest) = match (binding.stands_for, path.first()) {
                 (StandsFor::Entry, Some(Segment::Attribute(name))) if name == "key" => {
                     (Some(Segment::Keys), &path[1..])
@@ -462,7 +570,7 @@ impl<'t, 'a> Resolver<'t, 'a> {
             path: path.to_vec(),
             ..Term::new(Scope::new(instance), value)
         };
-        match site.head {
+        match head {
             tfstate::HEAD => match tfstate::find(self.tree, instance.root, path) {
                 Target::Node(node) => Step::Node(node),
                 Target::Output {
@@ -769,24 +877,23 @@ fn collect<'a>(term: &Term<'a>, found: &mut Vec<Site<'a>>) {
     }
     let mut visit = |expression: &'a Expression| collect(&term.child(expression), found);
     match term.expression {
-        Expression::Variable(variable) => found.push(Site {
-            written: Written::Reference,
-            head: variable.value().as_str(),
-            path: term.path.clone(),
-            scope: term.scope.clone(),
-            file: term.file,
-            offset: term.expression.span(),
-        }),
+        Expression::Variable(variable) => found.push(site(
+            term,
+            Written::Reference {
+                head: variable.value().as_str(),
+                path: term.path.clone(),
+            },
+        )),
         Expression::FuncCall(call) => {
             if let Some(path) = parameter_path_of(call) {
-                found.push(written_site(term, Written::ParameterPath(path)));
+                found.push(site(term, Written::ParameterPath(path)));
                 return;
             }
             for argument in call.args.iter() {
                 visit(argument);
             }
             if is_arn_format(call) {
-                found.push(written_site(term, Written::Arn(term.expression)));
+                found.push(site(term, Written::Arn(term.expression)));
             }
         }
         Expression::UnaryOp(operation) => visit(&operation.expr),
@@ -817,7 +924,7 @@ fn collect<'a>(term: &Term<'a>, found: &mut Vec<Site<'a>>) {
         }
         Expression::String(text) => {
             if text.starts_with("arn:") {
-                found.push(written_site(term, Written::Arn(term.expression)));
+                found.push(site(term, Written::Arn(term.expression)));
             }
         }
         Expression::StringTemplate(template) => {
@@ -829,10 +936,20 @@ fn collect<'a>(term: &Term<'a>, found: &mut Vec<Site<'a>>) {
                 Some(Element::Literal(literal)) if literal.starts_with("arn:")
             );
             if starts_as_arn {
-                found.push(written_site(term, Written::Arn(term.expression)));
+                found.push(site(term, Written::Arn(term.expression)));
             }
         }
-        Expression::HeredocTemplate(heredoc) => collect_template(term, &heredoc.template, found),
+        Expression::HeredocTemplate(heredoc) => {
+            collect_template(term, &heredoc.template, found);
+            let opens_json = matches!(
+                heredoc.template.iter().next(),
+                Some(Element::Literal(literal))
+                    if literal.trim_start().starts_with(['{', '['])
+            );
+            if opens_json {
+                found.push(site(term, Written::Json(&heredoc.template)));
+            }
+        }
         Expression::Null(_)
         | Expression::Bool(_)
         | Expression::Number(_)
@@ -842,11 +959,9 @@ fn collect<'a>(term: &Term<'a>, found: &mut Vec<Site<'a>>) {
     }
 }
 
-fn written_site<'a>(term: &Term<'a>, written: Written<'a>) -> Site<'a> {
+fn site<'a>(term: &Term<'a>, written: Written<'a>) -> Site<'a> {
     Site {
         written,
-        head: "",
-        path: Vec::new(),
         scope: term.scope.clone(),
         file: term.file,
         offset: term.expression.span(),
@@ -896,6 +1011,26 @@ fn segment(operator: &TraversalOperator) -> Segment {
         TraversalOperator::LegacyIndex(index) => Segment::Index(Some(index.value().to_string())),
         TraversalOperator::AttrSplat(_) | TraversalOperator::FullSplat(_) => Segment::Index(None),
     }
+}
+
+/// `None` when the template has a directive.
+pub(crate) fn json_template<'a>(
+    template: impl IntoIterator<Item = &'a Element>,
+    interpolated: impl Fn(&'a Expression) -> Term<'a>,
+) -> Option<(String, Vec<Term<'a>>)> {
+    let mut text = String::new();
+    let mut interpolations = Vec::new();
+    for element in template {
+        match element {
+            Element::Literal(literal) => text.push_str(literal.value()),
+            Element::Interpolation(interpolation) => {
+                text.push_str(&format!("{INTERPOLATION_PREFIX}{}_", interpolations.len()));
+                interpolations.push(interpolated(&interpolation.expr));
+            }
+            Element::Directive(_) => return None,
+        }
+    }
+    Some((text, interpolations))
 }
 
 fn collect_template<'a>(term: &Term<'a>, template: &'a Template, found: &mut Vec<Site<'a>>) {

@@ -1,6 +1,6 @@
 //! Reads IAM policies, written as data sources, `jsonencode` or JSON text, into statements.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 
 use hcl_edit::Span;
 use hcl_edit::expr::{Expression, FuncCall};
@@ -9,17 +9,16 @@ use hcl_edit::template::Element;
 use serde_json::Value as Json;
 
 use crate::model::Location;
-use crate::pattern::{MAX_LENGTH, Pattern};
-use crate::resolve::{self, Resolver, Scope, Segment, Step, Term, object_key};
+use crate::resolve::{
+    self, INTERPOLATION_PREFIX, Resolver, Scope, Segment, Step, Term, Written, object_key,
+};
 use crate::source::Declared;
 use crate::tree::{NodeId, NodeSource, Tree};
 
-const PLACEHOLDER: &str = "__reference_";
 const MAX_DEPTH: usize = 64;
 const MAX_READS: usize = 100_000;
 const MAX_ACTION_DEPTH: usize = 4;
 const MAX_ACTION_READS: usize = 10_000;
-const MAX_JSON_ARNS: usize = 64;
 
 pub(crate) enum Action {
     Named(String),
@@ -115,7 +114,11 @@ impl<'r, 't, 'a> Reader<'r, 't, 'a> {
 
     fn reference(&mut self, term: &Term<'a>) {
         for site in resolve::sites(term) {
-            let document = match (site.head, site.path.as_slice()) {
+            let (head, path) = match &site.written {
+                Written::Reference { head, path } => (*head, path.as_slice()),
+                _ => ("", [].as_slice()),
+            };
+            let document = match (head, path) {
                 ("data", [Segment::Attribute(data_type), Segment::Attribute(name), ..])
                     if data_type == "aws_iam_policy_document" =>
                 {
@@ -171,20 +174,14 @@ impl<'r, 't, 'a> Reader<'r, 't, 'a> {
     }
 
     fn template(&mut self, term: &Term<'a>, elements: &[&'a Element]) {
-        let mut text = String::new();
-        let mut interpolations = Vec::new();
-        for element in elements {
-            match element {
-                Element::Literal(literal) => text.push_str(literal.value()),
-                Element::Interpolation(interpolation) => {
-                    text.push_str(&format!("{PLACEHOLDER}{}_", interpolations.len()));
-                    interpolations.push(term.child(&interpolation.expr));
-                }
-                Element::Directive(_) => return self.opaque(term),
-            }
-        }
+        let elements = elements.iter().copied();
+        let Some((text, interpolations)) =
+            resolve::json_template(elements, |expression| term.child(expression))
+        else {
+            return self.opaque(term);
+        };
         if let [only] = interpolations.as_slice()
-            && text.trim() == format!("{PLACEHOLDER}0_")
+            && text.trim() == format!("{INTERPOLATION_PREFIX}0_")
         {
             return self.policy(only);
         }
@@ -229,7 +226,7 @@ impl<'r, 't, 'a> Reader<'r, 't, 'a> {
                 let mut resources: Vec<(NodeId, Location)> = json_strings(resource)
                     .iter()
                     .flat_map(|text| {
-                        text.split(PLACEHOLDER)
+                        text.split(INTERPOLATION_PREFIX)
                             .skip(1)
                             .filter_map(|rest| rest.split('_').next()?.parse::<usize>().ok())
                     })
@@ -238,7 +235,10 @@ impl<'r, 't, 'a> Reader<'r, 't, 'a> {
                     .collect();
                 let location = source.file.location(source.expression.span());
                 for text in json_strings(resource) {
-                    let named = self.named_by_json(source, text, interpolations);
+                    let instance = source.scope.instance;
+                    let named = self
+                        .resolver
+                        .named_by_json_arn(instance, text, interpolations);
                     resources.extend(named.into_iter().map(|node| (node, location.clone())));
                 }
                 self.statements.push(AllowStatement {
@@ -253,62 +253,6 @@ impl<'r, 't, 'a> Reader<'r, 't, 'a> {
             }
             Json::Null | Json::Bool(_) | Json::Number(_) | Json::String(_) => {}
         }
-    }
-
-    /// What an ARN in JSON text names, apart from what its interpolations refer to.
-    fn named_by_json(
-        &self,
-        source: &Term<'a>,
-        text: &str,
-        interpolations: &[Term<'a>],
-    ) -> Vec<NodeId> {
-        let evaluator = &self.resolver.evaluator;
-        if !text.starts_with("arn:") {
-            return Vec::new();
-        }
-        let mut pieces = text.split(PLACEHOLDER);
-        let mut arns = vec![Pattern::literal(pieces.next().unwrap_or_default())];
-        let mut references = BTreeSet::new();
-        for piece in pieces {
-            let Some((index, literal)) = piece.split_once('_') else {
-                return Vec::new();
-            };
-            let Some(term) = index
-                .parse::<usize>()
-                .ok()
-                .and_then(|index| interpolations.get(index))
-            else {
-                return Vec::new();
-            };
-            let values = evaluator.strings(&term.scope, term.expression);
-            if arns.len() * values.len() > MAX_JSON_ARNS {
-                return Vec::new();
-            }
-            let mut joined = Vec::new();
-            for arn in &arns {
-                for value in &values {
-                    references.extend(value.references.iter().copied());
-                    let mut arn = arn.clone();
-                    arn.append(&value.pattern);
-                    arn.append(&Pattern::literal(literal));
-                    if arn.len() > MAX_LENGTH {
-                        return Vec::new();
-                    }
-                    joined.push(arn);
-                }
-            }
-            arns = joined;
-        }
-        let mut found = Vec::new();
-        for arn in &arns {
-            let named = evaluator.find_arn(arn, source.scope.instance);
-            found.extend(named.nodes);
-            for (node, element) in named.parameters {
-                found.extend(evaluator.parameter_references(node, element));
-            }
-        }
-        found.retain(|node| !references.contains(node));
-        found
     }
 
     pub(crate) fn objects(&mut self, term: &Term<'a>) {

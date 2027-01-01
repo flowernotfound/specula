@@ -184,9 +184,7 @@ pub(crate) struct Call<'s> {
 #[derive(Default)]
 pub(crate) struct Module<'s> {
     pub(crate) resources: Vec<Resource<'s>>,
-    /// The `data` blocks by type and name.
     pub(crate) data: HashMap<(&'s str, &'s str), Declared<'s>>,
-    /// The variables that have a default.
     pub(crate) variable_defaults: HashMap<&'s str, Value<'s>>,
     pub(crate) locals: HashMap<&'s str, Value<'s>>,
     pub(crate) outputs: BTreeMap<&'s str, Value<'s>>,

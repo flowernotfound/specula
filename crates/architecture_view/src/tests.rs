@@ -393,8 +393,8 @@ resource "aws_sqs_queue" "mail" {}"#;
     assert!(cx.debug_bounds("architecture-legend").is_some());
 }
 
-// Summary: A chosen directory draws its direct neighbors, which can be selected, and counts none of
-// the components that have only those as neighbors among the ones without dependencies.
+// Summary: A chosen directory draws its selectable neighbors, no isolated heading, and only its own
+// count in the picker.
 #[gpui::test]
 fn a_directory_draws_its_neighbors(cx: &mut TestAppContext) {
     // Arrange: The queue of `api` uses that of `batch`, which uses that of `web`.
@@ -425,7 +425,7 @@ fn a_directory_draws_its_neighbors(cx: &mut TestAppContext) {
     ];
     let (view, cx) = open_with_dependencies(cx, &root, selection, dependencies);
 
-    // Assert: The two queues are drawn without the heading.
+    // Assert: The two queues are drawn without the heading for components without dependencies.
     assert_eq!(names(&view, cx).len(), 2);
     assert!(drawn(cx, format!("{api}:plain")).is_some());
     assert!(cx.debug_bounds("architecture-isolated-heading").is_none());

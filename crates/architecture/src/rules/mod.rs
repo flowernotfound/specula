@@ -115,6 +115,14 @@ impl<'t, 'a> Graph<'t, 'a> {
             .is_some_and(|absorbed| absorbed.contains(&node))
     }
 
+    fn refer_from(&self, component: NodeId) {
+        let absorbed = self.absorbed.get(&component).into_iter().flatten();
+        let nodes = std::iter::once(component)
+            .chain(absorbed.copied())
+            .collect();
+        self.resolver.evaluator.referrer.set(nodes);
+    }
+
     fn resource_type(&self, node: NodeId) -> Option<&'a str> {
         match self.tree.nodes[node].source {
             NodeSource::Resource(resource) => Some(resource.resource_type),
