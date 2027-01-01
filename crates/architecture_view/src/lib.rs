@@ -10,16 +10,17 @@ mod tests;
 mod texts;
 mod viewport;
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, AppContext as _, Bounds, ClickEvent, Context, Entity, FocusHandle, InteractiveElement,
-    IntoElement, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, PinchEvent, Pixels, Render, ScrollEvent, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Task, Window, actions, canvas, div, px,
+    App, AppContext as _, Bounds, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
+    KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
+    PinchEvent, Pixels, Render, ScrollEvent, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, Task, Window, actions, canvas, div, px,
 };
 use ui::assets::{Icon, icon};
 use ui::context_menu::{ContextMenu, ContextMenuEvent, MenuEntry};
@@ -44,7 +45,7 @@ const BUTTON_HEIGHT_PX: f32 = 24.0;
 const ICON_SIZE_PX: f32 = 14.0;
 const FONT_SIZE_PX: f32 = 12.0;
 const ZOOM_LABEL_WIDTH_PX: f32 = 40.0;
-const LEGEND_MARGIN_PX: f32 = 8.0;
+const LEGEND_SAMPLE_WIDTH_PX: f32 = 16.0;
 
 actions!(
     specula,
@@ -86,6 +87,8 @@ pub struct ArchitectureView {
     load_task: Option<Task<()>>,
     progress_task: Option<Task<()>>,
     menu: Option<Menu>,
+    environment_button: Rc<Cell<Bounds<Pixels>>>,
+    directory_button: Rc<Cell<Bounds<Pixels>>>,
     press: Option<Press>,
     area: Bounds<Pixels>,
 }
@@ -191,6 +194,8 @@ impl ArchitectureView {
             load_task: None,
             progress_task: None,
             menu: None,
+            environment_button: Rc::default(),
+            directory_button: Rc::default(),
             press: None,
             area: Bounds::default(),
         }
@@ -473,10 +478,12 @@ impl ArchitectureView {
         id: &'static str,
         position: gpui::Point<Pixels>,
         entries: Vec<MenuEntry<Choice>>,
+        current: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let view = cx.new(|cx| ContextMenu::new(id, position, entries, window, cx));
+        let view =
+            cx.new(|cx| ContextMenu::new(id, position, entries, window, cx).checked(current));
         let subscription = cx.subscribe(&view, |this, _, event, cx| {
             this.menu = None;
             if let ContextMenuEvent::Chosen(choice) = event {
@@ -513,12 +520,7 @@ impl ArchitectureView {
         }
     }
 
-    fn open_environments(
-        &mut self,
-        position: gpui::Point<Pixels>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn open_environments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let State::Loaded(loaded) = &self.state else {
             return;
         };
@@ -533,15 +535,19 @@ impl ArchitectureView {
                 value: Choice::Environment(index),
             })
             .collect();
-        self.open_menu("architecture-environments", position, entries, window, cx);
+        let current = loaded.diagram;
+        let position = self.environment_button.get().bottom_left();
+        self.open_menu(
+            "architecture-environments",
+            position,
+            entries,
+            current,
+            window,
+            cx,
+        );
     }
 
-    fn open_directories(
-        &mut self,
-        position: gpui::Point<Pixels>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn open_directories(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let State::Loaded(loaded) = &self.state else {
             return;
         };
@@ -552,15 +558,36 @@ impl ArchitectureView {
             label: texts(cx).all_directories.into(),
             value: Choice::Directory(None),
         };
+        let directories = graph::directories(diagram);
+        let current = loaded
+            .directory
+            .as_ref()
+            .and_then(|shown| {
+                directories
+                    .iter()
+                    .position(|(directory, _)| directory == shown)
+            })
+            .map_or(0, |index| index + 1);
         let entries = std::iter::once(all)
-            .chain(graph::directories(diagram).iter().enumerate().map(
-                |(index, (directory, count))| MenuEntry::Named {
-                    label: format!("{} ({count})", directory_label(directory)).into(),
-                    value: Choice::Directory(Some(index)),
-                },
-            ))
+            .chain(
+                directories
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (directory, count))| MenuEntry::Named {
+                        label: format!("{} ({count})", directory_label(directory)).into(),
+                        value: Choice::Directory(Some(index)),
+                    }),
+            )
             .collect();
-        self.open_menu("architecture-directories", position, entries, window, cx);
+        let position = self.directory_button.get().bottom_left();
+        self.open_menu(
+            "architecture-directories",
+            position,
+            entries,
+            current,
+            window,
+            cx,
+        );
     }
 
     fn button(id: &'static str, theme: &Theme) -> gpui::Stateful<gpui::Div> {
@@ -593,9 +620,23 @@ impl ArchitectureView {
             .tooltip(move |_, cx| TextTooltip::build(tooltip.into(), cx))
     }
 
-    fn picker(id: &'static str, label: String, theme: &Theme) -> gpui::Stateful<gpui::Div> {
+    /// A button that writes its bounds to `placed` each time it is drawn.
+    fn picker(
+        id: &'static str,
+        label: String,
+        placed: Rc<Cell<Bounds<Pixels>>>,
+        theme: &Theme,
+    ) -> gpui::Stateful<gpui::Div> {
         let selector = format!("{id}-label:{label}");
         Self::button(id, theme)
+            .relative()
+            .child(
+                canvas(move |bounds, _, _| placed.set(bounds), |_, _, _, _| {})
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full(),
+            )
             .child(
                 div()
                     .debug_selector(move || selector)
@@ -619,11 +660,9 @@ impl ArchitectureView {
         let diagram = diagrams.get(loaded.diagram);
         let environment = diagram.filter(|_| diagrams.len() > 1).map(|diagram| {
             let label = environment_label(diagram.environment.as_deref(), texts);
-            Self::picker("architecture-environment", label, theme).on_click(cx.listener(
-                |this, event: &ClickEvent, window, cx| {
-                    this.open_environments(event.position(), window, cx)
-                },
-            ))
+            let placed = self.environment_button.clone();
+            Self::picker("architecture-environment", label, placed, theme)
+                .on_click(cx.listener(|this, _, window, cx| this.open_environments(window, cx)))
         });
         let directory = diagram
             .filter(|diagram| graph::directories(diagram).len() > 1)
@@ -632,11 +671,32 @@ impl ArchitectureView {
                     .directory
                     .as_deref()
                     .map_or_else(|| texts.all_directories.to_string(), directory_label);
-                Self::picker("architecture-directory", label, theme).on_click(cx.listener(
-                    |this, event: &ClickEvent, window, cx| {
-                        this.open_directories(event.position(), window, cx)
-                    },
-                ))
+                let placed = self.directory_button.clone();
+                Self::picker("architecture-directory", label, placed, theme)
+                    .on_click(cx.listener(|this, _, window, cx| this.open_directories(window, cx)))
+            });
+        let legend = self
+            .shown()
+            .is_some_and(|shown| shown.graph.edges.iter().any(|edge| edge.iam_only))
+            .then(|| {
+                div()
+                    .debug_selector(|| "architecture-legend".to_string())
+                    .min_w_0()
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .overflow_hidden()
+                    .text_color(theme.text.muted)
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(LEGEND_SAMPLE_WIDTH_PX))
+                            .border_t_1()
+                            .border_dashed()
+                            .border_color(theme.text.faint),
+                    )
+                    .child(div().min_w_0().truncate().child(texts.iam_legend))
             });
         let unreadable = &loaded.analyzed.unreadable;
         let unreadable = (!unreadable.is_empty()).then(|| {
@@ -645,6 +705,8 @@ impl ArchitectureView {
             div()
                 .id("architecture-unreadable")
                 .debug_selector(move || format!("architecture-unreadable:{count}"))
+                .flex_none()
+                .whitespace_nowrap()
                 .px_2()
                 .text_color(theme.text.muted)
                 .child((texts.unreadable)(count))
@@ -657,6 +719,7 @@ impl ArchitectureView {
             .map(|viewport| (viewport.zoom * 100.0).round() as u32);
         let zooming = zoom.map(|percent| {
             div()
+                .flex_none()
                 .flex()
                 .items_center()
                 .child(
@@ -696,7 +759,7 @@ impl ArchitectureView {
             .px_2()
             .flex()
             .items_center()
-            .justify_between()
+            .gap_1()
             .bg(theme.surface.panel)
             .border_b_1()
             .border_color(theme.border.subtle)
@@ -704,6 +767,7 @@ impl ArchitectureView {
             .text_color(theme.text.primary)
             .child(
                 div()
+                    .flex_none()
                     .flex()
                     .items_center()
                     .gap_1()
@@ -712,40 +776,25 @@ impl ArchitectureView {
             )
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
                     .items_center()
+                    .justify_end()
                     .gap_1()
+                    .overflow_hidden()
+                    .children(legend)
                     .children(unreadable)
                     .children(zooming),
             )
     }
 
-    fn render_diagram(
-        &self,
-        shown: &Shown,
-        theme: Theme,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn render_diagram(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let texts = texts(cx);
         let view = cx.entity();
-        let legend = shown.graph.edges.iter().any(|edge| edge.iam_only).then(|| {
-            div()
-                .absolute()
-                .left(px(LEGEND_MARGIN_PX))
-                .bottom(px(LEGEND_MARGIN_PX))
-                .debug_selector(|| "architecture-legend".to_string())
-                .px_2()
-                .py_1()
-                .rounded(px(theme.radius.medium))
-                .bg(theme.surface.panel)
-                .text_size(px(FONT_SIZE_PX))
-                .text_color(theme.text.muted)
-                .child(texts.iam_legend)
-        });
         div()
             .id("architecture-diagram")
             .debug_selector(|| "architecture-diagram".to_string())
-            .relative()
             .flex_1()
             .w_full()
             .min_h(px(0.0))
@@ -787,7 +836,6 @@ impl ArchitectureView {
                 )
                 .size_full(),
             )
-            .children(legend)
     }
 
     fn frame(&mut self, area: Bounds<Pixels>, window: &mut Window) -> Option<Frame> {
@@ -904,7 +952,7 @@ impl Render for ArchitectureView {
                     Stage::Unarranged | Stage::Arranging { .. } => progress(root),
                     Stage::Failed => root.child(failed()),
                     Stage::Shown(shown) if shown.graph.nodes.is_empty() => root.child(empty()),
-                    Stage::Shown(shown) => root.child(self.render_diagram(shown, theme, cx)),
+                    Stage::Shown(_) => root.child(self.render_diagram(theme, cx)),
                 }
             }
         };

@@ -8,6 +8,7 @@ use gpui::{
     actions, anchored, deferred, div, px,
 };
 
+use crate::assets::{Icon, icon};
 use crate::overlay::overlay_surface;
 use crate::theme::{SELECTION_MARGIN_PX, Theme};
 
@@ -17,6 +18,7 @@ const MAX_NAMED_WIDTH_PX: f32 = 420.0;
 const MAX_HEIGHT_PX: f32 = 420.0;
 const ITEM_HEIGHT_PX: f32 = 26.0;
 const ITEM_PADDING_PX: f32 = 6.0;
+const CHECK_SIZE_PX: f32 = 14.0;
 const FONT_SIZE_PX: f32 = 13.0;
 const SEPARATOR_HEIGHT_PX: f32 = 1.0;
 const SEPARATOR_MARGIN_PX: f32 = 4.0;
@@ -74,6 +76,7 @@ pub struct ContextMenu<T> {
     position: Point<Pixels>,
     entries: Vec<MenuEntry<T>>,
     highlighted: Option<usize>,
+    checked: Option<usize>,
     /// The button of a press outside, from the press until its release.
     pressed_outside: Option<MouseButton>,
     focus_handle: FocusHandle,
@@ -107,12 +110,22 @@ impl<T: Copy + 'static> ContextMenu<T> {
             position,
             entries,
             highlighted: None,
+            checked: None,
             pressed_outside: None,
             focus_handle,
             previous_focus,
             scroll: ScrollHandle::new(),
             _subscriptions: [blur, release],
         }
+    }
+
+    /// Marks the item at `index` (0-based, separators included) as the current choice. The mark
+    /// is also where the highlight and the arrow keys start.
+    pub fn checked(mut self, index: usize) -> Self {
+        self.checked = Some(index);
+        self.highlighted = Some(index);
+        self.scroll.scroll_to_item(index);
+        self
     }
 
     fn restore_focus(&self, window: &mut Window, cx: &mut App) {
@@ -206,6 +219,19 @@ impl<T: Copy + 'static> ContextMenu<T> {
             }
         };
         let highlighted = self.highlighted == Some(index);
+        let mark = self.checked.map(|checked| {
+            let selector = format!("{selector}-check");
+            div()
+                .flex_none()
+                .w(px(CHECK_SIZE_PX))
+                .children((checked == index).then(|| {
+                    div().debug_selector(move || selector).child(
+                        icon(Icon::Check)
+                            .size(px(CHECK_SIZE_PX))
+                            .text_color(theme.text.primary),
+                    )
+                }))
+        });
         div()
             .id(id)
             .debug_selector({
@@ -240,6 +266,7 @@ impl<T: Copy + 'static> ContextMenu<T> {
                     .rounded(px(theme.radius.medium))
                     .flex()
                     .items_center()
+                    .gap_1()
                     .text_size(px(FONT_SIZE_PX))
                     .text_color(if enabled {
                         theme.text.primary
@@ -247,6 +274,7 @@ impl<T: Copy + 'static> ContextMenu<T> {
                         theme.text.faint
                     })
                     .when(highlighted, |content| content.bg(theme.selection.row))
+                    .children(mark)
                     .child(div().min_w_0().truncate().child(label)),
             )
             .into_any_element()
@@ -343,6 +371,7 @@ mod tests {
         position: Point<Pixels>,
         /// Labels of the run-time items that replace the usual entries.
         named: Vec<String>,
+        checked: Option<usize>,
         /// Scroll events that reached the element under the menu.
         scrolls: usize,
         /// Presses and releases that reached the element under the menu.
@@ -378,7 +407,14 @@ mod tests {
                     })
                     .collect()
             };
-            let menu = cx.new(|cx| ContextMenu::new("menu", self.position, entries, window, cx));
+            let checked = self.checked;
+            let menu = cx.new(|cx| {
+                let menu = ContextMenu::new("menu", self.position, entries, window, cx);
+                match checked {
+                    Some(index) => menu.checked(index),
+                    None => menu,
+                }
+            });
             self.events = Some(cx.subscribe(&menu, |harness, _, event, cx| {
                 harness.menu = None;
                 match event {
@@ -426,6 +462,7 @@ mod tests {
                 dismissed: 0,
                 position: point(px(200.0), px(100.0)),
                 named: Vec::new(),
+                checked: None,
                 scrolls: 0,
                 presses: 0,
                 releases: 0,
@@ -655,6 +692,35 @@ mod tests {
 
         // Assert: Its value is chosen.
         assert_eq!(harness.read_with(cx, |h, _| h.chosen.clone()), [39]);
+    }
+
+    // Summary: The checked item alone has a mark, is scrolled into view and is where the arrow
+    // keys start.
+    #[gpui::test]
+    fn the_checked_item_is_marked_and_highlighted(cx: &mut TestAppContext) {
+        // Arrange: A menu with 40 items.
+        let (harness, cx) = open_named(cx);
+        keys(cx, "escape");
+
+        // Act: Open it with item 30 checked.
+        harness.update_in(cx, |harness, window, cx| {
+            harness.checked = Some(30);
+            harness.open(window, cx);
+        });
+        draw(cx);
+
+        // Assert: Item 30 has the mark and is inside the menu.
+        assert!(cx.debug_bounds("menu-item:item 30-check").is_some());
+        assert!(cx.debug_bounds("menu-item:item 29-check").is_none());
+        let menu = cx.debug_bounds("menu").unwrap();
+        let item = cx.debug_bounds("menu-item:item 30").unwrap();
+        assert!(item.bottom() <= menu.bottom(), "{item:?} {menu:?}");
+
+        // Act: Press down and Enter.
+        keys(cx, "down enter");
+
+        // Assert: The item after the checked one is chosen.
+        assert_eq!(harness.read_with(cx, |h, _| h.chosen.clone()), [31]);
     }
 
     // Summary: Moving the highlight with the keys scrolls it into view.

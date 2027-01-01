@@ -294,6 +294,130 @@ resource "aws_lambda_function" "worker" {
     }
 }
 
+// Summary: The legend is in the bar left of the unreadable count, and it alone shrinks when the
+// bar is narrow.
+#[gpui::test]
+fn the_legend_gives_way_in_a_narrow_bar(cx: &mut TestAppContext) {
+    // Arrange: A diagram with two pickers, an unreadable file and a legend.
+    let mut files = environments().to_vec();
+    files.push(("a.tf", "resource {{{"));
+    let (_dir, root) = tree(&files);
+    let (_view, cx) = open(cx, &root, Selection::default());
+    let bounds = |cx: &mut VisualTestContext, selector: &str| {
+        drawn(cx, selector.to_string()).expect(selector)
+    };
+    let unreadable = "architecture-unreadable:1";
+
+    // Act: Read the places of the wide window.
+    let legend = bounds(cx, "architecture-legend");
+    let count = bounds(cx, unreadable);
+    let pickers = bounds(cx, "architecture-directory");
+    let area = bounds(cx, "architecture-diagram");
+
+    // Assert: The legend is above the diagram and left of the count.
+    assert!(legend.bottom() <= area.top(), "{legend:?} {area:?}");
+    assert!(legend.right() <= count.left(), "{legend:?} {count:?}");
+    let full = cx.update(|window, _| window.viewport_size().width);
+
+    // Act: Narrow the window until half of the legend does not fit.
+    let width = pickers.right() + (full - legend.left()) - legend.size.width / 2.0;
+    cx.simulate_resize(size(width, px(600.0)));
+    draw(cx);
+
+    // Assert: Only the legend is narrower, and the buttons stay in the window.
+    let narrow = bounds(cx, "architecture-legend");
+    assert!(narrow.size.width < legend.size.width, "{narrow:?}");
+    assert!(narrow.left() >= pickers.right(), "{narrow:?} {pickers:?}");
+    assert!(
+        narrow.right() <= bounds(cx, unreadable).left(),
+        "{narrow:?}"
+    );
+    assert_eq!(bounds(cx, unreadable).size.width, count.size.width);
+    assert_eq!(bounds(cx, "architecture-directory"), pickers);
+    assert!(bounds(cx, "architecture-fit").right() <= width);
+
+    // Act: Narrow the window until the count does not fit either.
+    let width = pickers.right() + (full - count.right()) + px(8.0);
+    cx.simulate_resize(size(width, px(600.0)));
+    draw(cx);
+
+    // Assert: The zoom buttons stay between the pickers and the edge of the window.
+    assert!(bounds(cx, "architecture-zoom-out").left() >= pickers.right());
+    assert!(bounds(cx, "architecture-fit").right() <= width);
+}
+
+// Summary: A picker opens under its button with the current item checked, and the arrow keys start
+// from that item.
+#[gpui::test]
+fn a_picker_opens_below_its_button_at_the_current_item(cx: &mut TestAppContext) {
+    // Arrange: Two directories of one environment and one of another.
+    let (_dir, root) = tree(&environments());
+    let (view, cx) = open(cx, &root, Selection::default());
+    let all = cx.update(|_, cx| texts::texts(cx).all_directories);
+    let directories = [
+        all.to_string(),
+        "api/prod (4)".to_string(),
+        "batch/prod (1)".to_string(),
+    ];
+    let checked = |cx: &mut VisualTestContext, menu: &str, labels: &[String]| -> Vec<String> {
+        labels
+            .iter()
+            .filter(|label| drawn(cx, format!("{menu}-item:{label}-check")).is_some())
+            .cloned()
+            .collect()
+    };
+    let assert_below = |cx: &mut VisualTestContext, button: &str, menu: &str| {
+        let button = drawn(cx, button.to_string()).expect("button");
+        let menu = drawn(cx, menu.to_string()).expect("menu");
+        let gap = menu.origin - point(button.left(), button.bottom());
+        assert!(f32::from(gap.x).abs() < 1.0, "{menu:?} {button:?}");
+        assert!(f32::from(gap.y).abs() < 1.0, "{menu:?} {button:?}");
+    };
+
+    // Act: Open the directory picker.
+    click_on(cx, "architecture-directory");
+
+    // Assert: It is under the button, with all directories checked.
+    assert_below(cx, "architecture-directory", "architecture-directories");
+    let marked = checked(cx, "architecture-directories", &directories);
+    assert_eq!(marked, [all]);
+
+    // Act: Choose the batch directory and open the picker again.
+    click_on(cx, "architecture-directories-item:batch/prod (1)");
+    wait(&view, cx);
+    click_on(cx, "architecture-directory");
+
+    // Assert: The batch directory is checked.
+    let marked = checked(cx, "architecture-directories", &directories);
+    assert_eq!(marked, ["batch/prod (1)"]);
+
+    // Act: Press Up and Enter.
+    cx.simulate_keystrokes("up enter");
+    wait(&view, cx);
+
+    // Assert: The directory above the batch directory is chosen.
+    let directory = view.read_with(cx, |view, _| view.selection()).directory;
+    assert_eq!(directory, Some(PathBuf::from("api/prod")));
+
+    // Act: Open the environment picker.
+    click_on(cx, "architecture-environment");
+
+    // Assert: It is under the button, with the shown environment checked.
+    assert_below(cx, "architecture-environment", "architecture-environments");
+    let environments = ["prod".to_string(), "stg".to_string()];
+    let marked = checked(cx, "architecture-environments", &environments);
+    assert_eq!(marked, ["prod"]);
+
+    // Act: Choose the other environment and open the picker again.
+    click_on(cx, "architecture-environments-item:stg");
+    wait(&view, cx);
+    click_on(cx, "architecture-environment");
+
+    // Assert: The other environment is checked.
+    let marked = checked(cx, "architecture-environments", &environments);
+    assert_eq!(marked, ["stg"]);
+}
+
 // Summary: A click selects a component and dims what it does not touch, until the background is
 // clicked or Escape is pressed.
 #[gpui::test]
@@ -413,7 +537,7 @@ fn zooming_keeps_the_point_under_the_pointer(cx: &mut TestAppContext) {
     assert_eq!(zoom(&view, cx), 0.1);
 }
 
-// Summary: A scroll without Cmd moves the diagram and stops with a part of it in view.
+// Summary: A scroll without Cmd moves the diagram and keeps the whole of a small one in view.
 #[gpui::test]
 fn a_scroll_moves_the_diagram(cx: &mut TestAppContext) {
     // Arrange: A drawn diagram.
@@ -440,10 +564,10 @@ fn a_scroll_moves_the_diagram(cx: &mut TestAppContext) {
     // Act: Scroll far to the left.
     scroll(cx, -100_000.0);
 
-    // Assert: A part of the rightmost component is still inside the area.
+    // Assert: The leftmost component is still inside the area.
     let area = cx.debug_bounds("architecture-diagram").unwrap();
-    let table = component(cx, ".:aws_dynamodb_table.orders", "plain").expect("drawn");
-    assert!(table.right() > area.left(), "{table:?} {area:?}");
+    let function = component(cx, ".:aws_lambda_function.worker", "plain").expect("drawn");
+    assert!(function.left() >= area.left(), "{function:?} {area:?}");
 }
 
 // Summary: The keys and the buttons zoom in steps, show all and go back to the first view.

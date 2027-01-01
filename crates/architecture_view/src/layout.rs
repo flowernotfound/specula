@@ -57,7 +57,8 @@ pub(crate) struct Isolated {
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct Arrangement {
-    /// One for each size, in the same order.
+    /// One for each size, in the same order. Those without an edge are as wide as the widest of
+    /// them.
     pub(crate) rects: Vec<Rect>,
     /// One for each edge, from the caller to the callee.
     pub(crate) routes: Vec<Vec<Point>>,
@@ -225,7 +226,7 @@ fn place_isolated(
         let rect = Rect {
             x: MARGIN + (position % columns) as f32 * (cell + GRID_GAP),
             y: top + (position / columns) as f32 * (row + GRID_GAP),
-            width: sizes[index].width,
+            width: cell,
             height: sizes[index].height,
         };
         extent.width = extent.width.max(rect.x + rect.width);
@@ -263,9 +264,11 @@ mod tests {
         // Assert: The results are equal.
         assert_eq!(first, second);
 
-        // Assert: No two rectangles intersect, and each has its size.
+        // Assert: No two rectangles intersect, and each connected one has its size.
         for (index, rect) in first.rects.iter().enumerate() {
-            assert_eq!(rect.width, sizes(8)[index].width);
+            if index < 5 {
+                assert_eq!(rect.width, sizes(8)[index].width);
+            }
             assert_eq!(rect.height, 40.0);
             for other in &first.rects[index + 1..] {
                 assert!(!rect.intersects(other), "{rect:?} {other:?}");
@@ -330,6 +333,20 @@ mod tests {
         for rect in &arrangement.rects[5..] {
             assert!(rect.y >= isolated.heading.y + HEADING_HEIGHT);
         }
+    }
+
+    // Summary: Every component of the grid is as wide as the widest one in it.
+    #[test]
+    fn the_grid_has_one_column_width() {
+        // Act: Arrange components of widths 120, 180 and 240 without a dependency among them.
+        let arrangement = arrange(&sizes(8), &EDGES).unwrap();
+
+        // Assert: All three are 240 wide.
+        let widths: Vec<f32> = arrangement.rects[5..]
+            .iter()
+            .map(|rect| rect.width)
+            .collect();
+        assert_eq!(widths, [240.0, 240.0, 240.0]);
     }
 
     // Summary: The grid is 1200 wide when the graph is narrower.

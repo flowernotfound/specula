@@ -5,7 +5,6 @@ use crate::layout::{Point, Rect, Size};
 pub(crate) const MIN_ZOOM: f32 = 0.1;
 pub(crate) const MAX_ZOOM: f32 = 2.0;
 const INITIAL_MIN_ZOOM: f32 = 0.6;
-const KEPT_VISIBLE: f32 = 40.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Viewport {
@@ -98,7 +97,7 @@ impl Viewport {
 
     pub(crate) fn clamped(self, diagram: Size, area: Size) -> Self {
         let clamp = |offset: f32, length: f32, room: f32| {
-            let kept = KEPT_VISIBLE.min(length).min(room).max(0.0);
+            let kept = (room / 2.0).min(length);
             offset.max(kept - length).min(room - kept)
         };
         Viewport {
@@ -180,22 +179,43 @@ mod tests {
         assert_eq!(start.zoomed(0.01, anchor, diagram, AREA).zoom, 0.1);
     }
 
-    // Summary: Panning keeps 40 of the diagram inside the area on every side.
+    // Summary: Panning keeps half of the area or all of the diagram inside, whichever is less.
     #[test]
-    fn panning_keeps_a_part_of_the_diagram_visible() {
-        // Arrange: A diagram of 400 by 300 at the origin.
-        let diagram = size(400.0, 300.0);
-        let start = Viewport {
-            zoom: 1.0,
-            offset: at(0.0, 0.0),
-        };
+    fn panning_keeps_half_the_area_or_the_whole_diagram() {
+        let cases = [
+            (
+                "larger than half the area",
+                size(4000.0, 2000.0),
+                at(-3500.0, -1750.0),
+                at(500.0, 250.0),
+            ),
+            (
+                "smaller than half the area",
+                size(400.0, 200.0),
+                at(0.0, 0.0),
+                at(600.0, 300.0),
+            ),
+            (
+                "each direction on its own",
+                size(400.0, 2000.0),
+                at(0.0, -1750.0),
+                at(600.0, 250.0),
+            ),
+        ];
+        for (name, diagram, low, high) in cases {
+            // Arrange: A view at the origin.
+            let start = Viewport {
+                zoom: 1.0,
+                offset: at(0.0, 0.0),
+            };
 
-        // Act: Pan far to both corners.
-        let low = start.panned(at(-9000.0, -9000.0), diagram, AREA);
-        let high = start.panned(at(9000.0, 9000.0), diagram, AREA);
+            // Act: Pan far to both corners.
+            let towards_start = start.panned(at(-9000.0, -9000.0), diagram, AREA);
+            let towards_end = start.panned(at(9000.0, 9000.0), diagram, AREA);
 
-        // Assert: The diagram overlaps the area by 40.
-        assert_eq!(low.offset, at(-360.0, -260.0));
-        assert_eq!(high.offset, at(960.0, 460.0));
+            // Assert: The offsets stop at those of the case.
+            assert_eq!(towards_start.offset, low, "{name}");
+            assert_eq!(towards_end.offset, high, "{name}");
+        }
     }
 }
