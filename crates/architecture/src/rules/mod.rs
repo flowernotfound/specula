@@ -259,14 +259,9 @@ impl<'t, 'a> Graph<'t, 'a> {
 
     fn event_components_with_targets(&self) -> BTreeSet<NodeId> {
         self.edges
-            .iter()
-            .filter(|((from, _), evidence)| {
-                matches!(self.component_class(*from), Some((Kind::Event, _)))
-                    && evidence.iter().any(|evidence| {
-                        !matches!(evidence.rule, Rule::IamPolicy | Rule::SecurityGroup)
-                    })
-            })
-            .map(|((from, _), _)| *from)
+            .keys()
+            .map(|&(from, _)| from)
+            .filter(|&from| matches!(self.component_class(from), Some((Kind::Event, _))))
             .collect()
     }
 

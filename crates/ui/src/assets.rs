@@ -32,10 +32,15 @@ pub enum Icon {
     CaseSensitive,
     WholeWord,
     Regex,
+    Network,
+    ZoomIn,
+    ZoomOut,
+    Maximize,
+    Check,
 }
 
 impl Icon {
-    const ALL: [Icon; 18] = [
+    const ALL: [Icon; 23] = [
         Icon::Folder,
         Icon::Search,
         Icon::ChevronRight,
@@ -54,6 +59,11 @@ impl Icon {
         Icon::CaseSensitive,
         Icon::WholeWord,
         Icon::Regex,
+        Icon::Network,
+        Icon::ZoomIn,
+        Icon::ZoomOut,
+        Icon::Maximize,
+        Icon::Check,
     ];
 
     pub fn path(self) -> &'static str {
@@ -76,6 +86,11 @@ impl Icon {
             Icon::CaseSensitive => "icons/case-sensitive.svg",
             Icon::WholeWord => "icons/whole-word.svg",
             Icon::Regex => "icons/regex.svg",
+            Icon::Network => "icons/network.svg",
+            Icon::ZoomIn => "icons/zoom-in.svg",
+            Icon::ZoomOut => "icons/zoom-out.svg",
+            Icon::Maximize => "icons/maximize.svg",
+            Icon::Check => "icons/check.svg",
         }
     }
 
@@ -99,6 +114,11 @@ impl Icon {
             Icon::CaseSensitive => include_bytes!("../assets/icons/case-sensitive.svg"),
             Icon::WholeWord => include_bytes!("../assets/icons/whole-word.svg"),
             Icon::Regex => include_bytes!("../assets/icons/regex.svg"),
+            Icon::Network => include_bytes!("../assets/icons/network.svg"),
+            Icon::ZoomIn => include_bytes!("../assets/icons/zoom-in.svg"),
+            Icon::ZoomOut => include_bytes!("../assets/icons/zoom-out.svg"),
+            Icon::Maximize => include_bytes!("../assets/icons/maximize.svg"),
+            Icon::Check => include_bytes!("../assets/icons/check.svg"),
         }
     }
 }

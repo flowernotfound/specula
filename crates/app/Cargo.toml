@@ -18,6 +18,7 @@ log = "0.4"
 async-channel = "2.5"
 futures = "0.3"
 tempfile = "3"
+architecture_view = { path = "../architecture_view" }
 file_view = { path = "../file_view" }
 launch = { path = "../launch" }
 locale = { path = "../locale" }

@@ -422,7 +422,7 @@ resource "aws_iam_role_policy" "checkout" {
 fn role_of_a_schedule_counts_while_its_target_is_unknown() {
     let cases: &[(&str, &str, &[&str])] = &[
         (
-            "a security group is its only other dependency",
+            "its target has only a security group that a database allows",
             r#"resource "aws_scheduler_schedule" "report" {
   target {
     role_arn = aws_iam_role.scheduler.arn
@@ -448,10 +448,7 @@ resource "aws_security_group" "books" {
     security_groups = [aws_security_group.report.id]
   }
 }"#,
-            &[
-                "aws_scheduler_schedule.report -> aws_db_instance.books | SecurityGroup main.tf:23",
-                "aws_scheduler_schedule.report -> aws_sqs_queue.reports | IamPolicy main.tf:14",
-            ],
+            &["aws_scheduler_schedule.report -> aws_sqs_queue.reports | IamPolicy main.tf:14"],
         ),
         (
             "the ARN of the target names what it starts",

@@ -194,6 +194,7 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 name = "app"
 version = "0.4.0"
 dependencies = [
+ "architecture_view",
  "async-channel",
  "env_logger",
  "file_view",
@@ -240,6 +241,20 @@ dependencies = [
  "project",
  "saphyr-parser",
  "serde_json",
+]
+
+[[package]]
+name = "architecture_view"
+version = "0.4.0"
+dependencies = [
+ "architecture",
+ "async-channel",
+ "dugong",
+ "gpui",
+ "log",
+ "project",
+ "tempfile",
+ "ui",
 ]
 
 [[package]]
@@ -8278,6 +8293,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 name = "workspace"
 version = "0.4.0"
 dependencies = [
+ "architecture_view",
  "async-channel",
  "file_view",
  "gpui",

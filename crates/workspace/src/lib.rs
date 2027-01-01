@@ -18,6 +18,7 @@ use settings::SettingsError;
 use ui::perf::{self, MemoryTotal, Perf, REPORT_INTERVAL};
 use ui::settings::settings_errors;
 
+mod architecture;
 mod closing;
 mod drag;
 mod finder;
@@ -88,7 +89,8 @@ actions!(
         FocusSearch,
         ToggleFileFinder,
         TogglePreview,
-        OpenPreviewToSide
+        OpenPreviewToSide,
+        OpenArchitecture
     ]
 );
 
@@ -121,6 +123,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-p", ToggleFileFinder, None),
         KeyBinding::new("cmd-shift-v", TogglePreview, None),
         KeyBinding::new("cmd-k v", OpenPreviewToSide, None),
+        KeyBinding::new("cmd-shift-a", OpenArchitecture, None),
     ]);
     cx.bind_keys(
         SELECT_TAB_KEYS

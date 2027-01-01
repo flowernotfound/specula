@@ -12,6 +12,7 @@ test-support = [
     "dep:test_wait",
     "gpui/test-support",
     "ui/test-support",
+    "architecture_view/test-support",
     "file_view/test-support",
     "markdown_view/test-support",
     "sidebar/test-support",
@@ -24,6 +25,7 @@ async-channel = "2.5"
 log = "0.4"
 tempfile = { version = "3", optional = true }
 test_wait = { path = "../test_wait", optional = true }
+architecture_view = { path = "../architecture_view" }
 file_view = { path = "../file_view" }
 highlight = { path = "../highlight" }
 markdown_view = { path = "../markdown_view" }
@@ -41,6 +43,7 @@ gpui = { version = "0.3", features = ["test-support"] }
 tempfile = "3"
 test_wait = { path = "../test_wait" }
 uuid = "1"
+architecture_view = { path = "../architecture_view", features = ["test-support"] }
 file_view = { path = "../file_view", features = ["test-support"] }
 markdown_view = { path = "../markdown_view", features = ["test-support"] }
 sidebar = { path = "../sidebar", features = ["test-support"] }

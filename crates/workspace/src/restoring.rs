@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use architecture_view::Selection;
 use file_view::SavedPosition;
 use gpui::{
     App, Bounds, Context, DisplayId, Pixels, PlatformDisplay, Window, WindowBounds, WindowOptions,
@@ -14,7 +15,8 @@ use highlight::Language;
 use crate::pane_tree::{Axis, Node, PaneId, PaneTree, Rect, Split};
 use crate::panes::{Pane, Panes, next_pane_id};
 use crate::tabs::{
-    Showing, Tab, TabContent, new_file_tab, new_side_preview_tab, start_tab_or_failure,
+    Showing, Tab, TabContent, new_architecture_tab, new_file_tab, new_side_preview_tab,
+    start_tab_or_failure,
 };
 use crate::watching::{Watch, watched_by_folder};
 use crate::{DIVIDER_PX, Workspace, terminal_area};
@@ -38,15 +40,24 @@ struct LeafPlan {
 
 #[derive(Debug, PartialEq)]
 enum TabPlan {
-    Terminal { cwd: PathBuf },
+    Terminal {
+        cwd: PathBuf,
+    },
     File(restore::FileTab),
-    SidePreview { path: PathBuf },
+    SidePreview {
+        path: PathBuf,
+    },
+    Architecture {
+        folder: PathBuf,
+        selection: Selection,
+    },
 }
 
 impl Plan {
     /// Drops the tabs of files that are gone, the side previews of files that have no tab left or
-    /// are not Markdown, and the panes without tabs, and repairs values the saved session can get
-    /// wrong. When no pane stays, the plan is one pane that starts one default terminal.
+    /// are not Markdown, the diagrams of a window without a folder, and the panes without tabs, and
+    /// repairs values the saved session can get wrong. When no pane stays, the plan is one pane
+    /// that starts one default terminal.
     pub(super) fn of(window: &restore::Window) -> Plan {
         let mut leaves = Vec::new();
         let mut counted = 0;
@@ -55,6 +66,7 @@ impl Plan {
         existing_files(&window.root, &mut files);
         let root = plan_node(
             &window.root,
+            window.folder.as_deref(),
             &files,
             window.focused,
             &mut counted,
@@ -128,6 +140,9 @@ impl Plan {
                         Ok(tab)
                     }
                     TabPlan::SidePreview { path } => Err(path),
+                    TabPlan::Architecture { folder, selection } => {
+                        Ok(new_architecture_tab(folder, selection, cx))
+                    }
                 });
             }
             leaves.push((leaf.id, tabs, leaf.active));
@@ -197,26 +212,39 @@ fn existing_files<'a>(node: &'a restore::Node, files: &mut HashSet<&'a Path>) {
     }
 }
 
-fn stays(tab: &restore::Tab, files: &HashSet<&Path>) -> bool {
+fn stays(tab: &restore::Tab, folder: Option<&Path>, files: &HashSet<&Path>) -> bool {
     match tab {
         restore::Tab::Terminal { .. } => true,
         restore::Tab::File(file) => files.contains(file.path.as_path()),
         restore::Tab::SidePreview { path } => {
             files.contains(path.as_path()) && Language::from_path(path) == Some(Language::Markdown)
         }
+        restore::Tab::Architecture { .. } => folder.is_some(),
     }
 }
 
-fn planned_tab(tab: restore::Tab) -> TabPlan {
-    match tab {
+/// `None` for a diagram in a window without a folder.
+fn planned_tab(tab: restore::Tab, folder: Option<&Path>) -> Option<TabPlan> {
+    Some(match tab {
         restore::Tab::Terminal { cwd } => TabPlan::Terminal { cwd },
         restore::Tab::File(file) => TabPlan::File(file),
         restore::Tab::SidePreview { path } => TabPlan::SidePreview { path },
-    }
+        restore::Tab::Architecture {
+            environment,
+            directory,
+        } => TabPlan::Architecture {
+            folder: folder?.to_path_buf(),
+            selection: Selection {
+                environment,
+                directory,
+            },
+        },
+    })
 }
 
 fn plan_node(
     node: &restore::Node,
+    folder: Option<&Path>,
     files: &HashSet<&Path>,
     focused_index: usize,
     counted: &mut usize,
@@ -228,9 +256,13 @@ fn plan_node(
             let index = *counted;
             *counted += 1;
             let mut kept = pane.clone();
-            kept.retain_tabs(|tab| stays(tab, files));
+            kept.retain_tabs(|tab| stays(tab, folder, files));
             let active = kept.active;
-            let tabs: Vec<_> = kept.tabs.into_iter().map(planned_tab).collect();
+            let tabs: Vec<_> = kept
+                .tabs
+                .into_iter()
+                .filter_map(|tab| planned_tab(tab, folder))
+                .collect();
             if tabs.is_empty() {
                 return None;
             }
@@ -246,9 +278,15 @@ fn plan_node(
             let mut children = Vec::new();
             let mut kept = Vec::new();
             for (child, ratio) in split.children.iter().zip(ratios) {
-                if let Some(child) =
-                    plan_node(child, files, focused_index, counted, leaves, focused)
-                {
+                if let Some(child) = plan_node(
+                    child,
+                    folder,
+                    files,
+                    focused_index,
+                    counted,
+                    leaves,
+                    focused,
+                ) {
                     children.push(child);
                     kept.push(ratio);
                 }
@@ -422,6 +460,13 @@ impl Workspace {
                     path: path.to_path_buf(),
                 })
             }
+            TabContent::Architecture(view) => {
+                let selection = view.read(cx).selection();
+                Some(restore::Tab::Architecture {
+                    environment: selection.environment,
+                    directory: selection.directory,
+                })
+            }
             TabContent::Failed(_) => None,
         }
     }
@@ -571,6 +616,56 @@ mod tests {
         assert_eq!(plan.leaves[0].tabs, vec![planned_terminal("/a")]);
         assert_eq!(plan.leaves[1].tabs, vec![planned_terminal("/b")]);
         assert_eq!(plan.focused, plan.leaves[1].id);
+    }
+
+    // Summary: The diagram is planned in a window with a folder and left out of a window without,
+    // which starts one terminal when nothing else stays and keeps its selected tab otherwise.
+    #[test]
+    fn plan_keeps_the_diagram_only_in_a_window_with_a_folder() {
+        // Arrange: A pane with only a diagram, in a window with and without a folder.
+        let diagram = restore::Tab::Architecture {
+            environment: Some("dev".to_string()),
+            directory: Some("infra".into()),
+        };
+        let mut saved = window(tabs(vec![diagram], 0), 0);
+        let without_folder = Plan::of(&saved);
+        saved.folder = Some("/proj".into());
+
+        // Act: Plan the window with a folder.
+        let with_folder = Plan::of(&saved);
+
+        // Assert: Only the window with a folder has the diagram, with its folder and selection.
+        assert_eq!(
+            with_folder.leaves[0].tabs,
+            vec![TabPlan::Architecture {
+                folder: "/proj".into(),
+                selection: Selection {
+                    environment: Some("dev".to_string()),
+                    directory: Some("infra".into()),
+                },
+            }]
+        );
+        assert_eq!(without_folder.leaves.len(), 1);
+        assert!(without_folder.leaves[0].tabs.is_empty());
+
+        // Act: Plan a window without a folder whose selected tab follows the diagram.
+        let terminal = |cwd: &str| restore::Tab::Terminal { cwd: cwd.into() };
+        let diagram = restore::Tab::Architecture {
+            environment: None,
+            directory: None,
+        };
+        let saved = window(tabs(vec![diagram, terminal("/a"), terminal("/b")], 1), 0);
+        let plan = Plan::of(&saved);
+
+        // Assert: The same tab is selected among the two that stay.
+        assert_eq!(
+            plan.leaves[0].tabs,
+            [
+                TabPlan::Terminal { cwd: "/a".into() },
+                TabPlan::Terminal { cwd: "/b".into() },
+            ]
+        );
+        assert_eq!(plan.leaves[0].active, 0);
     }
 
     // Summary: Shares that cannot be used become equal, a split with one pane left is that pane, and

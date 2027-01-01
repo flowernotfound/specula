@@ -2,6 +2,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use architecture_view::{ArchitectureView, Selection};
 use gpui::{
     App, AppContext, AsyncApp, Context, Entity, EntityId, FocusHandle, Subscription, WeakEntity,
     Window,
@@ -56,6 +57,7 @@ pub(super) enum TabContent {
     Terminal(Entity<TerminalView>),
     File(Entity<FileView>),
     SidePreview(SidePreview),
+    Architecture(Entity<ArchitectureView>),
     Failed(StartFailure),
 }
 
@@ -113,14 +115,20 @@ impl Tab {
     pub(super) fn terminal(&self) -> Option<&Entity<TerminalView>> {
         match &self.content {
             TabContent::Terminal(terminal) => Some(terminal),
-            TabContent::File(_) | TabContent::SidePreview(_) | TabContent::Failed(_) => None,
+            TabContent::File(_)
+            | TabContent::SidePreview(_)
+            | TabContent::Architecture(_)
+            | TabContent::Failed(_) => None,
         }
     }
 
     pub(super) fn file(&self) -> Option<&Entity<FileView>> {
         match &self.content {
             TabContent::File(file) => Some(file),
-            TabContent::Terminal(_) | TabContent::SidePreview(_) | TabContent::Failed(_) => None,
+            TabContent::Terminal(_)
+            | TabContent::SidePreview(_)
+            | TabContent::Architecture(_)
+            | TabContent::Failed(_) => None,
         }
     }
 
@@ -139,6 +147,7 @@ impl Tab {
                 None => file.read(cx).focus_handle().clone(),
             }),
             TabContent::SidePreview(side) => Some(side.view.read(cx).focus_handle().clone()),
+            TabContent::Architecture(view) => Some(view.read(cx).focus_handle().clone()),
             TabContent::Failed(_) => None,
         }
     }
@@ -162,6 +171,7 @@ impl Tab {
             TabContent::Terminal(terminal) => terminal.read(cx).label().to_owned(),
             TabContent::File(file) => file.read(cx).title(cx),
             TabContent::SidePreview(side) => (texts(cx).side_preview_title)(&side.name),
+            TabContent::Architecture(_) => texts(cx).architecture_tab_title.to_owned(),
             TabContent::Failed(_) => texts(cx).failed_tab_title.to_owned(),
         }
     }
@@ -172,7 +182,9 @@ impl Tab {
                 tilde_path(file.read(cx).path(), cx.global::<Launch>().home.as_deref())
             }
             TabContent::Terminal(terminal) => terminal.read(cx).tooltip(),
-            TabContent::SidePreview(_) | TabContent::Failed(_) => self.title(cx),
+            TabContent::SidePreview(_) | TabContent::Architecture(_) | TabContent::Failed(_) => {
+                self.title(cx)
+            }
         }
     }
 }
@@ -207,7 +219,7 @@ impl Workspace {
                 terminal.update(cx, |terminal, cx| terminal.cancel_selection_drag(cx))
             }
             TabContent::File(file) => file.update(cx, |file, cx| file.end_drag(cx)),
-            TabContent::SidePreview(_) | TabContent::Failed(_) => {}
+            TabContent::SidePreview(_) | TabContent::Architecture(_) | TabContent::Failed(_) => {}
         }
     }
 
@@ -692,6 +704,22 @@ pub(super) fn new_side_preview_tab(
                 _preview: preview,
             },
         }),
+        markdown: None,
+        preview: false,
+        _events: None,
+        _watch: None,
+    }
+}
+
+pub(super) fn new_architecture_tab(
+    folder: PathBuf,
+    selection: Selection,
+    cx: &mut Context<Workspace>,
+) -> Tab {
+    let view = cx.new(|cx| ArchitectureView::new(folder, selection, cx));
+    Tab {
+        id: next_tab_id(),
+        content: TabContent::Architecture(view),
         markdown: None,
         preview: false,
         _events: None,

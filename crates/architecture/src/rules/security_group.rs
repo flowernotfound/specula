@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap};
 
-use super::{Graph, Search, routing};
+use super::{Graph, NodeBody, Search, routing};
 use crate::catalog::ModuleClass;
 use crate::model::{Kind, Location, Rule};
 use crate::tree::NodeId;
@@ -20,21 +20,7 @@ struct IngressPermission {
 }
 
 pub(super) fn find(graph: &mut Graph) {
-    let mut members: HashMap<NodeId, BTreeSet<NodeId>> = HashMap::new();
-    for &component in &graph.components {
-        let terms = graph.attributes(&graph.bodies(component), |names| {
-            names.iter().any(|name| name.contains("security_group")) && !is_rule(names)
-        });
-        for group in terms.iter().flat_map(|term| graph.resolver.nodes(term)) {
-            members.entry(group).or_default().insert(component);
-        }
-        if graph.module_class(component).is_some()
-            || graph.resource_type(component) == Some("aws_eks_cluster")
-        {
-            members.entry(component).or_default().insert(component);
-        }
-    }
-
+    let members = members(graph);
     let routed = routed_targets(graph);
     for permission in permissions(graph) {
         if permission.sender == permission.receiver {
@@ -55,13 +41,90 @@ pub(super) fn find(graph: &mut Graph) {
                 if targets.is_some_and(|targets| !targets.contains(&receiver)) {
                     continue;
                 }
-                if !accepts_connections(graph, receiver) {
-                    continue;
-                }
                 graph.connect(sender, receiver, Rule::SecurityGroup, &permission.location);
             }
         }
     }
+}
+
+fn members(graph: &Graph) -> HashMap<NodeId, BTreeSet<NodeId>> {
+    let mut members: HashMap<NodeId, BTreeSet<NodeId>> = HashMap::new();
+    for &component in &graph.components {
+        let holders = if starts_what_it_configures(graph, component) {
+            containers(
+                graph,
+                graph
+                    .edges
+                    .keys()
+                    .filter_map(|&(from, to)| (from == component).then_some(to)),
+            )
+        } else {
+            BTreeSet::from([component])
+        };
+        let bodies = graph.bodies(component);
+        for group in groups(graph, &bodies, |names| !is_pipe_source(names)) {
+            members.entry(group).or_default().extend(&holders);
+        }
+        for group in groups(graph, &bodies, is_pipe_source) {
+            members.entry(group).or_default().insert(component);
+        }
+        if graph.module_class(component).is_some()
+            || graph.resource_type(component) == Some("aws_eks_cluster")
+        {
+            members.entry(component).or_default().extend(&holders);
+        }
+    }
+    for node in 0..graph.tree.nodes.len() {
+        if graph.resource_type(node) != Some("aws_cloudwatch_event_target") {
+            continue;
+        }
+        let body = [graph.body(node)];
+        let started = graph
+            .values(&body, &["arn", "task_definition_arn"])
+            .iter()
+            .flat_map(|term| graph.resolver.references(term))
+            .flat_map(|(target, _)| graph.owners(target))
+            .collect::<Vec<_>>();
+        let holders = containers(graph, started);
+        for group in groups(graph, &body, |_| true) {
+            members.entry(group).or_default().extend(&holders);
+        }
+    }
+    members
+}
+
+fn groups(
+    graph: &Graph,
+    bodies: &[NodeBody<'_>],
+    wanted: impl Fn(&[&str]) -> bool,
+) -> BTreeSet<NodeId> {
+    graph
+        .attributes(bodies, |names| {
+            names.iter().any(|name| name.contains("security_group"))
+                && !is_rule(names)
+                && wanted(names)
+        })
+        .iter()
+        .flat_map(|term| graph.resolver.nodes(term))
+        .collect()
+}
+
+fn is_pipe_source(names: &[&str]) -> bool {
+    names.first() == Some(&"source_parameters")
+}
+
+fn starts_what_it_configures(graph: &Graph, component: NodeId) -> bool {
+    matches!(
+        graph.component_class(component),
+        Some((Kind::Event | Kind::Workflow, _))
+    )
+}
+
+fn containers(graph: &Graph, nodes: impl IntoIterator<Item = NodeId>) -> BTreeSet<NodeId> {
+    nodes
+        .into_iter()
+        .filter(|&node| matches!(graph.component_class(node), Some((Kind::Container, _))))
+        .collect()
 }
 
 /// The targets of each node that has a `Routing` dependency.
@@ -73,14 +136,6 @@ fn routed_targets(graph: &Graph) -> HashMap<NodeId, BTreeSet<NodeId>> {
         }
     }
     targets
-}
-
-/// A schedule or a workflow passes its security groups to the tasks that it starts.
-fn accepts_connections(graph: &Graph, component: NodeId) -> bool {
-    !matches!(
-        graph.component_class(component),
-        Some((Kind::Event | Kind::Workflow, _))
-    )
 }
 
 fn is_rule(names: &[&str]) -> bool {
