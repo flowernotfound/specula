@@ -418,6 +418,38 @@ impl<'a> Evaluator<'_, 'a> {
         self.references(&value)
     }
 
+    /// Whether the value of the SSM parameter is made of written characters alone. `self` is an
+    /// evaluator from `written`.
+    pub(crate) fn is_written_value(&self, node: NodeId, element: Option<usize>) -> bool {
+        let NodeSource::Resource(resource) = self.tree.nodes[node].source else {
+            return false;
+        };
+        let body = &resource.declared.block.body;
+        let Some(value) = body
+            .get_attribute("value")
+            .or_else(|| body.get_attribute("insecure_value"))
+        else {
+            return false;
+        };
+        let value = self.eval(&value.value, &self.inside(node, element));
+        let candidates = value.alternatives();
+        !candidates.is_empty()
+            && candidates.iter().all(|candidate| {
+                matches!(candidate, Value::Text(text)
+                    if text.references.is_empty() && text.pattern.as_text().is_some())
+            })
+    }
+
+    /// The element of the `for_each` of the resource `node` that has the key `key`.
+    pub(crate) fn element_of(&self, node: NodeId, key: &str) -> Option<usize> {
+        self.index();
+        self.elements(node).iter().position(|(found, _)| {
+            self.texts(found)
+                .iter()
+                .any(|text| text.pattern.as_text() == Some(key))
+        })
+    }
+
     pub(crate) fn has_parameters(&self) -> bool {
         self.index().names.contains_key(PARAMETER)
     }

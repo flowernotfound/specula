@@ -118,7 +118,7 @@ impl Value {
     }
 
     /// The values that this is one of.
-    fn alternatives(&self) -> &[Value] {
+    pub(crate) fn alternatives(&self) -> &[Value] {
         match self {
             Value::Any(any) => &any.items,
             other => std::slice::from_ref(other),
@@ -159,6 +159,9 @@ pub(crate) struct Evaluator<'t, 'a> {
     /// What is being evaluated, to end cycles.
     active: RefCell<HashSet<(usize, String)>>,
     depth: Cell<usize>,
+    /// Whether variables, data sources and conditions are unknown, so that a value that is known
+    /// is made of written characters alone.
+    written_only: bool,
 }
 
 impl<'t, 'a> Evaluator<'t, 'a> {
@@ -171,6 +174,15 @@ impl<'t, 'a> Evaluator<'t, 'a> {
             elements: RefCell::default(),
             active: RefCell::default(),
             depth: Cell::new(0),
+            written_only: false,
+        }
+    }
+
+    /// An evaluator of what is written without variables, data sources and conditions.
+    pub(crate) fn written(&self) -> Self {
+        Self {
+            written_only: true,
+            ..Self::new(self.tree, self.budget)
         }
     }
 
@@ -294,6 +306,8 @@ impl<'t, 'a> Evaluator<'t, 'a> {
             }
             Expression::StringTemplate(template) => self.template(template.into_iter(), env),
             Expression::HeredocTemplate(heredoc) => self.template(heredoc.template.iter(), env),
+            // Which of the two it is depends on more than what is written.
+            Expression::Conditional(_) if self.written_only => Value::unknown(),
             Expression::Conditional(conditional) => self.any(vec![
                 self.eval(&conditional.true_expr, env),
                 self.eval(&conditional.false_expr, env),
@@ -843,6 +857,10 @@ impl<'t, 'a> Evaluator<'t, 'a> {
     }
 
     fn input_variable(&self, instance: usize, name: &str) -> Value {
+        if self.written_only {
+            // Not `Origin::Other`, which `try` and `coalesce` pass over.
+            return Value::text(Pattern::unknown(Origin::Variable(name.into())));
+        }
         self.memoized(instance, format!("var.{name}"), || {
             let found = &self.tree.instances[instance];
             if let Some((parent, call)) = found.caller
@@ -888,6 +906,9 @@ impl<'t, 'a> Evaluator<'t, 'a> {
         name: &'a str,
         attribute: Option<&str>,
     ) -> Value {
+        if self.written_only {
+            return Value::text(Pattern::unknown(Origin::Data(data_type.into())));
+        }
         if matches!(
             data_type,
             "aws_caller_identity" | "aws_region" | "aws_partition"

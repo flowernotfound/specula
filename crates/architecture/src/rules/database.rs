@@ -7,6 +7,7 @@ use hcl_edit::Span;
 use hcl_edit::structure::Body;
 
 use super::{Graph, NodeBody};
+use crate::eval::Evaluator;
 use crate::model::{Kind, Rule};
 use crate::resolve::{Term, object_key};
 use crate::tree::NodeId;
@@ -41,6 +42,7 @@ pub(super) fn find(graph: &mut Graph) {
     if !graph.resolver.evaluator.has_parameters() {
         return;
     }
+    let written = graph.resolver.evaluator.written();
     for component in graph.components.clone() {
         if !matches!(
             graph.component_class(component),
@@ -53,7 +55,7 @@ pub(super) fn find(graph: &mut Graph) {
             let value = &variable.value;
             let location = value.file.location(value.expression.span());
             for (parameter, element) in graph.resolver.parameters(value) {
-                if let Some(database) = guess(graph, &variable.name, parameter, element) {
+                if let Some(database) = guess(graph, &written, &variable.name, parameter, element) {
                     found.push((database, location.clone()));
                 }
             }
@@ -65,17 +67,19 @@ pub(super) fn find(graph: &mut Graph) {
 }
 
 /// The database that a variable named `name` that reads the parameter connects to.
-fn guess(graph: &Graph, name: &str, parameter: NodeId, element: Option<usize>) -> Option<NodeId> {
+fn guess(
+    graph: &Graph,
+    written: &Evaluator,
+    name: &str,
+    parameter: NodeId,
+    element: Option<usize>,
+) -> Option<NodeId> {
     let evaluator = &graph.resolver.evaluator;
     let names_database = std::iter::once(name.to_string())
         .chain(evaluator.parameter_paths(parameter, element))
         .any(|name| is_database_name(&name));
-    // A value that refers to something is followed as a reference.
-    if !names_database
-        || !evaluator
-            .parameter_references(parameter, element)
-            .is_empty()
-    {
+    // A value with a variable can point at a database of another place.
+    if !names_database || !written.is_written_value(parameter, element) {
         return None;
     }
     let root = |node: NodeId| graph.tree.instances[graph.tree.nodes[node].instance].root;

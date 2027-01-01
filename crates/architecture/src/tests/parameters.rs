@@ -226,9 +226,176 @@ resource "aws_db_instance" "other" {}"#;
     );
 }
 
-// Summary: A variable without a parameter path gives no database guess.
+// Summary: A parameter whose value holds anything but written characters gives no database guess.
 #[test]
-fn database_guess_needs_a_parameter_path() {
+fn database_is_not_guessed_for_a_value_that_is_not_fixed() {
+    let declarations = r#"variable "host" {}
+variable "port" {
+  default = "5432"
+}
+variable "flag" {}
+data "aws_region" "here" {}
+locals {
+  host = "db.${var.host}"
+}
+resource "aws_rds_cluster" "main" {}"#;
+    let cases = [
+        ("a variable", r#""postgres://${var.host}/shop""#),
+        ("a variable with a default", "var.port"),
+        ("a local with a variable", "local.host"),
+        ("a data source", "data.aws_region.here.name"),
+        ("a condition", r#"var.flag ? "a" : "b""#),
+        ("a function of a variable", r#"try(var.host, "initial")"#),
+        ("a resource", "aws_rds_cluster.main.endpoint"),
+    ];
+    for (name, value) in cases {
+        // Act: Analyze a function that reads the parameter.
+        let result = guessed(declarations, "/shop/url", value, "DATABASE_URL");
+
+        // Assert: Nothing is guessed.
+        assert!(
+            result
+                .iter()
+                .all(|dependency| !dependency.contains("ParameterName")),
+            "{name}: {result:?}"
+        );
+    }
+}
+
+// Summary: A value that is written through a local or a `for_each` is fixed.
+#[test]
+fn database_is_guessed_for_a_value_that_is_written_elsewhere() {
+    let cases = [
+        (
+            "a local",
+            r#"locals {
+  initial = "initial"
+}"#,
+            r#"name  = "/shop/url"
+  value = local.initial"#,
+        ),
+        (
+            "the items of a loop over a variable",
+            r#"variable "stages" {}"#,
+            r#"for_each = {
+    for stage in var.stages : "/shop/url" => { value = "initial" }
+  }
+  name  = each.key
+  value = each.value.value"#,
+        ),
+        (
+            "one item beside an item that refers to a queue",
+            r#"resource "aws_sqs_queue" "jobs" {}"#,
+            r#"for_each = {
+    "/shop/jobs" = aws_sqs_queue.jobs.url
+    "/shop/url"  = "initial"
+  }
+  name  = each.key
+  value = each.value"#,
+        ),
+    ];
+    for (case, declarations, parameter) in cases {
+        // Arrange: A database, a parameter, and a function that reads it by path.
+        let main = format!(
+            r#"{declarations}
+resource "aws_rds_cluster" "main" {{}}
+resource "aws_ssm_parameter" "url" {{
+  {parameter}
+}}
+data "aws_ssm_parameter" "url" {{
+  name = "/shop/url"
+}}
+resource "aws_lambda_function" "api" {{
+  environment {{
+    variables = {{ DATABASE_URL = data.aws_ssm_parameter.url.value }}
+  }}
+}}
+"#
+        );
+
+        // Act: Analyze the file.
+        let result = analyze_files(&[("envs/dev/main.tf", &main)]);
+
+        // Assert: The database is guessed.
+        assert!(
+            result.diagrams[0]
+                .dependencies
+                .iter()
+                .any(|dependency| dependency.to.as_str().ends_with("aws_rds_cluster.main")),
+            "{case}: {:?}",
+            dependencies(&result)
+        );
+    }
+}
+
+// Summary: A direct reference to the ARN or the name of a parameter gives the database guess.
+#[test]
+fn database_is_guessed_for_a_direct_reference() {
+    let cases = [
+        ("the ARN", "aws_ssm_parameter.url.arn", true),
+        ("the name", "aws_ssm_parameter.url.name", true),
+        ("through a local", "local.url", true),
+        (
+            "the ARN of one item",
+            r#"aws_ssm_parameter.each["/shop/url"].arn"#,
+            true,
+        ),
+        (
+            "the ARN of an item with a variable",
+            r#"aws_ssm_parameter.each["/shop/other"].arn"#,
+            false,
+        ),
+        ("another attribute", "aws_ssm_parameter.url.version", false),
+    ];
+    for (name, reference, is_guessed) in cases {
+        // Arrange: A function that takes the reference into a variable.
+        let main = format!(
+            r#"variable "host" {{}}
+locals {{
+  url = aws_ssm_parameter.url.arn
+}}
+resource "aws_rds_cluster" "main" {{}}
+resource "aws_ssm_parameter" "url" {{
+  name  = "/shop/url"
+  value = "initial"
+}}
+resource "aws_ssm_parameter" "each" {{
+  for_each = {{
+    "/shop/url"   = "initial"
+    "/shop/other" = var.host
+  }}
+  name  = each.key
+  value = each.value
+}}
+resource "aws_lambda_function" "api" {{
+  environment {{
+    variables = {{
+      DATABASE_URL = {reference}
+    }}
+  }}
+}}
+"#
+        );
+
+        // Act: Analyze the file.
+        let result = analyze_files(&[("envs/dev/main.tf", &main)]);
+
+        // Assert: The database is guessed on the line of the reference.
+        let expected: &[&str] = if is_guessed {
+            &[
+                "envs/dev:aws_lambda_function.api -> envs/dev:aws_rds_cluster.main \
+               | ParameterName envs/dev/main.tf:21",
+            ]
+        } else {
+            &[]
+        };
+        assert_eq!(dependencies(&result), expected, "{name}");
+    }
+}
+
+// Summary: A written value and a variable that names no parameter give no database guess.
+#[test]
+fn database_guess_needs_a_parameter() {
     // Arrange: A function with a written URL, beside a database and a parameter.
     let main = r#"resource "aws_rds_cluster" "main" {}
 resource "aws_ssm_parameter" "url" {
@@ -238,8 +405,7 @@ resource "aws_ssm_parameter" "url" {
 resource "aws_lambda_function" "api" {
   environment {
     variables = {
-      DATABASE_URL  = "postgres://localhost"
-      DATABASE_NAME = aws_ssm_parameter.url.name
+      DATABASE_URL = "postgres://localhost"
     }
   }
 }

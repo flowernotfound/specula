@@ -15,7 +15,7 @@ use crate::model::Location;
 use crate::names::{self, Found};
 use crate::source::{File, Value};
 use crate::tfstate::{self, Target};
-use crate::tree::{Child, NodeId, Tree};
+use crate::tree::{Child, NodeId, NodeSource, Tree};
 
 const MAX_PATH: usize = 16;
 /// The function with which the body of a task definition writes an SSM parameter path.
@@ -236,7 +236,7 @@ impl<'t, 'a> Resolver<'t, 'a> {
             return found.clone();
         }
         let mut found = BTreeSet::new();
-        self.walk(site, |step| match step {
+        self.walk(site, |_, step| match step {
             Step::Node(node) => {
                 found.insert(node);
             }
@@ -257,11 +257,12 @@ impl<'t, 'a> Resolver<'t, 'a> {
 
     /// Takes the steps from `site` to where its references end, and calls `visit` for each end.
     /// Returns the number of sites that were queued.
-    fn walk(&self, site: &Site<'a>, mut visit: impl FnMut(Step<'a>)) -> usize {
+    fn walk(&self, site: &Site<'a>, mut visit: impl FnMut(&Site<'a>, Step<'a>)) -> usize {
         let mut seen = HashSet::new();
         let mut queue = Vec::new();
         let mut queued = 0;
         let mut step = self.step(site);
+        let mut current = None;
         loop {
             match step {
                 Step::Follow(terms) => {
@@ -278,30 +279,49 @@ impl<'t, 'a> Resolver<'t, 'a> {
                         }
                     }
                 }
-                end => visit(end),
+                end => visit(current.as_ref().unwrap_or(site), end),
             }
             let Some(next) = queue.pop() else {
                 break;
             };
             step = self.step(&next);
+            current = Some(next);
         }
         queued
     }
 
-    /// The SSM parameters that `term` names, each with the element of its `for_each`.
+    /// The SSM parameters that `term` names or takes the ARN or the name of, each with the element of its `for_each`.
     pub(crate) fn parameters(&self, term: &Term<'a>) -> BTreeSet<(NodeId, Option<usize>)> {
         let mut found = BTreeSet::new();
         for site in sites(term) {
-            let queued = self.walk(&site, |step| {
-                if let Step::Found(named) = step {
-                    found.extend(named.parameters);
-                }
+            let queued = self.walk(&site, |end, step| match step {
+                Step::Found(named) => found.extend(named.parameters),
+                Step::Node(node) => found.extend(self.referred_parameter(end, node)),
+                Step::Follow(_) | Step::End => {}
             });
             if !self.evaluator.spend(queued) {
                 break;
             }
         }
         found
+    }
+
+    /// The parameter and its element when `end`, which leads to `node`, takes the ARN or the name
+    /// of an SSM parameter.
+    fn referred_parameter(&self, end: &Site<'a>, node: NodeId) -> Option<(NodeId, Option<usize>)> {
+        let NodeSource::Resource(resource) = self.tree.nodes[node].source else {
+            return None;
+        };
+        if resource.resource_type != names::PARAMETER
+            || !matches!(end.path.last()?.key()?, "arn" | "name")
+        {
+            return None;
+        }
+        let element = end.path.iter().find_map(|segment| match segment {
+            Segment::Index(Some(key)) => self.evaluator.element_of(node, key),
+            _ => None,
+        });
+        Some((node, element))
     }
 
     /// Calls `visit` for the objects that `term` can be or holds, following locals, variables and
