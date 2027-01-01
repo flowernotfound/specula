@@ -315,6 +315,122 @@ resource "aws_vpc_security_group_ingress_rule" "events" {
     );
 }
 
+// Summary: The security groups of a schedule and of a target belong to the container that they start.
+#[test]
+fn security_groups_of_a_start_belong_to_the_started_container() {
+    let database = r#"
+resource "aws_security_group" "report" {}
+resource "aws_security_group" "books" {
+  ingress {
+    security_groups = [aws_security_group.report.id]
+  }
+}
+resource "aws_db_instance" "books" {
+  vpc_security_group_ids = [aws_security_group.books.id]
+}
+resource "aws_ecs_task_definition" "report" {}
+"#;
+    let cases: &[(&str, &str, &[&str])] = &[
+        (
+            "a schedule that starts a task",
+            r#"resource "aws_scheduler_schedule" "report" {
+  target {
+    ecs_parameters {
+      task_definition_arn = aws_ecs_task_definition.report.arn
+      network_configuration {
+        security_groups = [aws_security_group.report.id]
+      }
+    }
+  }
+}"#,
+            &[
+                "aws_ecs_task_definition.report -> aws_db_instance.books | SecurityGroup main.tf:14",
+                "aws_scheduler_schedule.report -> aws_ecs_task_definition.report | Reference main.tf:4",
+            ],
+        ),
+        (
+            "an event target that starts a task",
+            r#"resource "aws_cloudwatch_event_rule" "report" {}
+resource "aws_cloudwatch_event_target" "report" {
+  rule = aws_cloudwatch_event_rule.report.name
+  ecs_target {
+    task_definition_arn = aws_ecs_task_definition.report.arn
+    network_configuration {
+      security_groups = [aws_security_group.report.id]
+    }
+  }
+}"#,
+            &[
+                "aws_cloudwatch_event_rule.report -> aws_ecs_task_definition.report | Trigger main.tf:5",
+                "aws_ecs_task_definition.report -> aws_db_instance.books | SecurityGroup main.tf:14",
+            ],
+        ),
+        (
+            "a schedule and a target that name a task by text",
+            r#"resource "aws_scheduler_schedule" "report" {
+  target {
+    ecs_parameters {
+      task_definition_arn = "arn:aws:ecs:us-east-1:123456789012:task-definition/report:1"
+      network_configuration {
+        security_groups = [aws_security_group.report.id]
+      }
+    }
+  }
+}
+resource "aws_cloudwatch_event_rule" "report" {}
+resource "aws_cloudwatch_event_target" "report" {
+  rule = aws_cloudwatch_event_rule.report.name
+  ecs_target {
+    task_definition_arn = "arn:aws:ecs:us-east-1:123456789012:task-definition/report:1"
+    network_configuration {
+      security_groups = [aws_security_group.report.id]
+    }
+  }
+}"#,
+            &[],
+        ),
+        (
+            "a schedule, a target and a workflow that start no container",
+            r#"resource "aws_sqs_queue" "jobs" {}
+resource "aws_lambda_function" "cleanup" {}
+resource "aws_scheduler_schedule" "report" {
+  target {
+    arn = aws_sqs_queue.jobs.arn
+    network_configuration {
+      security_groups = [aws_security_group.report.id]
+    }
+  }
+}
+resource "aws_cloudwatch_event_rule" "cleanup" {}
+resource "aws_cloudwatch_event_target" "cleanup" {
+  rule = aws_cloudwatch_event_rule.cleanup.name
+  arn  = aws_lambda_function.cleanup.arn
+  network_configuration {
+    security_groups = [aws_security_group.report.id]
+  }
+}
+module "restock" {
+  source             = "terraform-aws-modules/step-functions/aws"
+  security_group_ids = [aws_security_group.report.id]
+}"#,
+            &[
+                "aws_cloudwatch_event_rule.cleanup -> aws_lambda_function.cleanup | Trigger main.tf:14",
+                "aws_scheduler_schedule.report -> aws_sqs_queue.jobs | Reference main.tf:5",
+            ],
+        ),
+    ];
+    for &(name, main, expected) in cases {
+        // Arrange: The file of the case, followed by a database that allows one security group.
+        let main = format!("{main}{database}");
+
+        // Act: Analyze it.
+        let result = analyze_files(&[("main.tf", &main)]);
+
+        // Assert: The dependencies are those of the case.
+        assert_eq!(dependencies(&result), expected, "{name}");
+    }
+}
+
 // Summary: A task definition that a service runs is part of the service.
 #[test]
 fn task_definition_belongs_to_its_service() {

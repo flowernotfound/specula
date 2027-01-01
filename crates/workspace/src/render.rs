@@ -20,8 +20,8 @@ use super::tabs::{Tab, TabContent};
 use super::texts::{settings_error, texts, texts_for};
 use super::{
     CloseTab, CloseWindow, FocusFileTree, FocusPaneDown, FocusPaneLeft, FocusPaneRight,
-    FocusPaneUp, FocusSearch, Minimize, NewTab, NextTab, OpenPreviewToSide, OpenSettings,
-    PreviousTab, SelectLastTab, SelectTab, SplitDown, SplitRight, TAB_BAR_HEIGHT_PX,
+    FocusPaneUp, FocusSearch, Minimize, NewTab, NextTab, OpenArchitecture, OpenPreviewToSide,
+    OpenSettings, PreviousTab, SelectLastTab, SelectTab, SplitDown, SplitRight, TAB_BAR_HEIGHT_PX,
     TAB_FONT_SIZE_PX, TITLE_BAR_HEIGHT_PX, ToggleFileFinder, TogglePreview, ToggleSidebar,
     Workspace, Zoom,
 };
@@ -78,6 +78,7 @@ impl Workspace {
                     .and_then(|(pane, index)| self.panes[pane].tabs[index].file())
                     .map_or(Icon::File, |file| file_icon(file.read(cx).path()))
             }
+            TabContent::Architecture(_) => Icon::Network,
             TabContent::Failed(_) => Icon::File,
         }
     }
@@ -291,6 +292,7 @@ impl Workspace {
                 None => div().size_full().child(file.clone()),
             },
             Some(TabContent::SidePreview(side)) => div().size_full().child(side.view.clone()),
+            Some(TabContent::Architecture(view)) => div().size_full().child(view.clone()),
             Some(TabContent::Failed(failure)) => {
                 let message = failure.message(texts(cx));
                 div()
@@ -507,6 +509,12 @@ impl Render for Workspace {
                 .on_action(cx.listener(|this, _: &OpenPreviewToSide, window, cx| {
                     this.open_preview_to_side(window, cx)
                 }))
+                // GPUI disables a menu item whose action no element on the focus path handles.
+                .when(self.folder.is_some(), |root| {
+                    root.on_action(cx.listener(|this, _: &OpenArchitecture, window, cx| {
+                        this.open_architecture(window, cx)
+                    }))
+                })
                 .on_action(cx.listener(|this, _: &FocusFileTree, window, cx| {
                     this.focus_tree(true, window, cx)
                 }))

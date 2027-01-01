@@ -2,9 +2,10 @@
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, ClickEvent, Context, EventEmitter, FocusHandle, InteractiveElement, IntoElement,
-    KeyBinding, MouseButton, MouseDownEvent, NoAction, ParentElement, Pixels, Point, Render,
-    StatefulInteractiveElement, Styled, Subscription, Window, actions, anchored, deferred, div, px,
+    App, ClickEvent, Context, ElementId, EventEmitter, FocusHandle, InteractiveElement,
+    IntoElement, KeyBinding, MouseButton, MouseDownEvent, NoAction, ParentElement, Pixels, Point,
+    Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
+    actions, anchored, deferred, div, px,
 };
 
 use crate::overlay::overlay_surface;
@@ -12,6 +13,8 @@ use crate::theme::{SELECTION_MARGIN_PX, Theme};
 
 const KEY_CONTEXT: &str = "ContextMenu";
 const WIDTH_PX: f32 = 200.0;
+const MAX_NAMED_WIDTH_PX: f32 = 420.0;
+const MAX_HEIGHT_PX: f32 = 420.0;
 const ITEM_HEIGHT_PX: f32 = 26.0;
 const ITEM_PADDING_PX: f32 = 6.0;
 const FONT_SIZE_PX: f32 = 13.0;
@@ -50,6 +53,12 @@ pub struct MenuItem<T> {
 
 pub enum MenuEntry<T> {
     Item(MenuItem<T>),
+    /// An enabled item whose label is known only at run time. A menu that holds one widens to
+    /// fit its labels.
+    Named {
+        label: SharedString,
+        value: T,
+    },
     Separator,
 }
 
@@ -69,6 +78,7 @@ pub struct ContextMenu<T> {
     pressed_outside: Option<MouseButton>,
     focus_handle: FocusHandle,
     previous_focus: Option<FocusHandle>,
+    scroll: ScrollHandle,
     _subscriptions: [Subscription; 2],
 }
 
@@ -100,6 +110,7 @@ impl<T: Copy + 'static> ContextMenu<T> {
             pressed_outside: None,
             focus_handle,
             previous_focus,
+            scroll: ScrollHandle::new(),
             _subscriptions: [blur, release],
         }
     }
@@ -132,15 +143,16 @@ impl<T: Copy + 'static> ContextMenu<T> {
         }
     }
 
-    fn enabled_item(&self, index: usize) -> Option<&MenuItem<T>> {
+    fn enabled_value(&self, index: usize) -> Option<T> {
         match self.entries.get(index) {
-            Some(MenuEntry::Item(item)) if item.enabled => Some(item),
+            Some(MenuEntry::Item(item)) if item.enabled => Some(item.value),
+            Some(MenuEntry::Named { value, .. }) => Some(*value),
             _ => None,
         }
     }
 
     fn choose(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(value) = self.enabled_item(index).map(|item| item.value) else {
+        let Some(value) = self.enabled_value(index) else {
             return;
         };
         self.restore_focus(window, cx);
@@ -155,9 +167,10 @@ impl<T: Copy + 'static> ContextMenu<T> {
         let step = if forward { 1 } else { count.wrapping_sub(1) };
         let next = (1..=count)
             .map(|offset| (start + offset * step) % count)
-            .find(|&index| self.enabled_item(index).is_some());
-        if next.is_some() {
+            .find(|&index| self.enabled_value(index).is_some());
+        if let Some(index) = next {
             self.highlighted = next;
+            self.scroll.scroll_to_item(index);
             cx.notify();
         }
     }
@@ -168,8 +181,19 @@ impl<T: Copy + 'static> ContextMenu<T> {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let item = match &self.entries[index] {
-            MenuEntry::Item(item) => item,
+        let (id, selector, label, enabled) = match &self.entries[index] {
+            MenuEntry::Item(item) => (
+                ElementId::from(item.id),
+                item.id.to_string(),
+                SharedString::from(item.label),
+                item.enabled,
+            ),
+            MenuEntry::Named { label, .. } => (
+                ElementId::from((self.id, index)),
+                format!("{}-item:{label}", self.id),
+                label.clone(),
+                true,
+            ),
             MenuEntry::Separator => {
                 let id = self.id;
                 return div()
@@ -181,11 +205,13 @@ impl<T: Copy + 'static> ContextMenu<T> {
                     .into_any_element();
             }
         };
-        let (id, label, enabled) = (item.id, item.label, item.enabled);
         let highlighted = self.highlighted == Some(index);
         div()
             .id(id)
-            .debug_selector(|| id.into())
+            .debug_selector({
+                let selector = selector.clone();
+                move || selector
+            })
             .h(px(ITEM_HEIGHT_PX))
             .px(px(SELECTION_MARGIN_PX))
             .when(enabled, |element| {
@@ -205,7 +231,10 @@ impl<T: Copy + 'static> ContextMenu<T> {
             })
             .child(
                 div()
-                    .debug_selector(move || format!("{id}-label:{label}"))
+                    .debug_selector({
+                        let label = label.clone();
+                        move || format!("{selector}-label:{label}")
+                    })
                     .size_full()
                     .px(px(ITEM_PADDING_PX))
                     .rounded(px(theme.radius.medium))
@@ -218,15 +247,21 @@ impl<T: Copy + 'static> ContextMenu<T> {
                         theme.text.faint
                     })
                     .when(highlighted, |content| content.bg(theme.selection.row))
-                    .child(label),
+                    .child(div().min_w_0().truncate().child(label)),
             )
             .into_any_element()
     }
 }
 
 impl<T: Copy + 'static> Render for ContextMenu<T> {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *Theme::of(cx);
+        let room = window.viewport_size().height - px(2.0 * WINDOW_MARGIN_PX);
+        let max_height = room.min(px(MAX_HEIGHT_PX));
+        let named = self
+            .entries
+            .iter()
+            .any(|entry| matches!(entry, MenuEntry::Named { .. }));
         let id = self.id;
         let entries: Vec<_> = (0..self.entries.len())
             .map(|index| self.render_entry(index, &theme, cx).into_any_element())
@@ -254,7 +289,17 @@ impl<T: Copy + 'static> Render for ContextMenu<T> {
                         .debug_selector(|| id.into())
                         .key_context(KEY_CONTEXT)
                         .track_focus(&self.focus_handle)
-                        .w(px(WIDTH_PX))
+                        .map(|surface| {
+                            if named {
+                                surface.min_w(px(WIDTH_PX)).max_w(px(MAX_NAMED_WIDTH_PX))
+                            } else {
+                                surface.w(px(WIDTH_PX))
+                            }
+                        })
+                        .max_h(max_height)
+                        .overflow_y_scroll()
+                        .track_scroll(&self.scroll)
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
                         .cursor_default()
                         .block_mouse_except_scroll()
                         .on_action(cx.listener(|menu, _: &SelectPreviousMenuItem, _, cx| {
@@ -296,6 +341,10 @@ mod tests {
         chosen: Vec<u8>,
         dismissed: usize,
         position: Point<Pixels>,
+        /// Labels of the run-time items that replace the usual entries.
+        named: Vec<String>,
+        /// Scroll events that reached the element under the menu.
+        scrolls: usize,
         /// Presses and releases that reached the element under the menu.
         presses: usize,
         releases: usize,
@@ -317,6 +366,18 @@ mod tests {
                 MenuEntry::Separator,
                 item("last", true, 3),
             ];
+            let entries = if self.named.is_empty() {
+                entries
+            } else {
+                self.named
+                    .iter()
+                    .zip(0..)
+                    .map(|(label, value)| MenuEntry::Named {
+                        label: label.clone().into(),
+                        value,
+                    })
+                    .collect()
+            };
             let menu = cx.new(|cx| ContextMenu::new("menu", self.position, entries, window, cx));
             self.events = Some(cx.subscribe(&menu, |harness, _, event, cx| {
                 harness.menu = None;
@@ -333,7 +394,9 @@ mod tests {
 
     impl Render for Harness {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            let mut root = div().size_full();
+            let mut root = div()
+                .size_full()
+                .on_scroll(cx.listener(|harness, _, _, _| harness.scrolls += 1));
             for button in [MouseButton::Left, MouseButton::Right] {
                 root = root
                     .on_mouse_down(button, cx.listener(|harness, _, _, _| harness.presses += 1))
@@ -362,6 +425,8 @@ mod tests {
                 chosen: Vec::new(),
                 dismissed: 0,
                 position: point(px(200.0), px(100.0)),
+                named: Vec::new(),
+                scrolls: 0,
                 presses: 0,
                 releases: 0,
             }
@@ -548,5 +613,62 @@ mod tests {
         // Assert: The menu closes and the other element keeps the focus.
         assert!(cx.debug_bounds("menu").is_none());
         assert!(harness.update_in(cx, |h, window, _| h.other.is_focused(window)));
+    }
+
+    fn open_named(cx: &mut TestAppContext) -> (Entity<Harness>, &mut VisualTestContext) {
+        let (harness, cx) = open_menu(cx);
+        keys(cx, "escape");
+        harness.update_in(cx, |harness, window, cx| {
+            harness.named = (0..40).map(|index| format!("item {index}")).collect();
+            harness.open(window, cx);
+        });
+        draw(cx);
+        (harness, cx)
+    }
+
+    // Summary: A long menu keeps to its height limit, and scrolling it shows the last item without
+    // scrolling what is under it.
+    #[gpui::test]
+    fn a_long_menu_scrolls_inside_its_height(cx: &mut TestAppContext) {
+        // Arrange: Open a menu with 40 items.
+        let (harness, cx) = open_named(cx);
+        let menu = cx.debug_bounds("menu").unwrap();
+
+        // Assert: The menu is 420px high.
+        assert_eq!(menu.size.height, px(420.0));
+
+        // Act: Scroll over the menu past its end.
+        cx.simulate_event(gpui::ScrollEvent {
+            position: menu.center(),
+            delta: gpui::ScrollDelta::Pixels(point(px(0.0), px(-5000.0))),
+            ..Default::default()
+        });
+        draw(cx);
+
+        // Assert: The last item is inside the menu, and nothing under it scrolled.
+        let last = cx.debug_bounds("menu-item:item 39").unwrap();
+        assert!(last.bottom() <= menu.bottom(), "{last:?}");
+        assert_eq!(harness.read_with(cx, |harness, _| harness.scrolls), 0);
+
+        // Act: Click the last item.
+        click(cx, "menu-item:item 39");
+
+        // Assert: Its value is chosen.
+        assert_eq!(harness.read_with(cx, |h, _| h.chosen.clone()), [39]);
+    }
+
+    // Summary: Moving the highlight with the keys scrolls it into view.
+    #[gpui::test]
+    fn the_highlight_stays_in_view(cx: &mut TestAppContext) {
+        // Arrange: Open a menu with 40 items.
+        let (_harness, cx) = open_named(cx);
+        let menu = cx.debug_bounds("menu").unwrap();
+
+        // Act: Press up, which highlights the last item.
+        keys(cx, "up");
+
+        // Assert: The last item is inside the menu.
+        let last = cx.debug_bounds("menu-item:item 39").unwrap();
+        assert!(last.bottom() <= menu.bottom(), "{last:?}");
     }
 }

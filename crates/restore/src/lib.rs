@@ -106,6 +106,15 @@ pub enum Tab {
     SidePreview {
         path: PathBuf,
     },
+    /// The architecture diagram of the folder of the window.
+    Architecture {
+        /// The shown diagram. The diagram that names no environment is the empty string, and
+        /// `None` is the diagram with the most components.
+        environment: Option<String>,
+        /// The shown directory, relative to the folder and empty for the folder itself. `None`
+        /// is every directory.
+        directory: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -372,6 +381,78 @@ mod tests {
                     "preview_top_line": 0.0
                 }}
             ])
+        );
+    }
+
+    // Summary: A diagram tab reads back equal, and the file has the documented shape.
+    #[test]
+    fn a_session_with_a_diagram_reads_back_equal() {
+        // Arrange: A pane with a diagram of an environment and directory, and one of the defaults.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        let session = Session {
+            windows: vec![Window {
+                folder: Some("/p".into()),
+                bounds: None,
+                root: Node::Pane(Pane {
+                    tabs: vec![
+                        Tab::Architecture {
+                            environment: Some("dev".into()),
+                            directory: Some("data".into()),
+                        },
+                        Tab::Architecture {
+                            environment: None,
+                            directory: None,
+                        },
+                    ],
+                    active: 0,
+                }),
+                focused: 0,
+            }],
+        };
+
+        // Act: Write it, then read it.
+        write(&path, &session).unwrap();
+        let read_back = read(&path).unwrap();
+
+        // Assert: Both are equal, and the tabs have the documented keys.
+        assert_eq!(read_back, session);
+        let value: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            value["windows"][0]["root"]["pane"]["tabs"],
+            serde_json::json!([
+                {"architecture": {"environment": "dev", "directory": "data"}},
+                {"architecture": {"environment": null, "directory": null}}
+            ])
+        );
+    }
+
+    // Summary: A session written without any diagram tab reads as before.
+    #[test]
+    fn a_session_without_diagrams_still_reads() {
+        // Arrange: The text of a session with a terminal and a side preview.
+        let text = r#"{"version": 1, "windows": [{"folder": "/p", "bounds": null, "focused": 0,
+            "root": {"pane": {"active": 1, "tabs": [
+                {"terminal": {"cwd": "/p"}},
+                {"side_preview": {"path": "/p/README.md"}}
+            ]}}}]}"#;
+
+        // Act: Parse it.
+        let session = parse(text).unwrap();
+
+        // Assert: The tabs are read.
+        assert_eq!(
+            session.windows[0].root,
+            Node::Pane(Pane {
+                tabs: vec![
+                    Tab::Terminal { cwd: "/p".into() },
+                    Tab::SidePreview {
+                        path: "/p/README.md".into()
+                    },
+                ],
+                active: 1,
+            })
         );
     }
 

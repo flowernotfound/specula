@@ -1,0 +1,662 @@
+//! Tests of the view in a window.
+
+use std::path::Path;
+use std::sync::mpsc;
+
+use gpui::{
+    Entity, Modifiers, ScrollDelta, TestAppContext, TouchPhase, VisualTestContext, point, size,
+};
+use ui::settings::Language;
+use ui::test_support::{advance, assert_eventually, draw, install_defaults, project as tree};
+
+use super::*;
+
+const SHOP: &str = r#"
+resource "aws_dynamodb_table" "orders" {}
+resource "aws_sqs_queue" "jobs" {}
+resource "aws_s3_bucket" "assets" {}
+resource "aws_iam_role" "worker" {}
+resource "aws_iam_role_policy" "worker" {
+  role = aws_iam_role.worker.id
+  policy = jsonencode({
+    Statement = [{ Action = ["dynamodb:PutItem"], Resource = aws_dynamodb_table.orders.arn }]
+  })
+}
+resource "aws_lambda_function" "worker" {
+  role = aws_iam_role.worker.arn
+  environment {
+    variables = { QUEUE = aws_sqs_queue.jobs.url }
+  }
+}
+"#;
+
+const QUEUE: &str = r#"resource "aws_sqs_queue" "mail" {}"#;
+
+fn open<'a>(
+    cx: &'a mut TestAppContext,
+    folder: &Path,
+    selection: Selection,
+) -> (Entity<ArchitectureView>, &'a mut VisualTestContext) {
+    let folder = folder.to_path_buf();
+    prepare(cx);
+    let (view, cx) = cx.add_window_view(|_, cx| ArchitectureView::new(folder, selection, cx));
+    wait(&view, cx);
+    (view, cx)
+}
+
+fn prepare(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    cx.update(install_defaults);
+    cx.update(ui::context_menu::bind_keys);
+    cx.update(bind_keys);
+}
+
+fn wait(view: &Entity<ArchitectureView>, cx: &mut VisualTestContext) {
+    assert_eventually(cx, "the analysis and the layout end", |cx| {
+        draw(cx);
+        view.read_with(cx, |view, _| !view.is_loading())
+    });
+    draw(cx);
+}
+
+fn drawn(cx: &mut VisualTestContext, selector: String) -> Option<Bounds<Pixels>> {
+    cx.debug_bounds(Box::leak(selector.into_boxed_str()))
+}
+
+fn component(cx: &mut VisualTestContext, id: &str, state: &str) -> Option<Bounds<Pixels>> {
+    drawn(cx, format!("component:{id}:{state}"))
+}
+
+fn states(cx: &mut VisualTestContext) -> Vec<&'static str> {
+    [
+        "aws_dynamodb_table.orders",
+        "aws_lambda_function.worker",
+        "aws_s3_bucket.assets",
+        "aws_sqs_queue.jobs",
+    ]
+    .into_iter()
+    .map(|address| {
+        ["selected", "plain", "dimmed"]
+            .into_iter()
+            .find(|state| component(cx, &format!(".:{address}"), state).is_some())
+            .expect("drawn")
+    })
+    .collect()
+}
+
+fn click(cx: &mut VisualTestContext, position: gpui::Point<Pixels>) {
+    cx.simulate_click(position, Modifiers::default());
+    draw(cx);
+}
+
+fn click_on(cx: &mut VisualTestContext, selector: &str) {
+    let bounds = drawn(cx, selector.to_string()).expect(selector);
+    click(cx, bounds.center());
+}
+
+fn drag(cx: &mut VisualTestContext, from: gpui::Point<Pixels>, by: f32) {
+    let to = from + point(px(by), px(0.0));
+    cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+    draw(cx);
+}
+
+fn names(view: &Entity<ArchitectureView>, cx: &mut VisualTestContext) -> Vec<String> {
+    view.read_with(cx, |view, _| view.component_names())
+}
+
+fn zoom(view: &Entity<ArchitectureView>, cx: &mut VisualTestContext) -> f32 {
+    view.read_with(cx, |view, _| view.zoom()).expect("drawn")
+}
+
+// Summary: A view reads nothing until it is drawn.
+#[gpui::test]
+fn loading_starts_at_the_first_draw(cx: &mut TestAppContext) {
+    struct Hidden {
+        view: Entity<ArchitectureView>,
+        visible: bool,
+    }
+    impl Render for Hidden {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .children(self.visible.then(|| self.view.clone()))
+        }
+    }
+
+    // Arrange: A window that holds the view without showing it.
+    let (_dir, root) = tree(&[("main.tf", SHOP)]);
+    prepare(cx);
+    let (hidden, cx) = cx.add_window_view(|_, cx| Hidden {
+        view: cx.new(|cx| ArchitectureView::new(root.clone(), Selection::default(), cx)),
+        visible: false,
+    });
+    let view = hidden.read_with(cx, |hidden, _| hidden.view.clone());
+
+    // Act: Draw the window.
+    draw(cx);
+
+    // Assert: Nothing has started.
+    assert!(!view.read_with(cx, |view, _| view.has_started_loading()));
+
+    // Act: Show the view.
+    hidden.update(cx, |hidden, cx| {
+        hidden.visible = true;
+        cx.notify();
+    });
+    wait(&view, cx);
+
+    // Assert: The folder is analyzed.
+    assert_eq!(names(&view, cx).len(), 4);
+}
+
+// Summary: The progress message appears after 200ms of loading and leaves with the result.
+#[gpui::test]
+fn the_progress_message_waits(cx: &mut TestAppContext) {
+    // Arrange: A loader that waits to be released.
+    let (_dir, root) = tree(&[("main.tf", SHOP)]);
+    let (release, released) = mpsc::channel::<()>();
+    prepare(cx);
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        let loader = Box::new(move |folder: &Path| {
+            released.recv().ok();
+            load::analyze_folder(folder)
+        });
+        ArchitectureView::with_loader(root.clone(), Selection::default(), loader, cx)
+    });
+    draw(cx);
+
+    // Act: Let 199ms pass.
+    advance(cx, Duration::from_millis(199));
+    draw(cx);
+
+    // Assert: There is no message.
+    assert!(cx.debug_bounds("architecture-analyzing").is_none());
+
+    // Act: Let 1ms more pass.
+    advance(cx, Duration::from_millis(1));
+    draw(cx);
+
+    // Assert: The message is shown.
+    assert!(cx.debug_bounds("architecture-analyzing").is_some());
+
+    // Act: Release the loader.
+    release.send(()).unwrap();
+    wait(&view, cx);
+
+    // Assert: The diagram replaces the message.
+    assert!(cx.debug_bounds("architecture-analyzing").is_none());
+    assert!(cx.debug_bounds("architecture-diagram").is_some());
+}
+
+// Summary: A folder without sources, without components, and a loader that panics each have
+// their own message.
+#[gpui::test]
+fn each_empty_state_has_its_message(cx: &mut TestAppContext) {
+    const MESSAGES: [&str; 3] = [
+        "architecture-no-sources",
+        "architecture-no-components",
+        "architecture-failed",
+    ];
+    let cases = [
+        ("no sources", "notes.txt", "hello", false, MESSAGES[0]),
+        ("no components", "main.tf", "locals {}", false, MESSAGES[1]),
+        (
+            "only broken files",
+            "main.tf",
+            "resource {{{",
+            false,
+            MESSAGES[1],
+        ),
+        ("panic", "main.tf", SHOP, true, MESSAGES[2]),
+    ];
+    prepare(cx);
+    for (name, file, text, panics, expected) in cases {
+        // Arrange: A folder with one file.
+        let (_dir, root) = tree(&[(file, text)]);
+
+        // Act: Open the view.
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let loader: Loader = if panics {
+                Box::new(|_| panic!("expected by the test"))
+            } else {
+                Box::new(load::analyze_folder)
+            };
+            ArchitectureView::with_loader(root.clone(), Selection::default(), loader, cx)
+        });
+        wait(&view, cx);
+
+        // Assert: Only the message of the case is shown.
+        let shown: Vec<&str> = MESSAGES
+            .into_iter()
+            .filter(|message| cx.debug_bounds(message).is_some())
+            .collect();
+        assert_eq!(shown, [expected], "{name}");
+        cx.update(|window, _| window.remove_window());
+    }
+}
+
+// Summary: The number of files that could not be read is shown, and not when it is zero.
+#[gpui::test]
+fn unreadable_files_are_counted(cx: &mut TestAppContext) {
+    // Arrange: One good file and two broken ones.
+    let (_dir, root) = tree(&[
+        ("main.tf", SHOP),
+        ("a.tf", "resource {{{"),
+        ("b.tf", "resource {{{"),
+    ]);
+
+    // Act: Open the view.
+    let (_view, cx) = open(cx, &root, Selection::default());
+
+    // Assert: The count is two.
+    assert!(cx.debug_bounds("architecture-unreadable:2").is_some());
+}
+
+// Summary: The list of unreadable files ends with the number left out after ten paths.
+#[test]
+fn the_unreadable_list_stops_at_ten() {
+    // Arrange: Twelve paths.
+    let paths: Vec<PathBuf> = (0..12).map(|i| PathBuf::from(format!("{i}.tf"))).collect();
+
+    // Act: Make the list.
+    let list = unreadable_list(&paths, texts::texts_for(Language::En));
+
+    // Assert: It has ten paths and the rest as a number.
+    let expected = "0.tf\n1.tf\n2.tf\n3.tf\n4.tf\n5.tf\n6.tf\n7.tf\n8.tf\n9.tf\n2 more";
+    assert_eq!(list, expected);
+}
+
+// Summary: The legend is shown only for a diagram that has an IAM only dependency.
+#[gpui::test]
+fn the_legend_follows_the_dependencies(cx: &mut TestAppContext) {
+    let reference_only = r#"resource "aws_sqs_queue" "jobs" {}
+resource "aws_lambda_function" "worker" {
+  environment {
+    variables = { QUEUE = aws_sqs_queue.jobs.url }
+  }
+}"#;
+    for (text, expected) in [(SHOP, true), (reference_only, false)] {
+        // Arrange: A folder with the file of the case.
+        let (_dir, root) = tree(&[("main.tf", text)]);
+
+        // Act: Open the view.
+        let (_view, cx) = open(cx, &root, Selection::default());
+
+        // Assert: The legend is shown as the case says.
+        assert_eq!(
+            cx.debug_bounds("architecture-legend").is_some(),
+            expected,
+            "{expected}"
+        );
+        cx.update(|window, _| window.remove_window());
+    }
+}
+
+// Summary: A click selects a component and dims what it does not touch, until the background is
+// clicked or Escape is pressed.
+#[gpui::test]
+fn a_click_selects_a_component(cx: &mut TestAppContext) {
+    // Arrange: A function that uses a table and a queue, and a bucket on its own.
+    let (_dir, root) = tree(&[("main.tf", SHOP)]);
+    let (view, cx) = open(cx, &root, Selection::default());
+
+    // Act: Click the queue.
+    click_on(cx, "component:.:aws_sqs_queue.jobs:plain");
+
+    // Assert: The queue and its caller stay, and the others are dimmed.
+    assert_eq!(states(cx), ["dimmed", "plain", "dimmed", "selected"]);
+    let selected = view.read_with(cx, |view, _| view.selected_name());
+    assert_eq!(selected.as_deref(), Some("jobs"));
+
+    // Act: Press Escape.
+    cx.simulate_keystrokes("escape");
+    draw(cx);
+
+    // Assert: Nothing is selected.
+    assert_eq!(states(cx), ["plain", "plain", "plain", "plain"]);
+
+    // Act: Click the function, then the background.
+    click_on(cx, "component:.:aws_lambda_function.worker:plain");
+    assert_eq!(states(cx), ["plain", "selected", "dimmed", "plain"]);
+    let area = cx.debug_bounds("architecture-diagram").unwrap();
+    click(cx, area.origin + point(px(3.0), px(3.0)));
+
+    // Assert: Nothing is selected.
+    assert_eq!(states(cx), ["plain", "plain", "plain", "plain"]);
+}
+
+// Summary: A press that moves 3px or more moves the diagram and keeps the selection.
+#[gpui::test]
+fn a_drag_does_not_select(cx: &mut TestAppContext) {
+    // Arrange: A drawn diagram.
+    let (_dir, root) = tree(&[("main.tf", SHOP)]);
+    let (_view, cx) = open(cx, &root, Selection::default());
+    let queue = "component:.:aws_sqs_queue.jobs:plain";
+    let start = drawn(cx, queue.to_string()).unwrap();
+
+    // Act: Drag the queue by 3px.
+    drag(cx, start.center(), 3.0);
+
+    // Assert: Nothing is selected, and the diagram moved with the pointer.
+    assert_eq!(states(cx), ["plain", "plain", "plain", "plain"]);
+    let after = drawn(cx, queue.to_string()).unwrap();
+    assert_eq!(after.origin.x - start.origin.x, px(3.0));
+
+    // Act: Press the queue and move by 2px.
+    drag(cx, after.center(), 2.0);
+
+    // Assert: It is a click.
+    assert_eq!(states(cx), ["dimmed", "plain", "dimmed", "selected"]);
+
+    // Act: Drag the background.
+    let area = cx.debug_bounds("architecture-diagram").unwrap();
+    drag(cx, area.origin + point(px(3.0), px(3.0)), 10.0);
+
+    // Assert: The selection stays.
+    assert_eq!(states(cx), ["dimmed", "plain", "dimmed", "selected"]);
+}
+
+// Summary: A pinch and a scroll with Cmd keep the point under the pointer, within 0.1 to 2.0.
+#[gpui::test]
+fn zooming_keeps_the_point_under_the_pointer(cx: &mut TestAppContext) {
+    // Arrange: A drawn diagram and the pointer on the center of the queue.
+    let (_dir, root) = tree(&[("main.tf", SHOP)]);
+    let (view, cx) = open(cx, &root, Selection::default());
+    let queue = "component:.:aws_sqs_queue.jobs:plain";
+    let before = drawn(cx, queue.to_string()).unwrap();
+    let pointer = before.center();
+    assert_eq!(zoom(&view, cx), 1.0);
+    let assert_centered = |cx: &mut VisualTestContext, width: f32| {
+        let after = drawn(cx, queue.to_string()).unwrap();
+        let moved = after.center() - pointer;
+        assert!(f32::from(moved.x).abs() < 1.0, "{after:?}");
+        assert!(f32::from(moved.y).abs() < 1.0, "{after:?}");
+        let ratio = f32::from(after.size.width) / f32::from(before.size.width);
+        assert!((ratio - width).abs() < 0.02, "{ratio}");
+    };
+
+    // Act: Pinch out by a half.
+    cx.simulate_event(PinchEvent {
+        position: pointer,
+        delta: 0.5,
+        modifiers: Modifiers::default(),
+        phase: TouchPhase::Moved,
+    });
+    draw(cx);
+
+    // Assert: The zoom is 1.5 about the pointer.
+    assert_eq!(zoom(&view, cx), 1.5);
+    assert_centered(cx, 1.5);
+
+    // Act: Scroll up with Cmd far beyond the limit.
+    let scroll = |cx: &mut VisualTestContext, y: f32, modifiers: Modifiers| {
+        cx.simulate_event(ScrollEvent {
+            position: pointer,
+            delta: ScrollDelta::Pixels(point(px(0.0), px(y))),
+            modifiers,
+            ..Default::default()
+        });
+        draw(cx);
+    };
+    scroll(cx, 2000.0, Modifiers::command());
+
+    // Assert: The zoom stops at 2.0 about the pointer.
+    assert_eq!(zoom(&view, cx), 2.0);
+    assert_centered(cx, 2.0);
+
+    // Act: Scroll down with Cmd far beyond the limit.
+    scroll(cx, -20_000.0, Modifiers::command());
+
+    // Assert: The zoom stops at 0.1.
+    assert_eq!(zoom(&view, cx), 0.1);
+}
+
+// Summary: A scroll without Cmd moves the diagram and stops with a part of it in view.
+#[gpui::test]
+fn a_scroll_moves_the_diagram(cx: &mut TestAppContext) {
+    // Arrange: A drawn diagram.
+    let (_dir, root) = tree(&[("main.tf", SHOP)]);
+    let (_view, cx) = open(cx, &root, Selection::default());
+    let queue = "component:.:aws_sqs_queue.jobs:plain";
+    let before = drawn(cx, queue.to_string()).unwrap();
+    let scroll = |cx: &mut VisualTestContext, x: f32| {
+        cx.simulate_event(ScrollEvent {
+            position: before.center(),
+            delta: ScrollDelta::Pixels(point(px(x), px(0.0))),
+            ..Default::default()
+        });
+        draw(cx);
+    };
+
+    // Act: Scroll by 30.
+    scroll(cx, -30.0);
+
+    // Assert: The queue moved by 30.
+    let after = drawn(cx, queue.to_string()).unwrap();
+    assert_eq!(after.origin.x - before.origin.x, px(-30.0));
+
+    // Act: Scroll far to the left.
+    scroll(cx, -100_000.0);
+
+    // Assert: A part of the rightmost component is still inside the area.
+    let area = cx.debug_bounds("architecture-diagram").unwrap();
+    let table = component(cx, ".:aws_dynamodb_table.orders", "plain").expect("drawn");
+    assert!(table.right() > area.left(), "{table:?} {area:?}");
+}
+
+// Summary: The keys and the buttons zoom in steps, show all and go back to the first view.
+#[gpui::test]
+fn keys_and_buttons_zoom(cx: &mut TestAppContext) {
+    // Arrange: A drawn diagram in a window that is narrower than the diagram.
+    let (_dir, root) = tree(&[("main.tf", SHOP)]);
+    let (view, cx) = open(cx, &root, Selection::default());
+    cx.simulate_resize(size(px(200.0), px(600.0)));
+    view.update_in(cx, |view, window, cx| {
+        window.focus(&view.focus_handle, cx);
+    });
+    draw(cx);
+
+    // Act: Press Cmd+0.
+    cx.simulate_keystrokes("cmd-0");
+    draw(cx);
+
+    // Assert: The first view is at 0.6.
+    assert_eq!(zoom(&view, cx), 0.6);
+    assert!(cx.debug_bounds("architecture-zoom:60").is_some());
+
+    // Act: Show all.
+    click_on(cx, "architecture-fit");
+
+    // Assert: The zoom is below 0.6.
+    let all = zoom(&view, cx);
+    assert!(all < 0.6, "{all}");
+
+    // Act: Press Cmd+0, Cmd+= and the button that zooms in.
+    cx.simulate_keystrokes("cmd-0 cmd-=");
+    draw(cx);
+    assert_eq!(zoom(&view, cx), 0.6 * 1.2);
+    click_on(cx, "architecture-zoom-in");
+    assert_eq!(zoom(&view, cx), 0.6 * 1.2 * 1.2);
+
+    // Act: Press Cmd+- and the button that zooms out.
+    cx.simulate_keystrokes("cmd--");
+    draw(cx);
+    click_on(cx, "architecture-zoom-out");
+
+    // Assert: The two steps are undone.
+    assert!((zoom(&view, cx) - 0.6).abs() < 0.001);
+}
+
+// Summary: Components outside the area are not drawn, and small text is left out.
+#[gpui::test]
+fn only_what_can_be_seen_is_drawn(cx: &mut TestAppContext) {
+    // Arrange: A drawn diagram in a narrow window, from the top left.
+    let (_dir, root) = tree(&[("main.tf", SHOP)]);
+    let (view, cx) = open(cx, &root, Selection::default());
+    cx.simulate_resize(size(px(150.0), px(600.0)));
+    view_reset(&view, cx);
+
+    // Assert: The function at the left is drawn, and the table at the right is not.
+    assert!(component(cx, ".:aws_lambda_function.worker", "plain").is_some());
+    assert!(component(cx, ".:aws_dynamodb_table.orders", "plain").is_none());
+    assert!(
+        cx.debug_bounds("component-name:.:aws_lambda_function.worker")
+            .is_some()
+    );
+
+    // Act: Zoom out to the smallest zoom.
+    view.update(cx, |view, cx| {
+        view.zoom_at_center(0.01, cx);
+    });
+    draw(cx);
+
+    // Assert: The names are left out.
+    assert!(
+        cx.debug_bounds("component-name:.:aws_lambda_function.worker")
+            .is_none()
+    );
+}
+
+fn view_reset(view: &Entity<ArchitectureView>, cx: &mut VisualTestContext) {
+    view.update_in(cx, |view, window, cx| {
+        window.focus(&view.focus_handle, cx);
+    });
+    draw(cx);
+    cx.simulate_keystrokes("cmd-0");
+    draw(cx);
+}
+
+fn environments() -> [(&'static str, &'static str); 3] {
+    [
+        ("api/prod/main.tf", SHOP),
+        ("batch/prod/main.tf", QUEUE),
+        ("web/stg/main.tf", QUEUE),
+    ]
+}
+
+// Summary: Choosing a directory and an environment shows their components, and another
+// environment starts with every directory.
+#[gpui::test]
+fn the_pickers_switch_the_diagram(cx: &mut TestAppContext) {
+    // Arrange: Two directories of one environment and one of another.
+    let (_dir, root) = tree(&environments());
+    let (view, cx) = open(cx, &root, Selection::default());
+    assert_eq!(names(&view, cx).len(), 5);
+
+    // Act: Choose the batch directory.
+    click_on(cx, "architecture-directory");
+    click_on(cx, "architecture-directories-item:batch/prod (1)");
+    wait(&view, cx);
+
+    // Assert: Only its queue is shown.
+    assert_eq!(names(&view, cx), ["mail"]);
+    assert_eq!(
+        view.read_with(cx, |view, _| view.selection()),
+        Selection {
+            environment: Some("prod".to_string()),
+            directory: Some(PathBuf::from("batch/prod")),
+        }
+    );
+
+    // Act: Choose the other environment, then the first one again.
+    click_on(cx, "architecture-environment");
+    click_on(cx, "architecture-environments-item:stg");
+    wait(&view, cx);
+    assert_eq!(names(&view, cx), ["mail"]);
+    click_on(cx, "architecture-environment");
+    click_on(cx, "architecture-environments-item:prod");
+    wait(&view, cx);
+
+    // Assert: Every directory is shown.
+    assert_eq!(names(&view, cx).len(), 5);
+    assert_eq!(view.read_with(cx, |v, _| v.selection()).directory, None);
+}
+
+// Summary: A saved environment and directory come back, and ones that are gone give the first
+// diagram and every directory.
+#[gpui::test]
+fn a_saved_selection_is_restored(cx: &mut TestAppContext) {
+    let selection = |environment: &str, directory: Option<&str>| Selection {
+        environment: Some(environment.to_string()),
+        directory: directory.map(PathBuf::from),
+    };
+    let cases = [
+        (
+            "both are there",
+            selection("prod", Some("batch/prod")),
+            selection("prod", Some("batch/prod")),
+        ),
+        (
+            "the other environment",
+            selection("stg", None),
+            selection("stg", None),
+        ),
+        (
+            "the directory is gone",
+            selection("stg", Some("gone")),
+            selection("stg", None),
+        ),
+        (
+            "the environment is gone",
+            selection("qa", Some("batch/prod")),
+            selection("prod", None),
+        ),
+    ];
+    let (_dir, root) = tree(&environments());
+    for (name, saved, expected) in cases {
+        // Act: Open the view with the saved selection.
+        let (view, cx) = open(cx, &root, saved);
+
+        // Assert: The selection is that of the case.
+        assert_eq!(
+            view.read_with(cx, |view, _| view.selection()),
+            expected,
+            "{name}"
+        );
+        cx.update(|window, _| window.remove_window());
+    }
+}
+
+// Summary: The diagram whose path names no environment is saved as the empty string.
+#[gpui::test]
+fn the_unnamed_environment_is_restored(cx: &mut TestAppContext) {
+    // Arrange: A named environment with more components than the unnamed one.
+    let (_dir, root) = tree(&[("app/prod/main.tf", SHOP), ("shared/main.tf", QUEUE)]);
+    let saved = Selection {
+        environment: Some(String::new()),
+        directory: None,
+    };
+
+    // Act: Open the view with the unnamed environment.
+    let (view, cx) = open(cx, &root, saved.clone());
+
+    // Assert: Its queue is shown.
+    assert_eq!(names(&view, cx), ["mail"]);
+    assert_eq!(view.read_with(cx, |view, _| view.selection()), saved);
+}
+
+// Summary: A component whose name is cut short shows the whole of it in a tooltip, and a short
+// one has no tooltip.
+#[gpui::test]
+fn a_long_name_has_a_tooltip(cx: &mut TestAppContext) {
+    // Arrange: A queue with a name of 80 characters and one with a short name.
+    let long = "q".repeat(80);
+    let text = format!(
+        "resource \"aws_sqs_queue\" \"{long}\" {{}}\nresource \"aws_sqs_queue\" \"mail\" {{}}"
+    );
+    let (_dir, root) = tree(&[("main.tf", &text)]);
+    let (_view, cx) = open(cx, &root, Selection::default());
+    let hover = |cx: &mut VisualTestContext, name: &str| {
+        let bounds = component(cx, &format!(".:aws_sqs_queue.{name}"), "plain").expect("drawn");
+        cx.simulate_mouse_move(bounds.center(), None, Modifiers::default());
+        advance(cx, Duration::from_secs(1));
+        draw(cx);
+        drawn(cx, format!("text-tooltip-{name}\nAmazon SQS")).is_some()
+    };
+
+    // Act & Assert: Only the long name shows a tooltip.
+    assert!(!hover(cx, "mail"));
+    assert!(hover(cx, &long));
+}

@@ -14,8 +14,9 @@ use ui::shared_actions::{Copy, Cut, FindInFile, FindNext, FindPrevious, Paste, S
 use ui::{context_menu, find_bar, notice, shared_actions, text_input};
 use workspace::{
     CloseTab, CloseWindow, DEFAULT_TITLE, FocusFileTree, FocusSearch, Minimize, NewTab, NextTab,
-    OpenPreviewToSide, OpenSettings, PreviousTab, RestartToUpdate, RunningProcess, SplitDown,
-    SplitRight, ToggleFileFinder, TogglePreview, ToggleSidebar, Workspace, Zoom,
+    OpenArchitecture, OpenPreviewToSide, OpenSettings, PreviousTab, RestartToUpdate,
+    RunningProcess, SplitDown, SplitRight, ToggleFileFinder, TogglePreview, ToggleSidebar,
+    Workspace, Zoom,
 };
 
 actions!(
@@ -54,6 +55,7 @@ pub fn register(cx: &mut App) {
     find_bar::bind_keys(cx);
     file_view::bind_keys(cx);
     markdown_view::bind_keys(cx);
+    architecture_view::bind_keys(cx);
     cx.bind_keys([
         KeyBinding::new("cmd-h", Hide, None),
         KeyBinding::new("cmd-alt-h", HideOthers, None),
@@ -206,6 +208,8 @@ fn menus(current_theme: ThemeName, language: Language) -> Vec<Menu> {
             MenuItem::action(texts.search, FocusSearch),
             MenuItem::action(texts.toggle_preview, TogglePreview),
             MenuItem::action(texts.open_preview_to_side, OpenPreviewToSide),
+            MenuItem::separator(),
+            MenuItem::action(texts.open_architecture, OpenArchitecture),
             MenuItem::separator(),
             MenuItem::action(texts.open_file, ToggleFileFinder),
             MenuItem::separator(),
@@ -376,6 +380,7 @@ mod tests {
                         "Search",
                         "Toggle Preview and Source",
                         "Open Preview to the Side",
+                        "Architecture Diagram",
                         "Open File…",
                     ])
                 ),
@@ -443,6 +448,7 @@ mod tests {
                         "検索",
                         "プレビューとソースを切り替える",
                         "プレビューを横に開く",
+                        "システム構成図",
                         "ファイルを開く…",
                     ])
                 ),
@@ -715,6 +721,29 @@ mod tests {
         // Assert: Only Cmd+Q is bound, and the handler is registered.
         assert_eq!(keystrokes, [("q".to_owned(), true)]);
         assert!(available);
+    }
+
+    // Summary: The View menu holds the diagram item between separators, and it sends the action
+    // that opens the diagram.
+    #[test]
+    fn view_menu_opens_the_diagram() {
+        // Act: Build the menu.
+        let menus = menus(ThemeName::Dusk, Language::En);
+
+        // Assert: The item follows the preview items and a separator, and holds the action.
+        let items = &menus[3].items;
+        let index = items
+            .iter()
+            .position(|item| {
+                matches!(item, MenuItem::Action { name, .. } if name == "Architecture Diagram")
+            })
+            .unwrap();
+        assert!(matches!(items[index - 1], MenuItem::Separator));
+        assert!(matches!(items[index + 1], MenuItem::Separator));
+        let MenuItem::Action { action, .. } = &items[index] else {
+            panic!("not an action");
+        };
+        assert!(action.partial_eq(&OpenArchitecture));
     }
 
     // Summary: The About action shows a dialog.

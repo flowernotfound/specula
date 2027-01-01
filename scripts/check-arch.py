@@ -50,6 +50,7 @@ LAYERS = {
     "terminal_view": VIEW,
     "file_view": VIEW,
     "markdown_view": VIEW,
+    "architecture_view": VIEW,
     "sidebar": VIEW,
     "workspace": WINDOW,
     "app": APP,

@@ -41,6 +41,7 @@ pub struct Texts {
     pub sidebar_tooltip: fn(&str, &str) -> String,
 
     pub failed_tab_title: &'static str,
+    pub architecture_tab_title: &'static str,
     /// Takes the name of the file.
     pub side_preview_title: fn(&str) -> String,
     /// Takes the detail.
@@ -143,6 +144,7 @@ pub(crate) const EN: Texts = Texts {
     sidebar_tooltip: |label, shortcut| format!("{label} ({shortcut})"),
 
     failed_tab_title: "Failed to Start",
+    architecture_tab_title: "Architecture Diagram",
     side_preview_title: |name| format!("Preview: {name}"),
     screen_reader_failure: |detail| format!("Couldn't prepare to read the screen: {detail}"),
     command_failure: |detail| format!("Couldn't start the command: {detail}"),
@@ -198,6 +200,7 @@ pub(crate) const JA: Texts = Texts {
     sidebar_tooltip: |label, shortcut| format!("{label}（{shortcut}）"),
 
     failed_tab_title: "起動に失敗",
+    architecture_tab_title: "システム構成図",
     side_preview_title: |name| format!("プレビュー: {name}"),
     screen_reader_failure: |detail| format!("画面の読み出しを用意できませんでした: {detail}"),
     command_failure: |detail| format!("コマンドを起動できませんでした: {detail}"),

@@ -178,7 +178,7 @@ fn tab_count(node: &restore::Node) -> usize {
 fn drop_missing_files(node: &mut restore::Node) {
     match node {
         restore::Node::Pane(pane) => pane.retain_tabs(|tab| match tab {
-            restore::Tab::Terminal { .. } => true,
+            restore::Tab::Terminal { .. } | restore::Tab::Architecture { .. } => true,
             restore::Tab::File(file) => file.path.is_file(),
             restore::Tab::SidePreview { path } => path.is_file(),
         }),
@@ -193,9 +193,9 @@ fn drop_tabs_beyond(node: &mut restore::Node, room: &mut Room) -> bool {
             pane.retain_tabs(|tab| {
                 let left = match tab {
                     restore::Tab::Terminal { .. } => &mut room.terminals,
-                    restore::Tab::File(_) | restore::Tab::SidePreview { .. } => {
-                        &mut room.file_tabs_and_side_previews
-                    }
+                    restore::Tab::File(_)
+                    | restore::Tab::SidePreview { .. }
+                    | restore::Tab::Architecture { .. } => &mut room.file_tabs_and_side_previews,
                 };
                 let fits = *left > 0;
                 if fits {
@@ -1625,6 +1625,205 @@ mod tests {
             "{:?}",
             warnings()
         );
+    }
+
+    fn diagram(environment: Option<&str>, directory: Option<&str>) -> Tab {
+        Tab::Architecture {
+            environment: environment.map(str::to_owned),
+            directory: directory.map(PathBuf::from),
+        }
+    }
+
+    fn diagram_window(folder: &Path, tabs: Vec<Tab>, active: usize) -> Window {
+        Window {
+            folder: Some(folder.to_path_buf()),
+            bounds: None,
+            root: pane(tabs, active),
+            focused: 0,
+        }
+    }
+
+    fn component_names(cx: &mut TestAppContext) -> Vec<String> {
+        let view = architecture_views(cx)[0].clone();
+        cx.update(|cx| view.read(cx).component_names())
+    }
+
+    fn click_on(cx: &mut TestAppContext, selector: &'static str) {
+        let center = debug_bounds_of(cx, selector).center();
+        click(cx, f32::from(center.x), f32::from(center.y), 1);
+    }
+
+    // Summary: The environment and the directory chosen in the diagram are written at quit.
+    #[gpui::test]
+    fn quit_writes_the_chosen_environment_and_directory(cx: &mut TestAppContext) {
+        // Arrange: A diagram of a folder with two environments, opened and zoomed by its keys.
+        let fixture = setup_with_script(cx, ECHO_SCRIPT);
+        let (_dir, root) = architecture_project();
+        launch(cx, Some(Target::Folder(root.clone())), true);
+        activate_first_window(cx);
+        type_keys(cx, "cmd-shift-a");
+        wait_for_diagrams(cx);
+        let view = architecture_views(cx)[0].clone();
+        let initial = cx.update(|cx| view.read(cx).zoom()).unwrap();
+        type_keys(cx, "cmd--");
+        assert!(cx.update(|cx| view.read(cx).zoom()).unwrap() < initial);
+
+        // Act: Choose `dev` and then one of its directories, and quit.
+        click_on(cx, "architecture-environment");
+        click_on(cx, "architecture-environments-item:dev");
+        wait_for_diagrams(cx);
+        click_on(cx, "architecture-directory");
+        click_on(cx, "architecture-directories-item:data/envs/dev (1)");
+        wait_for_diagrams(cx);
+        cx.update(request_quit);
+        cx.run_until_parked();
+
+        // Assert: The diagram tab is saved with both.
+        let saved = restore::read(&session_file_of(&fixture)).unwrap();
+        assert_eq!(
+            tabs_of(&saved.windows[0].root),
+            vec![(
+                vec![terminal(&root), diagram(Some("dev"), Some("data/envs/dev"))],
+                1
+            )]
+        );
+    }
+
+    // Summary: A launch brings the diagram tab back showing the saved environment and directory.
+    #[gpui::test]
+    fn launch_restores_the_diagram(cx: &mut TestAppContext) {
+        // Arrange: A saved diagram of a directory that is not in the default environment.
+        let fixture = setup_with_script(cx, ECHO_SCRIPT);
+        let (_dir, root) = architecture_project();
+        let windows = vec![diagram_window(
+            &root,
+            vec![diagram(Some("dev"), Some("data/envs/dev"))],
+            0,
+        )];
+        put(&fixture, windows.clone());
+
+        // Act: Launch, and wait for the diagram.
+        launch(cx, None, true);
+        activate_first_window(cx);
+        wait_for_diagrams(cx);
+
+        // Assert: The tab shows that directory, and the layout is as saved.
+        assert_eq!(component_names(cx), ["orders"]);
+        assert_eq!(layout(cx), windows);
+    }
+
+    // Summary: A saved environment and directory that are gone become the default diagram with
+    // every directory.
+    #[gpui::test]
+    fn launch_replaces_a_gone_environment_with_the_default(cx: &mut TestAppContext) {
+        // Arrange: A saved diagram of an environment that the folder does not have.
+        let fixture = setup_with_script(cx, ECHO_SCRIPT);
+        let (_dir, root) = architecture_project();
+        put(
+            &fixture,
+            vec![diagram_window(
+                &root,
+                vec![diagram(Some("gone"), Some("data/envs/dev"))],
+                0,
+            )],
+        );
+
+        // Act: Launch, and wait for the diagram.
+        launch(cx, None, true);
+        activate_first_window(cx);
+        wait_for_diagrams(cx);
+
+        // Assert: The diagram with the most components is shown with every directory.
+        assert_eq!(component_names(cx).len(), 3);
+        assert_eq!(
+            layout(cx),
+            vec![diagram_window(&root, vec![diagram(Some("prod"), None)], 0)]
+        );
+    }
+
+    // Summary: A restored diagram behind another tab is not analyzed until it is selected, and
+    // keeps its saved selection until then.
+    #[gpui::test]
+    fn a_restored_diagram_behind_a_tab_waits(cx: &mut TestAppContext) {
+        // Arrange: A saved pane whose selected tab is a terminal, with a diagram behind it.
+        let fixture = setup_with_script(cx, ECHO_SCRIPT);
+        let (_dir, root) = architecture_project();
+        let windows = vec![diagram_window(
+            &root,
+            vec![diagram(Some("dev"), None), terminal(&root)],
+            1,
+        )];
+        put(&fixture, windows.clone());
+
+        // Act: Launch, and draw the window.
+        launch(cx, None, true);
+        activate_first_window(cx);
+        draw_frame(cx);
+
+        // Assert: The diagram has not started, and the layout is as saved.
+        let view = architecture_views(cx)[0].clone();
+        assert!(!cx.update(|cx| view.read(cx).has_started_loading()));
+        assert_eq!(layout(cx), windows);
+
+        // Act: Select the diagram.
+        dispatch(cx, SelectTab(0));
+        wait_for_diagrams(cx);
+
+        // Assert: It is analyzed.
+        assert_eq!(component_names(cx).len(), 2);
+    }
+
+    // Summary: A saved diagram of a window without a folder does not come back.
+    #[gpui::test]
+    fn launch_leaves_out_the_diagram_of_a_window_without_a_folder(cx: &mut TestAppContext) {
+        // Arrange: A saved window without a folder that holds a terminal and a diagram.
+        let fixture = setup_with_script(cx, ECHO_SCRIPT);
+        let (_dir, cwd) = folder("proj");
+        let window = |tabs| Window {
+            folder: None,
+            bounds: None,
+            root: pane(tabs, 0),
+            focused: 0,
+        };
+        put(
+            &fixture,
+            vec![window(vec![terminal(&cwd), diagram(None, None)])],
+        );
+
+        // Act: Launch.
+        launch(cx, None, true);
+        activate_first_window(cx);
+
+        // Assert: Only the terminal is back.
+        assert!(architecture_views(cx).is_empty());
+        assert_eq!(layout(cx), vec![window(vec![terminal(&cwd)])]);
+    }
+
+    // Summary: Diagram tabs count toward the limit of file tabs, not toward the limit of
+    // terminals.
+    #[test]
+    fn a_diagram_counts_with_the_file_tabs() {
+        // Arrange: A diagram, a file tab and a terminal, with room for one file tab and for one
+        // terminal.
+        let first_terminal = terminal(Path::new("/p"));
+        let mut node = pane(
+            vec![
+                diagram(None, None),
+                file(file_tab(Path::new("/p/a.rs"))),
+                first_terminal.clone(),
+            ],
+            0,
+        );
+        let mut room = Room {
+            terminals: 1,
+            file_tabs_and_side_previews: 1,
+        };
+
+        // Act: Drop the tabs beyond the room.
+        drop_tabs_beyond(&mut node, &mut room);
+
+        // Assert: The diagram took the room of the file tab.
+        assert_eq!(node, pane(vec![diagram(None, None), first_terminal], 0));
     }
 
     // Summary: When the limit drops tabs before the selected one, the selection stays on the same

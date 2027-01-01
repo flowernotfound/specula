@@ -16,6 +16,7 @@ use tempfile::TempDir;
 use watch::Changes;
 
 use crate::pane_tree::{PaneId, Rect};
+use architecture_view::ArchitectureView;
 use file_view::FileView;
 use markdown_view::MarkdownView;
 use project::Position;
@@ -155,6 +156,7 @@ fn bind_view_keys(cx: &mut App) {
     ui::find_bar::bind_keys(cx);
     file_view::bind_keys(cx);
     markdown_view::bind_keys(cx);
+    architecture_view::bind_keys(cx);
 }
 
 pub fn folder(name: &str) -> (TempDir, PathBuf) {
@@ -736,6 +738,53 @@ pub fn side_preview_views(cx: &mut TestAppContext) -> Vec<Entity<MarkdownView>> 
             })
             .collect()
     })
+}
+
+/// A folder with two environments: `prod` has three queues, and `dev` has the queue `mail` and
+/// the table `orders`, each in its own directory.
+pub fn architecture_project() -> (TempDir, PathBuf) {
+    ui::test_support::project(&[
+        (
+            "app/envs/prod/main.tf",
+            "resource \"aws_sqs_queue\" \"jobs\" {}\n\
+             resource \"aws_sqs_queue\" \"events\" {}\n\
+             resource \"aws_sqs_queue\" \"dead\" {}\n",
+        ),
+        (
+            "app/envs/dev/main.tf",
+            "resource \"aws_sqs_queue\" \"mail\" {}\n",
+        ),
+        (
+            "data/envs/dev/main.tf",
+            "resource \"aws_dynamodb_table\" \"orders\" {}\n",
+        ),
+    ])
+}
+
+/// The diagrams of the first window, pane by pane from the left.
+pub fn architecture_views(cx: &mut TestAppContext) -> Vec<Entity<ArchitectureView>> {
+    with_workspace(cx, |workspace, _, _| {
+        workspace
+            .panes
+            .leaves()
+            .into_iter()
+            .flat_map(|pane| &workspace.panes[pane].tabs)
+            .filter_map(|tab| match &tab.content {
+                TabContent::Architecture(view) => Some(view.clone()),
+                _ => None,
+            })
+            .collect()
+    })
+}
+
+/// Waits until every diagram of the first window has its result.
+pub fn wait_for_diagrams(cx: &mut TestAppContext) {
+    let views = architecture_views(cx);
+    assert_eventually(cx, "the diagrams are not loaded", |cx| {
+        draw_frame(cx);
+        cx.update(|cx| views.iter().all(|view| !view.read(cx).is_loading()))
+    });
+    draw_frame(cx);
 }
 
 pub fn file_view_has_focus(cx: &mut TestAppContext) -> bool {
