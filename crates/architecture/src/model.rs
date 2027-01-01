@@ -18,14 +18,17 @@ pub struct Architecture {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diagram {
-    /// `None` holds the roots whose path names no environment.
+    /// `None` holds the roots whose path names no environment. A task definition whose path names
+    /// none joins each environment that has its addresses, and is here only when there is none.
     pub environment: Option<String>,
     pub components: Vec<Component>,
     pub dependencies: Vec<Dependency>,
 }
 
 /// The root directory and the resource address, such as
-/// `infra/envs/stg:module.api.aws_lambda_function.this`. The repository root is written as `.`.
+/// `infra/envs/stg:module.api.aws_lambda_function.this`, or the directory and the name of the file
+/// that defines an ECS task, such as `ecs/api:ecspresso.yml`. The repository root is written as `.`.
+/// An ID is unique within a `Diagram`, and can appear in more than one diagram.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ComponentId(String);
 
@@ -56,7 +59,8 @@ pub struct Component {
     pub name: String,
     pub kind: Kind,
     pub service: &'static str,
-    /// The directory in which Terraform runs, empty for the repository root.
+    /// The directory in which Terraform runs, empty for the repository root. For a task definition
+    /// that is analyzed with no Terraform root, the directory of its ID.
     pub root: PathBuf,
     pub location: Location,
 }
@@ -121,6 +125,10 @@ pub enum Problem {
     Syntax { location: Location, message: String },
     /// A module call that is not expanded.
     UnresolvedModule { location: Location, source: String },
+    /// A `task_definition`, `service_definition` or `express_definition` of an ecspresso
+    /// configuration that names no source file. `path` is as written, except that an action that
+    /// writes nothing is spaces.
+    MissingDefinition { location: Location, path: String },
     /// A resource type that is not in the table of types.
     UnsupportedResource {
         resource_type: String,

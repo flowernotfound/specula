@@ -13,6 +13,7 @@ use hcl_edit::expr::Expression;
 use hcl_edit::structure::Body;
 
 use crate::catalog::{self, Class, ModuleClass};
+use crate::ecs;
 use crate::model::{Component, ComponentId, Dependency, Evidence, Kind, Location, Rule};
 use crate::resolve::{
     self, MAX_SITES, Resolver, Scope, Segment, Step, Term, each_attribute, object_key,
@@ -114,13 +115,14 @@ impl<'t, 'a> Graph<'t, 'a> {
     fn resource_type(&self, node: NodeId) -> Option<&'a str> {
         match self.tree.nodes[node].source {
             NodeSource::Resource(resource) => Some(resource.resource_type),
+            NodeSource::Definition(_) => Some("aws_ecs_service"),
             NodeSource::External(..) => None,
         }
     }
 
     fn module_class(&self, node: NodeId) -> Option<ModuleClass> {
         match self.tree.nodes[node].source {
-            NodeSource::Resource(_) => None,
+            NodeSource::Resource(_) | NodeSource::Definition(_) => None,
             NodeSource::External(_, class) => Some(class),
         }
     }
@@ -133,6 +135,7 @@ impl<'t, 'a> Graph<'t, 'a> {
             },
             NodeSource::External(_, ModuleClass::Component(kind, service)) => Some((kind, service)),
             NodeSource::External(..) => None,
+            NodeSource::Definition(_) => Some((ecs::KIND, ecs::SERVICE)),
         }
     }
 
@@ -140,6 +143,15 @@ impl<'t, 'a> Graph<'t, 'a> {
         match self.tree.nodes[node].source {
             NodeSource::Resource(resource) => resource.declared,
             NodeSource::External(call, _) => call.declared,
+            NodeSource::Definition(definition) => Declared {
+                block: definition
+                    .file
+                    .body
+                    .blocks()
+                    .next()
+                    .expect("the generated body holds one block"),
+                file: &definition.file,
+            },
         }
     }
 
@@ -286,6 +298,9 @@ impl<'t, 'a> Graph<'t, 'a> {
                 format!("{}module.{}", instance.prefix, call.name),
                 call.name,
             ),
+            NodeSource::Definition(definition) => {
+                return Some(definition.component(&self.tree.root));
+            }
         };
         let name = [Some(label), instance.name]
             .into_iter()

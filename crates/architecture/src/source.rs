@@ -11,17 +11,56 @@ use crate::model::{Location, Problem, SourceFile};
 pub(crate) struct File {
     path: PathBuf,
     line_starts: Vec<usize>,
-    body: Body,
+    /// For a generated body, where each of its lines comes from.
+    origins: Option<Vec<Location>>,
+    pub(crate) body: Body,
 }
 
 impl File {
+    fn new(
+        path: &Path,
+        text: &str,
+        origins: Option<Vec<Location>>,
+    ) -> Result<Self, hcl_edit::parser::Error> {
+        Ok(Self {
+            path: path.to_path_buf(),
+            line_starts: std::iter::once(0)
+                .chain(text.match_indices('\n').map(|(index, _)| index + 1))
+                .collect(),
+            origins,
+            body: hcl_edit::parser::parse_body(text)?,
+        })
+    }
+
+    /// `text` is HCL that was written from the task definition at `path` and its service
+    /// definition, one origin for each of its lines.
+    pub(crate) fn generated(
+        path: &Path,
+        text: &str,
+        origins: Vec<Location>,
+    ) -> Result<Self, String> {
+        Self::new(path, text, Some(origins)).map_err(|error| error.message().to_string())
+    }
+
     pub(crate) fn location(&self, span: Option<std::ops::Range<usize>>) -> Location {
         let start = span.map_or(0, |span| span.start);
-        Location {
-            path: self.path.clone(),
-            line: self.line_starts.partition_point(|&line| line <= start),
+        let line = self.line_starts.partition_point(|&line| line <= start);
+        let origin = self
+            .origins
+            .as_ref()
+            .and_then(|origins| origins.get(line - 1));
+        match origin {
+            Some(origin) => origin.clone(),
+            None => Location {
+                path: self.path.clone(),
+                line,
+            },
         }
     }
+}
+
+pub(crate) fn is_terraform(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| extension == "tf")
 }
 
 #[derive(Default)]
@@ -34,7 +73,7 @@ impl Sources {
     pub(crate) fn parse(files: &[SourceFile<'_>]) -> Self {
         let ordered: BTreeMap<&Path, &str> = files
             .iter()
-            .filter(|file| crate::is_source(file.path))
+            .filter(|file| crate::is_source(file.path) && is_terraform(file.path))
             .map(|file| (file.path, file.text))
             .collect();
         let mut sources = Self::default();
@@ -42,14 +81,8 @@ impl Sources {
             let text = text.strip_prefix('\u{feff}').unwrap_or(text);
             let directory = path.parent().unwrap_or(Path::new("")).to_path_buf();
             let parsed = sources.directories.entry(directory.clone()).or_default();
-            match hcl_edit::parser::parse_body(text) {
-                Ok(body) => parsed.push(File {
-                    path: path.to_path_buf(),
-                    line_starts: std::iter::once(0)
-                        .chain(text.match_indices('\n').map(|(index, _)| index + 1))
-                        .collect(),
-                    body,
-                }),
+            match File::new(path, text, None) {
+                Ok(file) => parsed.push(file),
                 Err(error) => sources.syntax_errors.push((
                     directory,
                     Problem::Syntax {

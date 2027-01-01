@@ -407,6 +407,164 @@ resource "aws_s3_bucket" "site" {}
     );
 }
 
+// Summary: A load balancer with a routing dependency gains none from its security groups alone.
+#[test]
+fn security_groups_add_only_evidence_to_a_routing_balancer() {
+    // Arrange: A balancer that routes to one of two functions, and one that only receives routing.
+    let main = r#"resource "aws_security_group" "web" {}
+resource "aws_security_group" "app" {
+  ingress {
+    security_groups = [aws_security_group.web.id]
+  }
+}
+resource "aws_lb" "store" {
+  security_groups = [aws_security_group.web.id]
+}
+resource "aws_lb_listener" "store" {
+  load_balancer_arn = aws_lb.store.arn
+  default_action {
+    target_group_arn = aws_lb_target_group.api.arn
+  }
+}
+resource "aws_lb_target_group" "api" {}
+resource "aws_lambda_function" "api" {
+  vpc_config {
+    security_group_ids = [aws_security_group.app.id]
+  }
+}
+resource "aws_lb_target_group_attachment" "api" {
+  target_group_arn = aws_lb_target_group.api.arn
+  target_id        = aws_lambda_function.api.arn
+}
+resource "aws_lambda_function" "batch" {
+  vpc_config {
+    security_group_ids = [aws_security_group.app.id]
+  }
+}
+resource "aws_lb" "internal" {
+  security_groups = [aws_security_group.web.id]
+}
+resource "aws_apigatewayv2_api" "public" {}
+resource "aws_apigatewayv2_integration" "internal" {
+  api_id          = aws_apigatewayv2_api.public.id
+  integration_uri = aws_lb.internal.arn
+}
+"#;
+
+    // Act: Analyze the file.
+    let result = analyze_files(&[("main.tf", main)]);
+
+    // Assert: Only the balancer without targets reaches both functions through the groups.
+    assert_eq!(
+        dependencies(&result),
+        [
+            "aws_apigatewayv2_api.public -> aws_lb.internal | Routing main.tf:37",
+            "aws_lb.internal -> aws_lambda_function.api | SecurityGroup main.tf:4",
+            "aws_lb.internal -> aws_lambda_function.batch | SecurityGroup main.tf:4",
+            "aws_lb.store -> aws_lambda_function.api | SecurityGroup main.tf:4, Routing main.tf:24",
+        ]
+    );
+}
+
+// Summary: A sender that routes to no group member reaches every component that allows it.
+#[test]
+fn allowed_senders_reach_each_group() {
+    let cases: [(&str, &str, &[&str]); 2] = [
+        (
+            "a balancer without targets and two groups",
+            r#"resource "aws_security_group" "web" {}
+resource "aws_security_group" "api" {
+  ingress {
+    security_groups = [aws_security_group.web.id]
+  }
+}
+resource "aws_security_group" "batch" {
+  ingress {
+    security_groups = [aws_security_group.web.id]
+  }
+}
+resource "aws_lb" "store" {
+  security_groups = [aws_security_group.web.id]
+}
+resource "aws_lambda_function" "api" {
+  vpc_config {
+    security_group_ids = [aws_security_group.api.id]
+  }
+}
+resource "aws_lambda_function" "batch" {
+  vpc_config {
+    security_group_ids = [aws_security_group.batch.id]
+  }
+}"#,
+            &[
+                "aws_lb.store -> aws_lambda_function.api | SecurityGroup main.tf:4",
+                "aws_lb.store -> aws_lambda_function.batch | SecurityGroup main.tf:9",
+            ],
+        ),
+        (
+            "an API that routes to another function",
+            r#"module "public" {
+  source             = "terraform-aws-modules/apigateway-v2/aws"
+  security_group_ids = [aws_security_group.web.id]
+}
+resource "aws_apigatewayv2_integration" "api" {
+  api_id          = module.public.api_id
+  integration_uri = aws_lambda_function.api.arn
+}
+resource "aws_lambda_function" "api" {}
+resource "aws_security_group" "web" {}
+resource "aws_security_group" "batch" {
+  ingress {
+    security_groups = [aws_security_group.web.id]
+  }
+}
+resource "aws_lambda_function" "batch" {
+  vpc_config {
+    security_group_ids = [aws_security_group.batch.id]
+  }
+}"#,
+            &[
+                "module.public -> aws_lambda_function.api | Routing main.tf:7",
+                "module.public -> aws_lambda_function.batch | SecurityGroup main.tf:13",
+            ],
+        ),
+    ];
+    for (name, main, expected) in cases {
+        // Act: Analyze the file.
+        let result = analyze_files(&[("main.tf", main)]);
+
+        // Assert: The dependencies are those of the case.
+        assert_eq!(dependencies(&result), expected, "{name}");
+    }
+}
+
+// Summary: A security group that allows itself makes no dependency between its members.
+#[test]
+fn a_group_that_allows_itself_connects_nothing() {
+    // Arrange: A group with a rule from itself, used by two functions.
+    let main = r#"resource "aws_security_group" "app" {}
+resource "aws_vpc_security_group_ingress_rule" "app" {
+  security_group_id            = aws_security_group.app.id
+  referenced_security_group_id = aws_security_group.app.id
+}
+resource "aws_lambda_function" "api" {
+  vpc_config {
+    security_group_ids = [aws_security_group.app.id]
+  }
+}
+resource "aws_lambda_function" "batch" {
+  vpc_config {
+    security_group_ids = [aws_security_group.app.id]
+  }
+}"#;
+
+    // Act: Analyze the file.
+    let result = analyze_files(&[("main.tf", main)]);
+
+    // Assert: There is no dependency.
+    assert_eq!(dependencies(&result), [""; 0]);
+}
+
 // Summary: A rule that names the security group made by an EKS cluster connects the cluster.
 #[test]
 fn security_group_of_an_eks_cluster_stands_for_the_cluster() {
@@ -839,4 +997,96 @@ resource "aws_ecs_service" "b" {
         // Assert: The dependency of the case is the only one.
         assert_eq!(dependencies(&result), [expected], "{name}");
     }
+}
+
+// Summary: A balancer with only a reference dependency still reaches who allows its group.
+#[test]
+fn a_balancer_without_routing_keeps_its_security_group_dependency() {
+    // Arrange: A balancer that names a bucket, whose group a function allows.
+    let main = r#"resource "aws_s3_bucket" "logs" {}
+resource "aws_security_group" "web" {}
+resource "aws_security_group" "app" {
+  ingress {
+    security_groups = [aws_security_group.web.id]
+  }
+}
+resource "aws_lb" "store" {
+  security_groups        = [aws_security_group.web.id]
+  desync_mitigation_mode = aws_s3_bucket.logs.id
+}
+resource "aws_lambda_function" "api" {
+  vpc_config {
+    security_group_ids = [aws_security_group.app.id]
+  }
+}
+"#;
+
+    // Act: Analyze the file.
+    let result = analyze_files(&[("main.tf", main)]);
+
+    // Assert: The balancer depends on the bucket and on the function.
+    assert_eq!(
+        dependencies(&result),
+        [
+            "aws_lb.store -> aws_lambda_function.api | SecurityGroup main.tf:5",
+            "aws_lb.store -> aws_s3_bucket.logs | Reference main.tf:10",
+        ]
+    );
+}
+
+// Summary: The targets of each balancer limit only the dependencies of that balancer.
+#[test]
+fn each_balancer_has_its_own_targets() {
+    // Arrange: Two balancers with one target each, where the second target allows the first balancer.
+    let main = r#"resource "aws_security_group" "web" {}
+resource "aws_security_group" "app" {
+  ingress {
+    security_groups = [aws_security_group.web.id]
+  }
+}
+resource "aws_lb" "a" {
+  security_groups = [aws_security_group.web.id]
+}
+resource "aws_lb" "b" {}
+resource "aws_lb_listener" "a" {
+  load_balancer_arn = aws_lb.a.arn
+  default_action {
+    target_group_arn = aws_lb_target_group.jobs.arn
+  }
+}
+resource "aws_lb_listener" "b" {
+  load_balancer_arn = aws_lb.b.arn
+  default_action {
+    target_group_arn = aws_lb_target_group.api.arn
+  }
+}
+resource "aws_lb_target_group" "jobs" {}
+resource "aws_lb_target_group" "api" {}
+resource "aws_lambda_function" "jobs" {}
+resource "aws_lambda_function" "api" {
+  vpc_config {
+    security_group_ids = [aws_security_group.app.id]
+  }
+}
+resource "aws_lb_target_group_attachment" "jobs" {
+  target_group_arn = aws_lb_target_group.jobs.arn
+  target_id        = aws_lambda_function.jobs.arn
+}
+resource "aws_lb_target_group_attachment" "api" {
+  target_group_arn = aws_lb_target_group.api.arn
+  target_id        = aws_lambda_function.api.arn
+}
+"#;
+
+    // Act: Analyze the file.
+    let result = analyze_files(&[("main.tf", main)]);
+
+    // Assert: Each balancer depends only on its target.
+    assert_eq!(
+        dependencies(&result),
+        [
+            "aws_lb.a -> aws_lambda_function.jobs | Routing main.tf:33",
+            "aws_lb.b -> aws_lambda_function.api | Routing main.tf:37",
+        ]
+    );
 }

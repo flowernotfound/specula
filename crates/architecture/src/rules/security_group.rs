@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap};
 
-use super::{Graph, Search};
+use super::{Graph, Search, routing};
 use crate::catalog::ModuleClass;
 use crate::model::{Kind, Location, Rule};
 use crate::tree::NodeId;
@@ -35,6 +35,7 @@ pub(super) fn find(graph: &mut Graph) {
         }
     }
 
+    let routed = routed_targets(graph);
     for permission in permissions(graph) {
         if permission.sender == permission.receiver {
             continue;
@@ -46,7 +47,14 @@ pub(super) fn find(graph: &mut Graph) {
             continue;
         };
         for &sender in senders {
+            let targets = routed
+                .get(&sender)
+                .filter(|_| routing::is_balancer(graph, sender));
             for &receiver in receivers {
+                // A load balancer sends only to the targets that are registered with it.
+                if targets.is_some_and(|targets| !targets.contains(&receiver)) {
+                    continue;
+                }
                 if !accepts_connections(graph, receiver) {
                     continue;
                 }
@@ -54,6 +62,17 @@ pub(super) fn find(graph: &mut Graph) {
             }
         }
     }
+}
+
+/// The targets of each node that has a `Routing` dependency.
+fn routed_targets(graph: &Graph) -> HashMap<NodeId, BTreeSet<NodeId>> {
+    let mut targets: HashMap<NodeId, BTreeSet<NodeId>> = HashMap::new();
+    for (&(from, to), evidence) in &graph.edges {
+        if evidence.iter().any(|found| found.rule == Rule::Routing) {
+            targets.entry(from).or_default().insert(to);
+        }
+    }
+    targets
 }
 
 /// A schedule or a workflow passes its security groups to the tasks that it starts.
