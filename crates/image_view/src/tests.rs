@@ -9,6 +9,8 @@ use gpui::{
     AppContext as _, Bounds, Entity, Modifiers, MouseButton, PinchEvent, Pixels, RenderImage,
     ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px, size,
 };
+use image::codecs::gif::GifEncoder;
+use image::{Delay, Frame, Rgba, RgbaImage};
 use tempfile::TempDir;
 use ui::test_support::{assert_eventually_in, draw, is_drawn};
 
@@ -900,4 +902,87 @@ fn the_bar_asks_for_a_frame_for_a_new_zoom(cx: &mut TestAppContext) {
 
     // Assert: The bar has the new zoom.
     assert!(is_drawn(cx, "image-view-zoom:25%".to_string()));
+}
+
+// Summary: An image with a side over 16384 pixels is held scaled down to that limit with its
+// aspect ratio, while the bar and the fit use its original size.
+#[gpui::test]
+fn an_oversized_image_is_scaled_down_but_keeps_its_size(cx: &mut TestAppContext) {
+    // Arrange: Images at and over the limit, in an area of 800 by 600.
+    let cases = [
+        ((16384, 2), (16384, 2), 800.0 / 16384.0, "16384 × 2"),
+        ((20000, 2), (16384, 2), 0.04, "20000 × 2"),
+        ((2, 20000), (2, 16384), 0.03, "2 × 20000"),
+        ((20000, 100), (16384, 82), 0.04, "20000 × 100"),
+    ];
+    for ((width, height), held, fit, dimensions) in cases {
+        let (_dir, path) = file("a.png", &png(width, height));
+        cx.update(|cx| cx.clear_key_bindings());
+
+        // Act: Open it.
+        let (view, cx) = open(cx, &path);
+
+        // Assert: The held image is within the limit, and the rest follows the original size.
+        let image = image_of(&view, cx);
+        let size = image.size(0);
+        assert_eq!((size.width.0, size.height.0), held, "{dimensions}");
+        assert_eq!(zoom(&view, cx), fit, "{dimensions}");
+        assert!(
+            is_drawn(cx, format!("image-view-size:{dimensions}")),
+            "{dimensions}"
+        );
+    }
+}
+
+// Summary: Every frame of an oversized animation is scaled down, with its delay kept.
+#[gpui::test]
+fn every_frame_of_an_oversized_animation_is_scaled_down(cx: &mut TestAppContext) {
+    // Arrange: A GIF of two frames, wider than the limit.
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = GifEncoder::new(&mut bytes);
+        for (red, delay) in [(200, 100), (20, 300)] {
+            let buffer = RgbaImage::from_pixel(20000, 2, Rgba([red, 0, 0, 255]));
+            let delay = Delay::from_numer_denom_ms(delay, 1);
+            encoder
+                .encode_frame(Frame::from_parts(buffer, 0, 0, delay))
+                .unwrap();
+        }
+    }
+    let (_dir, path) = file("a.gif", &bytes);
+
+    // Act: Open it.
+    let (view, cx) = open(cx, &path);
+
+    // Assert: Both frames are within the limit and keep their delays and colors.
+    let image = image_of(&view, cx);
+    assert_eq!(image.frame_count(), 2);
+    for (index, delay) in [(0, 100), (1, 300)] {
+        let size = image.size(index);
+        assert_eq!((size.width.0, size.height.0), (16384, 2), "{index}");
+        assert_eq!(image.delay(index).numer_denom_ms(), (delay, 1), "{index}");
+    }
+    assert_ne!(image.as_bytes(0), image.as_bytes(1));
+}
+
+// Summary: A reload with another original size starts the zoom over, even when the scaled-down
+// images are of the same size.
+#[gpui::test]
+fn reload_compares_the_original_sizes(cx: &mut TestAppContext) {
+    // Arrange: Open an oversized image and zoom in.
+    let (_dir, path) = file("a.png", &png(20000, 2));
+    let (view, cx) = open(cx, &path);
+    keys(cx, "cmd-=", 1);
+    let old = image_of(&view, cx);
+
+    // Act: Rewrite the file with another oversized width and reload.
+    fs::write(&path, png(18000, 2)).unwrap();
+    view.update(cx, |view, cx| view.reload(cx));
+    assert_eventually_in(&view, cx, "the new image was not loaded", |view| {
+        view.loaded_image().is_some_and(|image| image.id != old.id)
+    });
+    draw(cx);
+
+    // Assert: The zoom is the fit of the new original size.
+    assert_eq!(zoom(&view, cx), 800.0 / 18000.0);
 }

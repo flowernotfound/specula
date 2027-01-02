@@ -16,12 +16,13 @@ use std::sync::Arc;
 use gpui::{
     App, AvailableSpace, Bounds, Context, DispatchPhase, Entity, FocusHandle, ImageSource,
     InteractiveElement, IntoElement, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, PinchEvent, Pixels, Point, Render, RenderImage, ScrollEvent,
-    SharedString, Size, Styled, Task, Window, actions, canvas, div, img, point, px, size,
+    MouseUpEvent, ObjectFit, ParentElement, PinchEvent, Pixels, Point, Render, RenderImage,
+    ScrollEvent, SharedString, Size, Styled, StyledImage as _, Task, Window, actions, canvas, div,
+    img, point, px, size,
 };
 use ui::theme::Theme;
 
-use crate::load::{LoadError, Loaded, Loading, load_file};
+use crate::load::{LoadError, Loaded, Loading, Picture, load_file};
 use crate::texts::texts;
 use crate::viewport::Viewport;
 
@@ -60,7 +61,7 @@ type Loader = Rc<dyn Fn(PathBuf, &mut App) -> Loading>;
 
 enum State {
     Loading,
-    Loaded(Arc<RenderImage>),
+    Loaded(Picture),
     Failed(Failure),
 }
 
@@ -73,7 +74,7 @@ enum Failure {
 
 #[derive(Clone, Copy)]
 struct Placement {
-    /// The size of the image the viewport was made for.
+    /// The original size of the image the viewport was made for.
     image: Size<f32>,
     viewport: Viewport,
     /// Whether the user zoomed or moved the image. Until then the viewport follows the area.
@@ -95,8 +96,9 @@ pub struct ImageView {
     load_task: Option<Task<()>>,
 }
 
-fn pixel_size(image: &RenderImage) -> Size<f32> {
-    let pixels = image.size(0);
+/// The size that zoom and position work on, whatever size the image is held at.
+fn original_size(picture: &Picture) -> Size<f32> {
+    let pixels = picture.original;
     size(pixels.width.0 as f32, pixels.height.0 as f32)
 }
 
@@ -107,8 +109,8 @@ impl ImageView {
 
     fn with_loader(path: PathBuf, loader: Loader, cx: &mut Context<Self>) -> Self {
         cx.on_release(|this, cx| {
-            if let State::Loaded(image) = std::mem::replace(&mut this.state, State::Loading) {
-                cx.drop_image(image, None);
+            if let State::Loaded(picture) = std::mem::replace(&mut this.state, State::Loading) {
+                cx.drop_image(picture.image, None);
             }
         })
         .detach();
@@ -170,10 +172,10 @@ impl ImageView {
 
     fn finish_load(&mut self, loaded: Loaded, cx: &mut Context<Self>) {
         let state = match loaded {
-            Ok(image) => {
+            Ok(picture) => {
                 self.has_loaded = true;
                 self.deleted = false;
-                Some(State::Loaded(image))
+                Some(State::Loaded(picture))
             }
             Err(LoadError::Missing(_)) if self.has_loaded => {
                 self.deleted = true;
@@ -187,7 +189,7 @@ impl ImageView {
         if let Some(state) = state
             && let State::Loaded(old) = std::mem::replace(&mut self.state, state)
         {
-            cx.drop_image(old, None);
+            cx.drop_image(old.image, None);
         }
         cx.notify();
     }
@@ -209,11 +211,11 @@ impl ImageView {
     }
 
     fn placement(&self) -> Option<Placement> {
-        let State::Loaded(image) = &self.state else {
+        let State::Loaded(picture) = &self.state else {
             return None;
         };
         self.placement
-            .filter(|placement| placement.image == pixel_size(image))
+            .filter(|placement| placement.image == original_size(picture))
     }
 
     fn area_size(&self) -> Size<f32> {
@@ -310,11 +312,11 @@ impl ImageView {
         window: &mut Window,
     ) -> Option<(Arc<RenderImage>, Bounds<Pixels>)> {
         self.area = area;
-        let State::Loaded(image) = &self.state else {
+        let State::Loaded(picture) = &self.state else {
             return None;
         };
-        let image = image.clone();
-        let pixels = pixel_size(&image);
+        let image = picture.image.clone();
+        let pixels = original_size(picture);
         let area_size = self.area_size();
         let shown = self.placement();
         let chosen_by_user = shown.is_some_and(|placement| placement.chosen_by_user);
@@ -331,14 +333,14 @@ impl ImageView {
             viewport,
             chosen_by_user,
         });
-        let picture = Bounds::new(
+        let drawn = Bounds::new(
             area.origin + point(px(viewport.offset.x), px(viewport.offset.y)),
             size(
                 px(pixels.width * viewport.zoom),
                 px(pixels.height * viewport.zoom),
             ),
         );
-        Some((image, picture))
+        Some((image, drawn))
     }
 
     fn follow_pointer(view: &Entity<Self>, window: &mut Window) {
@@ -382,6 +384,7 @@ impl ImageView {
                                 .debug_selector(|| "image-view-picture".to_string())
                                 .w(picture.size.width)
                                 .h(picture.size.height)
+                                .object_fit(ObjectFit::Fill)
                                 .into_any_element();
                             let available = picture.size.map(AvailableSpace::Definite);
                             element.prepaint_as_root(picture.origin, available, window, cx);
@@ -400,8 +403,8 @@ impl ImageView {
             )
     }
 
-    fn render_bar(&self, image: &RenderImage, theme: &Theme) -> impl IntoElement {
-        let pixels = image.size(0);
+    fn render_bar(&self, picture: &Picture, theme: &Theme) -> impl IntoElement {
+        let pixels = picture.original;
         let dimensions = format!("{} × {}", pixels.width.0, pixels.height.0);
         let zoom = self
             .zoom()
@@ -484,8 +487,8 @@ impl Render for ImageView {
                         .child(div().debug_selector(move || selector).child(reason)),
                 )
             }
-            State::Loaded(image) => {
-                let bar = self.render_bar(image, &theme);
+            State::Loaded(picture) => {
+                let bar = self.render_bar(picture, &theme);
                 root.child(self.render_picture(theme, cx)).child(bar)
             }
         }
@@ -500,7 +503,7 @@ impl ImageView {
 
     pub fn loaded_image(&self) -> Option<Arc<RenderImage>> {
         match &self.state {
-            State::Loaded(image) => Some(image.clone()),
+            State::Loaded(picture) => Some(picture.image.clone()),
             _ => None,
         }
     }

@@ -18,6 +18,6 @@ ui = { path = "../ui" }
 [dev-dependencies]
 async-channel = "2.5"
 gpui = { version = "0.3", features = ["test-support"] }
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["gif", "png"] }
 tempfile = "3"
 ui = { path = "../ui", features = ["test-support"] }
