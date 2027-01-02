@@ -9,6 +9,7 @@ use hcl_edit::structure::Body;
 use super::{Graph, NodeBody};
 use crate::eval::WrittenEvaluator;
 use crate::model::{Kind, Rule};
+use crate::names;
 use crate::resolve::{Term, object_key};
 use crate::tree::NodeId;
 
@@ -44,7 +45,9 @@ struct Variable<'a> {
 }
 
 pub(super) fn find(graph: &mut Graph) {
-    if !graph.resolver.evaluator.has_parameters() {
+    let has_parameter =
+        (0..graph.tree.nodes.len()).any(|node| graph.resource_type(node) == Some(names::PARAMETER));
+    if !has_parameter {
         return;
     }
     let written = graph.resolver.evaluator.written();

@@ -107,7 +107,6 @@ pub(super) fn find(graph: &mut Graph) {
             }
         }
     }
-    graph.resolver.evaluator.referrer.clear();
 }
 
 fn role_nodes(graph: &Graph, component: NodeId) -> BTreeSet<NodeId> {

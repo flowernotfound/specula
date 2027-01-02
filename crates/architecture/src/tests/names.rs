@@ -5,7 +5,7 @@ use super::{analyze_files, dependencies};
 // Summary: An ARN in an attribute leads to the component of that name in another root.
 #[test]
 fn arn_in_an_attribute_reaches_another_root() {
-    // Arrange: A queue, and a function in another root whose environment holds its ARN.
+    // Arrange: A queue, and a root with a topic of its name and a function that holds both ARNs.
     let queue = r#"resource "aws_sqs_queue" "orders" {
   name = "shop-orders"
 }
@@ -14,8 +14,12 @@ fn arn_in_an_attribute_reaches_another_root() {
   environment {
     variables = {
       QUEUE = "arn:aws:sqs:eu-west-1:111111111111:shop-orders"
+      TOPIC = "arn:aws:sns:eu-west-1:111111111111:shop-orders"
     }
   }
+}
+resource "aws_sns_topic" "orders" {
+  name = "shop-orders"
 }
 "#;
 
@@ -25,12 +29,14 @@ fn arn_in_an_attribute_reaches_another_root() {
         ("envs/dev/app/main.tf", function),
     ]);
 
-    // Assert: The function depends on the queue, on the line of the ARN.
+    // Assert: The function depends on the queue and the topic, each on the line of its ARN.
     assert_eq!(
         dependencies(&result),
         [
+            "envs/dev/app:aws_lambda_function.checkout -> envs/dev/app:aws_sns_topic.orders \
+             | Reference envs/dev/app/main.tf:5",
             "envs/dev/app:aws_lambda_function.checkout -> envs/dev/data:aws_sqs_queue.orders \
-             | Reference envs/dev/app/main.tf:4"
+             | Reference envs/dev/app/main.tf:4",
         ]
     );
 }
@@ -306,6 +312,10 @@ resource "aws_lb_listener" "public" {
 // Summary: A schedule reaches the task that it names by ARN or by the `TaskDefinition` of its input.
 #[test]
 fn schedule_reaches_the_task_that_it_names() {
+    let long = format!(
+        r#"input = "{{\"TaskDefinition\":\"shop-report\",\"Note\":\"{}\"}}""#,
+        "x".repeat(400)
+    );
     let cases = [
         (
             "an ARN with unknown account",
@@ -340,6 +350,13 @@ JSON"#,
     })"#,
             3,
         ),
+        ("a string of more than 400 characters", long.as_str(), 3),
+        (
+            "a string template with a variable",
+            r#"input = "{\"Cluster\":\"${var.cluster}\",\"TaskDefinition\":\"shop-report\"}""#,
+            3,
+        ),
+        ("JSON text in a local", "input = local.input", 3),
         (
             "JSON text with a revision",
             r#"input = <<JSON
@@ -359,6 +376,9 @@ JSON"#,
 resource "aws_ecs_cluster" "main" {{}}
 variable "service" {{
   default = "shop"
+}}
+locals {{
+  input = "{{\"TaskDefinition\":\"shop-report\"}}"
 }}
 "#
         );
@@ -423,7 +443,7 @@ fn unknown_parts_match_the_closest_name() {
         &'static str,
         &'static [&'static str],
     );
-    let cases: [Case; 9] = [
+    let cases: [Case; 12] = [
         (
             "the closest of two",
             &["app-${var.env}-ingest", "app-${var.env}-shipment-ingest"],
@@ -473,6 +493,24 @@ fn unknown_parts_match_the_closest_name() {
             &["app-blue", "app-${var.env}"],
         ),
         (
+            "a star beside a written name and a name with a variable",
+            &["app-${var.env}", "app-blue"],
+            "arn:aws:s3:::app-blue*",
+            &["app-${var.env}", "app-blue"],
+        ),
+        (
+            "a literal for a name with a variable",
+            &["app-${var.env}"],
+            "arn:aws:s3:::app-blue",
+            &["app-${var.env}"],
+        ),
+        (
+            "every character of an unknown part is counted",
+            &["app-bl${var.env}", "app-${var.env}-${var.env}"],
+            "arn:aws:s3:::app-blue-eu",
+            &["app-bl${var.env}"],
+        ),
+        (
             "no known letter or digit",
             &["app-blue"],
             "arn:aws:s3:::*",
@@ -491,7 +529,7 @@ fn unknown_parts_match_the_closest_name() {
 // Summary: Roots without an environment match unknown parts only of the same origin.
 #[test]
 fn unnamed_roots_need_the_same_origin() {
-    let cases: [(&str, &str, &str, usize); 11] = [
+    let cases: [(&str, &str, &str, usize); 15] = [
         (
             "a different variable",
             "app-${var.env}",
@@ -511,6 +549,30 @@ fn unnamed_roots_need_the_same_origin() {
             1,
         ),
         ("two literals", "app-blue", "arn:aws:s3:::app-blue", 1),
+        (
+            "a star over a written name",
+            "app-blue",
+            "arn:aws:s3:::app-*",
+            1,
+        ),
+        (
+            "the same variable before a star",
+            "app-${var.env}-logs",
+            "arn:aws:s3:::app-${var.env}-*",
+            1,
+        ),
+        (
+            "a different variable before a star",
+            "app-${var.env}-logs",
+            "arn:aws:s3:::app-${var.stage}-*",
+            0,
+        ),
+        (
+            "two unsupported functions before a star",
+            "app-${upper(var.env)}-logs",
+            "arn:aws:s3:::app-${upper(var.env)}-*",
+            0,
+        ),
         (
             "two unsupported functions",
             "app-${upper(var.env)}",
@@ -563,10 +625,10 @@ fn unnamed_roots_need_the_same_origin() {
     }
 }
 
-// Summary: One root without an environment matches unknown parts of different origins.
+// Summary: Each root without an environment matches unknown parts of different origins within itself.
 #[test]
 fn unnamed_root_guesses_within_itself() {
-    // Arrange: A bucket and a function of one root, with different variables in the name.
+    // Arrange: Two roots, each with a bucket and a function that use different variables.
     let main = r#"resource "aws_s3_bucket" "logs" {
   bucket = "app-${var.env}"
 }
@@ -577,14 +639,42 @@ resource "aws_lambda_function" "reader" {
 }
 "#;
 
-    // Act: Analyze the file.
-    let result = analyze_files(&[("project/main.tf", main)]);
+    // Act: Analyze both roots.
+    let result = analyze_files(&[("project/main.tf", main), ("tool/main.tf", main)]);
 
-    // Assert: The function depends on the bucket.
+    // Assert: Each function depends on the bucket of its root.
     assert_eq!(
         dependencies(&result),
         [
-            "project:aws_lambda_function.reader -> project:aws_s3_bucket.logs | Reference project/main.tf:6"
+            "project:aws_lambda_function.reader -> project:aws_s3_bucket.logs | Reference project/main.tf:6",
+            "tool:aws_lambda_function.reader -> tool:aws_s3_bucket.logs | Reference tool/main.tf:6",
+        ]
+    );
+}
+
+// Summary: A trigger written as an ARN still reaches the component that references were last read for.
+#[test]
+fn trigger_arn_reaches_the_last_component() {
+    // Arrange: A mapping from the ARN of a queue that is declared after its function.
+    let main = r#"resource "aws_lambda_function" "worker" {}
+resource "aws_sqs_queue" "jobs" {
+  name = "shop-jobs"
+}
+resource "aws_lambda_event_source_mapping" "jobs" {
+  event_source_arn = "arn:aws:sqs:r:1:shop-jobs"
+  function_name    = aws_lambda_function.worker.arn
+}
+"#;
+
+    // Act: Analyze the file.
+    let result = analyze_files(&[("envs/dev/main.tf", main)]);
+
+    // Assert: The queue triggers the function.
+    assert_eq!(
+        dependencies(&result),
+        [
+            "envs/dev:aws_sqs_queue.jobs -> envs/dev:aws_lambda_function.worker \
+             | Trigger envs/dev/main.tf:7"
         ]
     );
 }

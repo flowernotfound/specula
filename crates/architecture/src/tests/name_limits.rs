@@ -279,7 +279,7 @@ fn many_parameters_are_all_followed() {
     assert_eq!(found, [1_000, 1_000]);
 }
 
-// Summary: A match that the work runs out on gives nothing.
+// Summary: A match that the work runs out on gives nothing, and an equal name needs no comparison.
 #[test]
 fn match_that_runs_out_of_work_gives_nothing() {
     // Arrange: The closest queue, and after it names that take long to compare.
@@ -300,24 +300,26 @@ resource "aws_sqs_queue" "closest" {{
 "#
         ));
     }
-    main.push_str(&format!(
-        r#"resource "aws_lambda_function" "checkout" {{
+    let cases = [("s", 1_000_000, 1), ("s", 100_000, 0), ("e", 100_000, 1)];
+    for (variable, work, expected) in cases {
+        // Arrange: A function whose ARN holds `variable`.
+        let main = format!(
+            r#"{main}resource "aws_lambda_function" "checkout" {{
   environment {{
-    variables = {{ QUEUE = "arn:aws:sqs:r:1:{long}${{var.s}}{long}" }}
+    variables = {{ QUEUE = "arn:aws:sqs:r:1:{long}${{var.{variable}}}{long}" }}
   }}
 }}
 "#
-    ));
-    let file = SourceFile {
-        path: Path::new("envs/dev/main.tf"),
-        text: &main,
-    };
-    let cases = [(1_000_000, 1), (100_000, 0)];
-    for (work, expected) in cases {
+        );
+        let file = SourceFile {
+            path: Path::new("envs/dev/main.tf"),
+            text: &main,
+        };
+
         // Act: Analyze the file with that much work.
         let result = analyze_within(std::slice::from_ref(&file), work);
 
-        // Assert: The queue is chosen only when every name was compared.
-        assert_eq!(dependencies(&result).len(), expected, "{work}");
+        // Assert: The queue is chosen when it is equal or when every name was compared.
+        assert_eq!(dependencies(&result).len(), expected, "{variable} {work}");
     }
 }

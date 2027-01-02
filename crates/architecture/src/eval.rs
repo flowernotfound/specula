@@ -62,6 +62,7 @@ pub(crate) struct Composite<T> {
     items: T,
     size: usize,
     depth: usize,
+    has_unknown_key: bool,
 }
 
 impl Value {
@@ -338,7 +339,12 @@ impl<'t, 'a> Evaluator<'t, 'a> {
 
     fn list(&self, items: Vec<Value>) -> Value {
         match self.measure(items.iter()) {
-            Some((size, depth)) => Value::List(Rc::new(Composite { items, size, depth })),
+            Some((size, depth)) => Value::List(Rc::new(Composite {
+                items,
+                size,
+                depth,
+                has_unknown_key: false,
+            })),
             None => Value::unknown(),
         }
     }
@@ -346,10 +352,27 @@ impl<'t, 'a> Evaluator<'t, 'a> {
     fn map(&self, entries: Vec<(Rc<Text>, Value)>) -> Value {
         let items: BTreeMap<String, Entry> = entries
             .into_iter()
-            .map(|(key, value)| (key.pattern.key(), Entry { key, value }))
+            .enumerate()
+            .map(|(index, (key, value))| {
+                let mut by = key.pattern.key();
+                if !key.pattern.can_equal() {
+                    by = format!("{by}{index}");
+                }
+                (by, Entry { key, value })
+            })
             .collect();
         match self.measure(items.values().map(|entry| &entry.value)) {
-            Some((size, depth)) => Value::Map(Rc::new(Composite { items, size, depth })),
+            Some((size, depth)) => {
+                let has_unknown_key = items
+                    .values()
+                    .any(|entry| entry.key.pattern.as_text().is_none());
+                Value::Map(Rc::new(Composite {
+                    items,
+                    size,
+                    depth,
+                    has_unknown_key,
+                }))
+            }
             None => Value::unknown(),
         }
     }
@@ -367,9 +390,12 @@ impl<'t, 'a> Evaluator<'t, 'a> {
             return items.pop().expect("one item");
         }
         match self.measure(items.iter()) {
-            Some((size, depth)) if !items.is_empty() => {
-                Value::OneOf(Rc::new(Composite { items, size, depth }))
-            }
+            Some((size, depth)) if !items.is_empty() => Value::OneOf(Rc::new(Composite {
+                items,
+                size,
+                depth,
+                has_unknown_key: false,
+            })),
             _ => Value::unknown(),
         }
     }
@@ -798,10 +824,8 @@ impl<'t, 'a> Evaluator<'t, 'a> {
             .alternatives()
             .iter()
             .map(|value| match value {
-                Value::Map(map) => map
-                    .items
-                    .get(&Pattern::literal(name).key())
-                    .map_or_else(Value::unknown, |entry| entry.value.clone()),
+                Value::Map(map) if self.written_only && map.has_unknown_key => Value::unknown(),
+                Value::Map(map) => self.entry(map, Some(name)),
                 &Value::Resource(node, element) => self.attribute(node, element, name),
                 Value::Text(text) => {
                     let origin = text
@@ -819,14 +843,31 @@ impl<'t, 'a> Evaluator<'t, 'a> {
         self.any(found)
     }
 
+    /// The value of `key`, or any value of the map when the key that is read or a key of the map
+    /// is unknown.
+    fn entry(&self, map: &Composite<BTreeMap<String, Entry>>, key: Option<&str>) -> Value {
+        match key {
+            Some(key) if !map.has_unknown_key => map
+                .items
+                .get(&Pattern::literal(key).key())
+                .map_or_else(Value::unknown, |entry| entry.value.clone()),
+            _ => self.any(
+                map.items
+                    .values()
+                    .map(|entry| entry.value.clone())
+                    .collect(),
+            ),
+        }
+    }
+
     fn index_into(&self, value: &Value, index: &Value) -> Value {
         if !self.budget.spend(value.size()) {
             return Value::unknown();
         }
         let key = index.as_literal();
         let takes_unknown_element = |value: &Value| match value {
-            Value::Map(_) => key.is_none(),
-            Value::List(_) => key.is_none_or(|key| key.parse::<usize>().is_err()),
+            Value::Map(map) => key.is_none() || map.has_unknown_key,
+            Value::List(_) => key.is_none(),
             _ => false,
         };
         if self.written_only && value.alternatives().iter().any(takes_unknown_element) {
@@ -836,16 +877,7 @@ impl<'t, 'a> Evaluator<'t, 'a> {
             .alternatives()
             .iter()
             .map(|value| match (value, key) {
-                (Value::Map(map), Some(key)) => map
-                    .items
-                    .get(&Pattern::literal(key).key())
-                    .map_or_else(Value::unknown, |entry| entry.value.clone()),
-                (Value::Map(map), None) => self.any(
-                    map.items
-                        .values()
-                        .map(|entry| entry.value.clone())
-                        .collect(),
-                ),
+                (Value::Map(map), key) => self.entry(map, key),
                 (Value::List(list), key) => match key.and_then(|key| key.parse::<usize>().ok()) {
                     Some(index) => list
                         .items
@@ -1040,7 +1072,8 @@ impl<'t, 'a> Evaluator<'t, 'a> {
                 let found = self.index_into(first, key);
                 let is_absent = |value: &Value| match (value, key.as_literal()) {
                     (Value::Map(map), Some(key)) => {
-                        !map.items.contains_key(&Pattern::literal(key).key())
+                        !map.has_unknown_key
+                            && !map.items.contains_key(&Pattern::literal(key).key())
                     }
                     _ => false,
                 };

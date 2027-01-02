@@ -122,7 +122,7 @@ impl Pattern {
     }
 
     pub(crate) fn can_equal(&self) -> bool {
-        !self.has_star() && !self.parts.contains(&Part::Unknown(Origin::Other))
+        !self.parts.contains(&Part::Unknown(Origin::Other))
     }
 
     pub(crate) fn starts_with(&self, prefix: &str) -> bool {
@@ -241,17 +241,11 @@ pub(crate) enum Fit {
 }
 
 pub(crate) fn exact(query: &Pattern, name: &Pattern) -> Option<Fit> {
-    if !query.has_compatible_ends(name) {
-        return None;
-    }
     least_cost(&tokens(query, false), &tokens(name, false), false).map(|_| Fit::Exact)
 }
 
 /// An unknown part takes one or more characters other than `/` and `:`.
 pub(crate) fn partial(query: &Pattern, name: &Pattern) -> Option<Fit> {
-    if !query.has_compatible_ends(name) {
-        return None;
-    }
     least_cost(&tokens(query, true), &tokens(name, true), true).map(Fit::Partial)
 }
 

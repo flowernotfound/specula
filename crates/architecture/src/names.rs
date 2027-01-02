@@ -566,10 +566,6 @@ impl<'a> Evaluator<'_, 'a> {
         self.position(node, key)
     }
 
-    pub(crate) fn has_parameters(&self) -> bool {
-        self.index().names.contains_key(PARAMETER)
-    }
-
     pub(crate) fn known_parameter_paths(
         &self,
         node: NodeId,
@@ -606,11 +602,10 @@ impl WrittenEvaluator<'_, '_> {
         };
         let value = self.0.eval(&value.value, &self.0.inside(node, element));
         let candidates = value.alternatives();
-        !candidates.is_empty()
-            && candidates.iter().all(|candidate| {
-                matches!(candidate, Value::Text(text)
-                    if text.references.is_empty() && text.pattern.as_text().is_some())
-            })
+        candidates.iter().all(|candidate| {
+            matches!(candidate, Value::Text(text)
+                if text.references.is_empty() && text.pattern.as_text().is_some())
+        })
     }
 }
 

@@ -49,6 +49,12 @@ fn parameter_path_reaches_the_value_of_its_key() {
             ),
         ),
         (
+            "an ssm call with an ARN",
+            definition(
+                r#""environment": [{ "name": "Q", "value": "{{ ssm `arn:aws:ssm:r:1:parameter/shop/orders_url` }}" }]"#,
+            ),
+        ),
+        (
             "an ssm call with printf",
             definition(
                 r#""environment": [{ "name": "Q", "value": "{{ ssm (printf `/%s/orders_url` (must_env `S`)) }}" }]"#,
@@ -323,6 +329,34 @@ resource "aws_rds_cluster" "main" {}"#;
             r#"lookup(local.urls, var.env, "c")"#,
         ),
         (
+            "a lookup in a map with an unknown key",
+            r#"lookup({ (var.env) = "other" }, "dev", "initial")"#,
+        ),
+        (
+            "an index of a map with an unknown key",
+            r#"{ dev = "initial", (var.env) = "other" }["dev"]"#,
+        ),
+        (
+            "an attribute of a map with an unknown key",
+            r#"{ dev = "initial", (var.env) = "other" }.dev"#,
+        ),
+        (
+            "one of two maps with an unknown key",
+            r#"lookup({ a = { (var.env) = "other" } }, "a", { dev = "initial" })["dev"]"#,
+        ),
+        (
+            "a list read with an unknown index",
+            r#"["initial"][var.env]"#,
+        ),
+        (
+            "a coalesce past an empty string",
+            r#"coalesce("", var.host)"#,
+        ),
+        (
+            "a try of a whole resource",
+            r#"try(aws_sqs_queue.jobs, { url = "initial" }).url"#,
+        ),
+        (
             "a try of a queue attribute",
             r#"try(aws_sqs_queue.jobs.url, "initial")"#,
         ),
@@ -419,6 +453,18 @@ fn database_is_guessed_for_a_value_that_is_written_elsewhere() {
   value = each.value.value"#,
         ),
         (
+            "a merge with null",
+            "",
+            r#"name  = "/shop/url"
+  value = merge(null, { url = "initial" })["url"]"#,
+        ),
+        (
+            "the default of a lookup of an absent key",
+            "",
+            r#"name  = "/shop/url"
+  value = lookup({ other = "a" }, "url", "initial")"#,
+        ),
+        (
             "one item beside an item that refers to a queue",
             r#"resource "aws_sqs_queue" "jobs" {}"#,
             r#"for_each = {
@@ -485,7 +531,12 @@ fn database_is_guessed_for_a_direct_reference() {
         ),
         (
             "the ARN of an item with a variable",
-            r#"aws_ssm_parameter.each["/shop/other"].arn"#,
+            r#"aws_ssm_parameter.each["/shop/zone"].arn"#,
+            false,
+        ),
+        (
+            "the ARN of any item, one with a variable",
+            "aws_ssm_parameter.each[var.host].arn",
             false,
         ),
         ("another attribute", "aws_ssm_parameter.url.version", false),
@@ -505,7 +556,7 @@ resource "aws_ssm_parameter" "url" {{
 resource "aws_ssm_parameter" "each" {{
   for_each = {{
     "/shop/url"   = "initial"
-    "/shop/other" = var.host
+    "/shop/zone"  = var.host
   }}
   name  = each.key
   value = each.value
@@ -534,6 +585,57 @@ resource "aws_lambda_function" "api" {{
         };
         assert_eq!(dependencies(&result), expected, "{name}");
     }
+}
+
+// Summary: A parameter whose name is unknown still gives the database guess by a direct reference.
+#[test]
+fn database_is_guessed_for_a_parameter_with_an_unknown_name() {
+    // Arrange: A function that takes the ARN of the only parameter, whose name is a variable.
+    let main = r#"variable "name" {}
+resource "aws_rds_cluster" "main" {}
+resource "aws_ssm_parameter" "url" {
+  name  = var.name
+  value = "initial"
+}
+resource "aws_lambda_function" "api" {
+  environment {
+    variables = { DATABASE_URL = aws_ssm_parameter.url.arn }
+  }
+}
+"#;
+
+    // Act: Analyze the file.
+    let result = analyze_files(&[("envs/dev/main.tf", main)]);
+
+    // Assert: The database is guessed.
+    assert_eq!(
+        dependencies(&result),
+        [
+            "envs/dev:aws_lambda_function.api -> envs/dev:aws_rds_cluster.main \
+             | ParameterName envs/dev/main.tf:9"
+        ]
+    );
+}
+
+// Summary: No database is guessed for a component that is not a container or a function.
+#[test]
+fn database_is_not_guessed_for_another_kind_of_component() {
+    // Arrange: An Amplify app that takes the ARN of a parameter into a database variable.
+    let main = r#"resource "aws_rds_cluster" "main" {}
+resource "aws_ssm_parameter" "url" {
+  name  = "/shop/url"
+  value = "initial"
+}
+resource "aws_amplify_app" "web" {
+  environment_variables = { DATABASE_URL = aws_ssm_parameter.url.arn }
+}
+"#;
+
+    // Act: Analyze the file.
+    let result = analyze_files(&[("envs/dev/main.tf", main)]);
+
+    // Assert: There is no dependency.
+    assert_eq!(dependencies(&result), [""; 0]);
 }
 
 // Summary: An environment variable with a written URL gives no database guess.
