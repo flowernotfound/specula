@@ -98,6 +98,9 @@ pub(crate) fn is_source(path: &Path) -> bool {
     let is_test = path
         .file_name()
         .is_some_and(|name| name.to_string_lossy().ends_with("_test.go"));
+    let is_ignored_by_go = path
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().starts_with(['.', '_']));
     let is_left_out = path.parent().is_some_and(|directory| {
         directory.components().any(|part| {
             let PathPart::Normal(part) = part else {
@@ -107,7 +110,7 @@ pub(crate) fn is_source(path: &Path) -> bool {
             part == "vendor" || part == "testdata" || part.starts_with(['.', '_'])
         })
     });
-    (is_go(path) || is_module_file(path)) && !is_test && !is_left_out
+    (is_go(path) || is_module_file(path)) && !is_test && !is_ignored_by_go && !is_left_out
 }
 
 struct Module<'a> {
@@ -433,9 +436,7 @@ impl ProgramWalk {
         directory: DirectoryId,
         type_name: &str,
     ) {
-        self.enter(repository, directory);
         let package = repository.package(directory);
-        self.reach_named(&package, directory, type_name);
         for &method in package
             .methods_by_receiver
             .get(type_name)

@@ -246,7 +246,9 @@ const GO_PATH_PREFIXES: &[(&str, &Library)] = &[
     ("github.com/godror/godror", &ORACLE),
     ("github.com/supabase-community/supabase-go", &SUPABASE),
     ("github.com/tursodatabase/libsql-client-go", &TURSO),
-    ("go.etcd.io/etcd/client", &ETCD),
+    ("go.etcd.io/etcd/client/v2", &ETCD),
+    ("go.etcd.io/etcd/client/v3", &ETCD),
+    ("go.etcd.io/etcd/clientv3", &ETCD),
     ("github.com/dgraph-io/badger", &BADGER),
     ("go.etcd.io/bbolt", &BBOLT),
     ("github.com/boltdb/bolt", &BBOLT),
@@ -362,6 +364,7 @@ const GO_PATH_PREFIXES: &[(&str, &Library)] = &[
     ("github.com/Azure/azure-service-bus-go", &AZURE_SERVICE_BUS),
     ("github.com/Azure/azure-event-hubs-go", &AZURE_EVENT_HUBS),
     ("cloud.google.com/go/cloudsqlconn", &CLOUD_SQL),
+    ("cloud.google.com/go/sql", &CLOUD_SQL),
     ("github.com/emersion/go-smtp", &SMTP),
     ("github.com/xhit/go-simple-mail", &SMTP),
     ("gopkg.in/mail.v2", &SMTP),
@@ -583,7 +586,7 @@ pub(crate) fn go(path: &str) -> Option<Library> {
     path.strip_prefix(GOOGLE_API_PREFIX).and_then(google_api)
 }
 
-/// The other packages of the Pebble module read and write its file formats.
+/// Only the root package of the module opens a database.
 fn is_pebble_database(path: &str) -> bool {
     path.strip_prefix("github.com/cockroachdb/pebble")
         .is_some_and(|rest| matches!(rest, "" | "/v2"))
@@ -595,7 +598,7 @@ fn first_element(path: &str) -> &str {
 
 fn named(id_prefix: &str, name_prefix: &str, service: &str, kind: Kind) -> Library {
     Library {
-        used_id: format!("{id_prefix}-{}", service.replace(['/', ' '], "-")).into(),
+        used_id: format!("{id_prefix}-{}", service.replace(' ', "-")).into(),
         name: format!("{name_prefix} {service}").into(),
         kind,
     }
@@ -710,6 +713,55 @@ const GOOGLE_API_MONITORING_AND_HELPERS: [&str; 13] = [
     "transport",
 ];
 
+/// The APIs of cloud products, with the names of their packages under `cloud.google.com/go/`.
+const GOOGLE_API_CLOUD_PRODUCTS: [(&str, &str); 45] = [
+    ("apigateway", "apigateway"),
+    ("appengine", "appengine"),
+    ("artifactregistry", "artifactregistry"),
+    ("bigquery", "bigquery"),
+    ("bigqueryconnection", "bigquery"),
+    ("bigquerydatatransfer", "bigquery"),
+    ("bigtableadmin", "bigtable"),
+    ("cloudasset", "asset"),
+    ("cloudbilling", "billing"),
+    ("cloudbuild", "cloudbuild"),
+    ("clouddeploy", "deploy"),
+    ("cloudfunctions", "functions"),
+    ("cloudkms", "kms"),
+    ("cloudresourcemanager", "resourcemanager"),
+    ("cloudscheduler", "scheduler"),
+    ("cloudshell", "shell"),
+    ("cloudtasks", "cloudtasks"),
+    ("composer", "composer"),
+    ("compute", "compute"),
+    ("container", "container"),
+    ("containeranalysis", "containeranalysis"),
+    ("dataflow", "dataflow"),
+    ("dataplex", "dataplex"),
+    ("dataproc", "dataproc"),
+    ("datastore", "datastore"),
+    ("dns", "dns"),
+    ("eventarc", "eventarc"),
+    ("file", "filestore"),
+    ("firestore", "firestore"),
+    ("iam", "iam"),
+    ("language", "language"),
+    ("memcache", "memcache"),
+    ("pubsub", "pubsub"),
+    ("redis", "redis"),
+    ("run", "run"),
+    ("secretmanager", "secretmanager"),
+    ("serviceusage", "serviceusage"),
+    ("spanner", "spanner"),
+    ("speech", "speech"),
+    ("sqladmin", "sql"),
+    ("storage", "storage"),
+    ("translate", "translate"),
+    ("vision", "vision"),
+    ("workflowexecutions", "workflows"),
+    ("workflows", "workflows"),
+];
+
 /// The package of a path under `google.golang.org/api/`, which ends in its version.
 fn google_api(rest: &str) -> Option<Library> {
     let is_version = |part: &str| {
@@ -727,18 +779,17 @@ fn google_api(rest: &str) -> Option<Library> {
     if GOOGLE_API_MONITORING_AND_HELPERS.contains(&first) {
         return None;
     }
+    if let Some((_, product)) = GOOGLE_API_CLOUD_PRODUCTS
+        .iter()
+        .find(|(api, _)| *api == first)
+    {
+        return go(&format!("{GOOGLE_CLOUD_PREFIX}{product}"));
+    }
     let library = match first {
         "admin" | "calendar" | "chat" | "classroom" | "docs" | "drive" | "forms" | "gmail"
         | "groupssettings" | "licensing" | "sheets" | "slides" => &GOOGLE_WORKSPACE,
         "androidpublisher" => &GOOGLE_PLAY,
-        "bigquery" => &BIGQUERY,
         "fcm" => &FIREBASE_MESSAGING,
-        "firestore" => &FIRESTORE,
-        "pubsub" => &PUBSUB,
-        "secretmanager" => &SECRET_MANAGER,
-        "spanner" => &SPANNER,
-        "sqladmin" => &CLOUD_SQL,
-        "storage" => &CLOUD_STORAGE,
         _ => {
             return Some(named(
                 "google",

@@ -152,6 +152,15 @@ fn a_root_cmd_is_named_after_the_module() {
         code_lines(&result),
         ["cmd:main mailer Program Go Program [] cmd/main.go:3"]
     );
+
+    // Act: Analyze a program at the root without a module.
+    let result = analyze_files(&[("main.go", MAIN)]);
+
+    // Assert: It is named `main`.
+    assert_eq!(
+        code_lines(&result),
+        [".:main main Program Go Program [] main.go:3"]
+    );
 }
 
 // Summary: Tests, examples, tools and files that a build tag leaves out give no program.
@@ -202,12 +211,15 @@ fn left_out_files_give_no_program() {
         ))
     );
 
-    // Assert: A test file and the files under `vendor`, `testdata`, `.` and `_` are not sources.
+    // Assert: A test file, the files under `vendor`, `testdata`, `.` and `_`, and the files whose
+    // names start with `.` or `_` are not sources.
     for path in [
         "a/vendor/run/main.go",
         "a/testdata/run/main.go",
         "a/.hidden/run/main.go",
         "a/_old/run/main.go",
+        "a/run/_main.go",
+        "a/run/.main.go",
         "only_test/main_test.go",
         "vendor/x/go.mod",
     ] {
@@ -382,6 +394,30 @@ fn the_role_comes_from_the_calls() {
             "var s http.Server\ns.Serve(nil)",
             Role::Server,
         ),
+        (
+            "server-method-plain",
+            "\"net/http\"",
+            "s := &http.Server{}\ns.ListenAndServe()",
+            Role::Server,
+        ),
+        (
+            "http-tls",
+            "\"net/http\"",
+            "http.ListenAndServeTLS(\":443\", \"\", \"\", nil)",
+            Role::Server,
+        ),
+        (
+            "http-serve-listener",
+            "\"net/http\"",
+            "http.Serve(nil, nil)",
+            Role::Server,
+        ),
+        (
+            "other-new",
+            "(\n\"net\"\n\"github.com/aws/aws-sdk-go-v2/service/s3\"\n)",
+            "_ = s3.New(s3.Options{})\nvar config net.ListenConfig\nconfig.Listen()",
+            Role::Program,
+        ),
         ("client", "\"net/http\"", "http.Get(\"\")", Role::Program),
         (
             "gin-unstarted",
@@ -519,8 +555,8 @@ type options struct{ notify int }
 func Run(notify func()) {
 	notify()
 	_ = options{notify: 1}
-	sqs := sqs.Options{}
-	_ = sqs.Region
+	sqs := sqs.NewFromConfig(nil)
+	_ = sqs.Options()
 }
 "#;
     let files = [
@@ -544,8 +580,7 @@ func Run(notify func()) {
 }
 
 // Summary: Uses are found through aliases, other modules, package names that differ from their
-// paths, blank and dot imports, `init`, variables and called
-// methods of reached types.
+// paths, blank and dot imports, `init`, variables and called methods of reached types.
 #[test]
 fn indirect_references_are_followed() {
     // Arrange: A program in one module and packages in another that it reaches in each way.
@@ -856,6 +891,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sns"
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	"github.com/aws/aws-sdk-go-v2/service/kms"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	"github.com/aws/aws-sdk-go-v2/service/athena"
 )
 
 var mapKey = s3.Options{}
@@ -868,6 +905,10 @@ var counted = kms.Options{}
 
 var field = sns.Options{}
 
+var innerKey = dynamodb.Options{}
+
+var listedKey = athena.Options{}
+
 type options struct{ field int }
 
 func Save() {
@@ -877,20 +918,25 @@ func Save() {
 	_ = [...]int{counted: 1}
 	_ = options{field: 1}
 	_ = []options{{field: 1}}
+	_ = map[string][]options{"a": {{field: 1}}}
+	_ = map[string]map[string]int{"a": {innerKey: 1}}
+	_ = [][]map[string]int{{{listedKey: 1}}}
 }
 "#;
 
     // Act: Analyze it.
     let result = analyze_program_calling_store(store);
 
-    // Assert: The variables of the four keys are used.
+    // Assert: The variables of the six keys are used.
     assert_eq!(
         code_lines(&result),
         lines_of_program_using(&[
-            ("kms", "KMS", "CloudService", 17),
-            ("s3", "S3", "Storage", 11),
-            ("ses", "SES", "Email", 15),
-            ("sqs", "SQS", "Queue", 13),
+            ("athena", "Athena", "DataProcessing", 25),
+            ("dynamodb", "DynamoDB", "Database", 23),
+            ("kms", "KMS", "CloudService", 19),
+            ("s3", "S3", "Storage", 13),
+            ("ses", "SES", "Email", 17),
+            ("sqs", "SQS", "Queue", 15),
         ])
     );
 }
@@ -967,7 +1013,7 @@ func Save() {
 	case int:
 		_ = s3.Options
 	}
-	switch sns := x.(type) {
+	switch sns := any(1).(type) {
 	case int:
 		_ = sns.Options
 	}
@@ -1067,6 +1113,17 @@ import _ "github.com/aws/aws-sdk-go-v2/service/sqs"
         ("store/gen.go", generator),
         ("store/store.go", store),
         ("tools.go", tools),
+        ("constrained/lib.go", "package lib\n"),
+        (
+            "constrained/main.go",
+            "//go:build linux\n\npackage main\n\nfunc main() {}\n",
+        ),
+        ("constrained/run.go", "package main\n"),
+        ("named/lib.go", "package lib\n\nfunc main() {}\n"),
+        (
+            "named/main.go",
+            "//go:build linux\n\npackage main\n\nfunc main() {}\n",
+        ),
     ];
 
     // Act: Analyze them.
@@ -1082,30 +1139,34 @@ import _ "github.com/aws/aws-sdk-go-v2/service/sqs"
 // Summary: The module line can be written as a block.
 #[test]
 fn a_module_block_is_read() {
-    // Arrange: A `go.mod` whose `module` is a block.
-    let files = [
-        (
-            "go.mod",
-            "module (\n\t// The shop.\n\t\"example.com/shop\" // comment\n)\n",
-        ),
-        (
-            "main.go",
-            "package main\n\nimport \"example.com/shop/store\"\n\nfunc main() { store.Save() }\n",
-        ),
-        (
-            "store/store.go",
-            "package store\n\nimport \"github.com/aws/aws-sdk-go-v2/service/s3\"\n\nfunc Save() { _ = s3.Options{} }\n",
-        ),
+    let cases = [
+        "module (\n\t// The shop.\n\t\"example.com/shop\" // comment\n)\n",
+        "module(\n\texample.com/shop\n)\n",
     ];
+    for module in cases {
+        // Arrange: A `go.mod` whose `module` is a block.
+        let files = [
+            ("go.mod", module),
+            (
+                "main.go",
+                "package main\n\nimport \"example.com/shop/store\"\n\nfunc main() { store.Save() }\n",
+            ),
+            (
+                "store/store.go",
+                "package store\n\nimport \"github.com/aws/aws-sdk-go-v2/service/s3\"\n\nfunc Save() { _ = s3.Options{} }\n",
+            ),
+        ];
 
-    // Act: Analyze them.
-    let result = analyze_files(&files);
+        // Act: Analyze them.
+        let result = analyze_files(&files);
 
-    // Assert: The import leads to the package of the module.
-    assert_eq!(
-        code_lines(&result),
-        lines_of_program_using(&[("s3", "S3", "Storage", 5)])
-    );
+        // Assert: The import leads to the package of the module.
+        assert_eq!(
+            code_lines(&result),
+            lines_of_program_using(&[("s3", "S3", "Storage", 5)]),
+            "{module}"
+        );
+    }
 }
 
 // Summary: A build constraint that cannot be read is taken as satisfied.
@@ -1543,7 +1604,7 @@ func Check(value any) {}
 // name in its path, and monitoring, credentials and helper packages are not.
 #[test]
 fn cloud_services_are_named_from_their_paths() {
-    // Arrange: A reference to each package, the excluded ones first.
+    // Arrange: A reference to each package.
     let excluded = [
         "github.com/aws/aws-sdk-go-v2/service/cloudwatch",
         "github.com/aws/aws-sdk-go-v2/service/cloudwatchlogs",
@@ -1574,27 +1635,37 @@ fn cloud_services_are_named_from_their_paths() {
         "github.com/Azure/azure-sdk-for-go/services/network/mgmt/2020-01-01/network",
         "github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/service",
         "github.com/Azure/azure-sdk-for-go/sdk/data/azcosmos",
+        "github.com/Azure/azure-sdk-for-go/sdk/security/keyvault/azsecrets",
         "cloud.google.com/go/dataflow/apiv1beta3",
         "cloud.google.com/go/compute/apiv1",
         "google.golang.org/api/youtube/v3",
         "google.golang.org/api/admin/directory/v1",
         "google.golang.org/api/storage/v1",
     ];
-    let packages: Vec<&str> = excluded.iter().chain(&used).copied().collect();
-    let imports: String = packages
-        .iter()
-        .enumerate()
-        .map(|(index, path)| format!("\tp{index} \"{path}\"\n"))
-        .collect();
-    let calls: String = (0..packages.len())
-        .map(|index| format!("\tp{index}.New()\n"))
-        .collect();
-    let store = format!("package store\n\nimport (\n{imports})\n\nfunc Save() {{\n{calls}}}\n");
+    let analyze_references = |packages: &[&str]| {
+        let imports: String = packages
+            .iter()
+            .enumerate()
+            .map(|(index, path)| format!("\tp{index} \"{path}\"\n"))
+            .collect();
+        let calls: String = (0..packages.len())
+            .map(|index| format!("\tp{index}.New()\n"))
+            .collect();
+        analyze_program_calling_store(&format!(
+            "package store\n\nimport (\n{imports})\n\nfunc Save() {{\n{calls}}}\n"
+        ))
+    };
 
-    // Act: Analyze it.
-    let result = analyze_program_calling_store(&store);
+    // Act: Analyze the excluded ones.
+    let result = analyze_references(&excluded);
 
-    // Assert: Only the services of the used packages are there.
+    // Assert: Nothing is used.
+    assert_eq!(code_lines(&result), lines_of_program_using(&[]));
+
+    // Act: Analyze the used ones.
+    let result = analyze_references(&used);
+
+    // Assert: The services of the packages are there.
     let names: Vec<String> = result.diagrams[0]
         .components
         .iter()
@@ -1608,6 +1679,7 @@ fn cloud_services_are_named_from_their_paths() {
             "uses:azure-blob-storage Azure Blob Storage Storage",
             "uses:azure-compute Azure compute CloudService",
             "uses:azure-cosmos-db Azure Cosmos DB Database",
+            "uses:azure-key-vault Azure Key Vault CloudService",
             "uses:azure-network Azure network CloudService",
             "uses:cloud-storage Cloud Storage Storage",
             "uses:google-cloud-compute Google Cloud compute CloudService",
@@ -1696,27 +1768,33 @@ func Save(err error, client *redis.Client) {
 // Summary: Of the Pebble module, only the root package is a use of the database.
 #[test]
 fn only_the_root_package_of_pebble_is_the_database() {
-    // Arrange: The root package beside a package that reads the file format.
+    // Arrange: The root packages of both versions beside a package that reads the file format.
     let store = r#"package store
 
 import (
 	"github.com/cockroachdb/pebble/v2/sstable"
 	"github.com/cockroachdb/pebble/v2"
+	v1 "github.com/cockroachdb/pebble"
 )
 
 func Save() {
 	sstable.NewReader()
 	pebble.Open()
+	v1.Open()
 }
 "#;
 
     // Act: Analyze it.
     let result = analyze_program_calling_store(store);
 
-    // Assert: The database is used where the root package is.
+    // Assert: The database is used where the root packages are.
     assert_eq!(
         code_lines(&result),
-        lines_of_program_using(&[("pebble", "Pebble", "Database", 10)])
+        [
+            ".:main shop Program Go Program [] main.go:5",
+            "uses:pebble Pebble Database used - store/store.go:11",
+            ".:main -> uses:pebble | store/store.go:11, store/store.go:12",
+        ]
     );
 }
 
@@ -1732,6 +1810,8 @@ fn old_build_lines_are_read() {
         ("lines", "// +build linux\n// +build tools\n\n", false),
         ("no-space", "//+build e2e\n\n", false),
         ("invalid", "// +build !!linux\n\n", false),
+        ("bare-negation", "// +build !\n\n", false),
+        ("negated-invalid", "// +build !go-fuzz\n\n", true),
         (
             "other-comments",
             "// Notice.\n\n// +build tools\n\n// Package main.\n",
@@ -1787,7 +1867,7 @@ func Open() { pgx.Connect(nil, "") }
 "#;
     let api = r#"package main
 
-import "example.com/shop/db"
+import "example.com/shop/a/db"
 
 func main() { db.Open() }
 "#;
@@ -1801,7 +1881,7 @@ func main() {
 "#;
     let files = [
         ("go.mod", "module example.com/shop\n"),
-        ("db/db.go", db),
+        ("a/db/db.go", db),
         ("cmd/api/main.go", api),
         ("cmd/batch/main.go", batch),
     ];
@@ -1815,8 +1895,8 @@ func main() {
         [
             "cmd/api:main api Program Go Program [] cmd/api/main.go:5",
             "cmd/batch:main batch Program Go Program [] cmd/batch/main.go:5",
-            "uses:postgresql PostgreSQL Database used - cmd/batch/main.go:6",
-            "cmd/api:main -> uses:postgresql | db/db.go:5",
+            "uses:postgresql PostgreSQL Database used - a/db/db.go:5",
+            "cmd/api:main -> uses:postgresql | a/db/db.go:5",
             "cmd/batch:main -> uses:postgresql | cmd/batch/main.go:6",
         ]
     );
@@ -1864,4 +1944,671 @@ fn no_program_gives_no_diagram() {
 
     // Assert: There is no diagram.
     assert_eq!(result.diagrams, []);
+}
+
+// Summary: A Google API client of a cloud product is the same component as the Cloud client of it,
+// and IAM is left out in both.
+#[test]
+fn google_api_clients_of_cloud_products_are_the_cloud_components() {
+    let cases = [
+        (
+            "compute/v1",
+            "compute/apiv1",
+            "google-cloud-compute",
+            "Google Cloud compute",
+            "CloudService",
+        ),
+        (
+            "run/v2",
+            "run/apiv2",
+            "google-cloud-run",
+            "Google Cloud run",
+            "CloudService",
+        ),
+        (
+            "container/v1",
+            "container/apiv1",
+            "google-cloud-container",
+            "Google Cloud container",
+            "CloudService",
+        ),
+        (
+            "cloudfunctions/v2",
+            "functions/apiv2",
+            "google-cloud-functions",
+            "Google Cloud functions",
+            "CloudService",
+        ),
+        (
+            "cloudkms/v1",
+            "kms/apiv1",
+            "google-cloud-kms",
+            "Google Cloud kms",
+            "CloudService",
+        ),
+        (
+            "cloudscheduler/v1",
+            "scheduler/apiv1",
+            "google-cloud-scheduler",
+            "Google Cloud scheduler",
+            "CloudService",
+        ),
+        (
+            "cloudresourcemanager/v3",
+            "resourcemanager/apiv3",
+            "google-cloud-resourcemanager",
+            "Google Cloud resourcemanager",
+            "CloudService",
+        ),
+        (
+            "sqladmin/v1",
+            "sql/apiv1",
+            "cloud-sql",
+            "Cloud SQL",
+            "Database",
+        ),
+        (
+            "datastore/v1",
+            "datastore",
+            "datastore",
+            "Datastore",
+            "Database",
+        ),
+        (
+            "bigtableadmin/v2",
+            "bigtable",
+            "bigtable",
+            "Bigtable",
+            "Database",
+        ),
+        (
+            "storage/v1",
+            "storage",
+            "cloud-storage",
+            "Cloud Storage",
+            "Storage",
+        ),
+        (
+            "cloudasset/v1",
+            "asset/apiv1",
+            "google-cloud-asset",
+            "Google Cloud asset",
+            "CloudService",
+        ),
+        (
+            "cloudbilling/v1",
+            "billing/apiv1",
+            "google-cloud-billing",
+            "Google Cloud billing",
+            "CloudService",
+        ),
+        (
+            "clouddeploy/v1",
+            "deploy/apiv1",
+            "google-cloud-deploy",
+            "Google Cloud deploy",
+            "CloudService",
+        ),
+        (
+            "cloudshell/v1",
+            "shell/apiv1",
+            "google-cloud-shell",
+            "Google Cloud shell",
+            "CloudService",
+        ),
+        (
+            "file/v1",
+            "filestore/apiv1",
+            "google-cloud-filestore",
+            "Google Cloud filestore",
+            "CloudService",
+        ),
+        (
+            "workflowexecutions/v1",
+            "workflows/executions/apiv1",
+            "google-cloud-workflows",
+            "Google Cloud workflows",
+            "CloudService",
+        ),
+        (
+            "bigqueryconnection/v1",
+            "bigquery/connection/apiv1",
+            "bigquery",
+            "BigQuery",
+            "Database",
+        ),
+        (
+            "bigquerydatatransfer/v1",
+            "bigquery/datatransfer/apiv1",
+            "bigquery",
+            "BigQuery",
+            "Database",
+        ),
+    ];
+    for (api, cloud, id, name, kind) in cases {
+        // Arrange: Both clients of the product, beside both clients of IAM.
+        let store = format!(
+            r#"package store
+
+import (
+	api "google.golang.org/api/{api}"
+	cloud "cloud.google.com/go/{cloud}"
+	apiIam "google.golang.org/api/iam/v1"
+	cloudIam "cloud.google.com/go/iam/admin/apiv1"
+)
+
+func Save() {{
+	api.NewService()
+	cloud.NewClient()
+	apiIam.NewService()
+	cloudIam.NewClient()
+}}
+"#
+        );
+
+        // Act: Analyze it.
+        let result = analyze_program_calling_store(&store);
+
+        // Assert: The product is one component with both lines.
+        assert_eq!(
+            code_lines(&result),
+            [
+                ".:main shop Program Go Program [] main.go:5".to_string(),
+                format!("uses:{id} {name} {kind} used - store/store.go:11"),
+                format!(".:main -> uses:{id} | store/store.go:11, store/store.go:12"),
+            ],
+            "{api}"
+        );
+    }
+}
+
+// Summary: Of the etcd module paths, only the clients are a use of etcd.
+#[test]
+fn only_the_etcd_clients_are_etcd() {
+    // Arrange: The three clients beside a helper package of the client directory.
+    let store = r#"package store
+
+import (
+	"go.etcd.io/etcd/client/pkg/v3/transport"
+	"go.etcd.io/etcd/client/v2"
+	v3 "go.etcd.io/etcd/client/v3"
+	"go.etcd.io/etcd/clientv3"
+)
+
+func Save() {
+	transport.NewTransport()
+	client.New()
+	v3.New()
+	clientv3.New()
+}
+"#;
+
+    // Act: Analyze it.
+    let result = analyze_program_calling_store(store);
+
+    // Assert: The database is used where the clients are.
+    assert_eq!(
+        code_lines(&result),
+        [
+            ".:main shop Program Go Program [] main.go:5",
+            "uses:etcd etcd Database used - store/store.go:12",
+            ".:main -> uses:etcd | store/store.go:12, store/store.go:13, store/store.go:14",
+        ]
+    );
+}
+
+// Summary: The type of a value that is passed on is that of the local of the scope, not of a local
+// of the same name in another scope.
+#[test]
+fn passed_locals_have_the_type_of_their_scope() {
+    // Arrange: A name bound again in another block, one shadowed in a block, and a local that is
+    // passed from a nested block after its name is declared again.
+    let store = r#"package store
+
+import (
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/sns"
+	"github.com/aws/aws-sdk-go-v2/service/sqs"
+	"example.com/library/db"
+)
+
+type kept struct{}
+
+func (kept) Build() { _ = sns.Options{} }
+
+type shadowed struct{}
+
+func (shadowed) Build() { _ = sqs.Options{} }
+
+type passed struct{}
+
+func (passed) Build() { _ = s3.Options{} }
+
+func Save() {
+	{
+		value := &kept{}
+		_ = value
+	}
+	{
+		value := db.Open()
+		db.Run(value)
+	}
+	hidden := &shadowed{}
+	_ = hidden
+	if true {
+		hidden := db.Open()
+		db.Run(hidden)
+	}
+	value := &passed{}
+	value, err := db.Next()
+	if err == nil {
+		db.Run(value)
+	}
+}
+"#;
+
+    // Act: Analyze it.
+    let result = analyze_program_calling_store(store);
+
+    // Assert: Only the methods of the passed type are used.
+    assert_eq!(
+        code_lines(&result),
+        lines_of_program_using(&[("s3", "S3", "Storage", 20)])
+    );
+}
+
+// Summary: A value that is created through a type alias, or in a literal without its type, uses the
+// library of the type, and an alias that only converts uses nothing.
+#[test]
+fn values_of_aliases_and_elided_literals_are_a_use() {
+    // Arrange: Aliases of a service type and of a built-in type, and elided literals.
+    let store = r#"package store
+
+import (
+	"github.com/aws/aws-sdk-go-v2/service/athena"
+	"github.com/aws/aws-sdk-go-v2/service/glue"
+	"github.com/aws/aws-sdk-go-v2/service/sns"
+	"github.com/aws/aws-sdk-go-v2/service/sqs"
+)
+
+type Options = sqs.Options
+
+type Unmade = sns.Options
+
+type Number = int
+
+var _ = Number(len(sns.ServiceID))
+
+func Save(value Unmade) {
+	_ = Options{}
+	_ = map[string]athena.Options{"a": {}}
+	_ = []glue.Options{0: {}}
+}
+"#;
+
+    // Act: Analyze it.
+    let result = analyze_program_calling_store(store);
+
+    // Assert: The services of the created values are used.
+    assert_eq!(
+        code_lines(&result),
+        lines_of_program_using(&[
+            ("athena", "Athena", "DataProcessing", 20),
+            ("glue", "Glue", "DataProcessing", 21),
+            ("sqs", "SQS", "Queue", 19),
+        ])
+    );
+}
+
+// Summary: A local name hides the outer one only to the end of its scope.
+#[test]
+fn local_names_end_with_their_scopes() {
+    // Arrange: Functions that are called after a local of the same name goes out of scope.
+    let store = r#"package store
+
+import (
+	"github.com/aws/aws-sdk-go-v2/service/kms"
+	"github.com/aws/aws-sdk-go-v2/service/ses"
+	"github.com/aws/aws-sdk-go-v2/service/sns"
+	"github.com/aws/aws-sdk-go-v2/service/sqs"
+)
+
+func blocked() { _ = sns.Options{} }
+
+func tested() { _ = sqs.Options{} }
+
+func cased() { _ = ses.Options{} }
+
+func received() { _ = kms.Options{} }
+
+func Save(first, second chan int) {
+	{
+		blocked := 1
+		_ = blocked
+	}
+	blocked()
+	if tested := 1; tested > 0 {
+	}
+	tested()
+	switch {
+	case true:
+		cased := 1
+		_ = cased
+	case false:
+		cased()
+	}
+	select {
+	case <-first:
+		received := 1
+		_ = received
+	case <-second:
+		received()
+	}
+}
+"#;
+
+    // Act: Analyze it.
+    let result = analyze_program_calling_store(store);
+
+    // Assert: Each function is reached.
+    assert_eq!(
+        code_lines(&result),
+        lines_of_program_using(&[
+            ("kms", "KMS", "CloudService", 16),
+            ("ses", "SES", "Email", 14),
+            ("sns", "SNS", "Topic", 10),
+            ("sqs", "SQS", "Queue", 12),
+        ])
+    );
+}
+
+// Summary: A pointer receiver, a value of a struct literal and a grouped `var` are references.
+#[test]
+fn references_are_found_in_each_way_of_writing() {
+    // Arrange: One use behind each of them.
+    let store = r#"package store
+
+import (
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	"github.com/aws/aws-sdk-go-v2/service/sns"
+	"github.com/aws/aws-sdk-go-v2/service/sqs"
+)
+
+type Repo struct{}
+
+func (r *Repo) Put() { _ = sqs.Options{} }
+
+func notify() { _ = sns.Options{} }
+
+var (
+	client = dynamodb.New(dynamodb.Options{})
+)
+
+type options struct{ send func() }
+
+func Save() {
+	r := &Repo{}
+	r.Put()
+	_ = options{send: notify}
+	_ = client
+}
+"#;
+
+    // Act: Analyze it.
+    let result = analyze_program_calling_store(store);
+
+    // Assert: The three services are used.
+    assert_eq!(
+        code_lines(&result),
+        [
+            ".:main shop Program Go Program [] main.go:5",
+            "uses:dynamodb DynamoDB Database used - store/store.go:16",
+            "uses:sns SNS Topic used - store/store.go:13",
+            "uses:sqs SQS Queue used - store/store.go:11",
+            ".:main -> uses:dynamodb | store/store.go:16",
+            ".:main -> uses:sns | store/store.go:13",
+            ".:main -> uses:sqs | store/store.go:11",
+        ]
+    );
+}
+
+// Summary: Parameters of methods, qualified types and embedded fields that are not the base of a
+// gRPC server reach nothing of the same name.
+#[test]
+fn names_that_only_look_like_those_of_the_package_reach_nothing() {
+    // Arrange: A method parameter, a type of another package and an embedded server.
+    let store = r#"package store
+
+import (
+	"net/http"
+
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/sns"
+	"github.com/aws/aws-sdk-go-v2/service/sqs"
+)
+
+func notify() { _ = sns.Options{} }
+
+type Client struct{}
+
+func (Client) Send() { _ = sns.Options{} }
+
+type worker struct{}
+
+func (worker) Work(notify int) { _ = notify }
+
+type embedding struct{ *http.Server }
+
+func (embedding) Extra() { _ = sqs.Options{} }
+
+func Save() {
+	var client sqs.Client
+	client.Send()
+	_ = worker{}
+	_ = embedding{}
+	_ = s3.Options{}
+}
+"#;
+
+    // Act: Analyze it.
+    let result = analyze_program_calling_store(store);
+
+    // Assert: Only what the function refers to is used.
+    assert_eq!(
+        code_lines(&result),
+        lines_of_program_using(&[("s3", "S3", "Storage", 30)])
+    );
+}
+
+// Summary: Every declaration of the `main` package of a program is reached.
+#[test]
+fn every_declaration_of_the_main_package_is_reached() {
+    // Arrange: A function of the `main` package that nothing calls.
+    let handler = r#"package main
+
+import "github.com/aws/aws-sdk-go-v2/service/sqs"
+
+func handler() { _ = sqs.Options{} }
+"#;
+
+    // Act: Analyze it.
+    let result = analyze_files(&[("app/h.go", handler), ("app/main.go", MAIN)]);
+
+    // Assert: It uses SQS.
+    assert_eq!(
+        code_lines(&result),
+        [
+            "app:main app Program Go Program [] app/main.go:3",
+            "uses:sqs SQS Queue used - app/h.go:5",
+            "app:main -> uses:sqs | app/h.go:5",
+        ]
+    );
+}
+
+// Summary: The package at the root of a module is imported by the module path, and a path that
+// only starts with the same letters is not of the module.
+#[test]
+fn the_module_path_leads_to_the_package_at_its_root() {
+    // Arrange: Imports of the module path and of a longer name.
+    let shop = r#"package shop
+
+import "github.com/aws/aws-sdk-go-v2/service/sqs"
+
+func Save() { _ = sqs.Options{} }
+"#;
+    let other = r#"package store
+
+import "github.com/aws/aws-sdk-go-v2/service/sns"
+
+func Save() { _ = sns.Options{} }
+"#;
+    let main = r#"package main
+
+import (
+	"example.com/shop"
+	"example.com/shopx/store"
+)
+
+func main() {
+	shop.Save()
+	store.Save()
+}
+"#;
+    let files = [
+        ("go.mod", "module example.com/shop\n"),
+        ("shop.go", shop),
+        ("x/store/store.go", other),
+        ("cmd/api/main.go", main),
+    ];
+
+    // Act: Analyze them.
+    let result = analyze_files(&files);
+
+    // Assert: Only the package at the root is reached.
+    assert_eq!(
+        code_lines(&result),
+        [
+            "cmd/api:main api Program Go Program [] cmd/api/main.go:8",
+            "uses:sqs SQS Queue used - shop.go:5",
+            "cmd/api:main -> uses:sqs | shop.go:5",
+        ]
+    );
+}
+
+// Summary: The comments above the package clause are read as Go reads them.
+#[test]
+fn the_lines_above_the_package_clause_are_read() {
+    let cases = [
+        ("block comment", "/* Copyright */\n"),
+        ("byte order mark", "\u{feff}"),
+        (
+            "constraint in a block comment",
+            "/*\n//go:build ignore\n*/\n\n",
+        ),
+        ("unclosed with more", "//go:build (ignore x\n\n"),
+    ];
+    for (name, header) in cases {
+        // Arrange: A program with the header of the case.
+        let main = format!("{header}{MAIN}");
+
+        // Act: Analyze it.
+        let result = analyze_files(&[("app/main.go", &main)]);
+
+        // Assert: It is a program.
+        assert_eq!(
+            program_directories_names_roles(&result),
+            [("app".to_string(), "app".to_string(), Role::Program)],
+            "{name}"
+        );
+    }
+
+    // Arrange: A constraint without spaces, and one below the package clause.
+    let files = [
+        (
+            "joined/main.go",
+            "//go:build integration&&linux\n\npackage main\n\nfunc main() {}\n",
+        ),
+        (
+            "below/main.go",
+            "package main\n\n//go:build ignore\n\nfunc main() {}\n",
+        ),
+    ];
+
+    // Act: Analyze them.
+    let result = analyze_files(&files);
+
+    // Assert: Only the second is a program.
+    assert_eq!(
+        program_directories_names_roles(&result),
+        [("below".to_string(), "below".to_string(), Role::Program)]
+    );
+}
+
+// Summary: The kind of a program follows its role.
+#[test]
+fn the_kind_of_a_program_follows_its_role() {
+    // Arrange: A function, a server and another program.
+    let files = [
+        (
+            "function/main.go",
+            "package main\n\nimport \"github.com/aws/aws-lambda-go/lambda\"\n\nfunc main() { lambda.Start(nil) }\n",
+        ),
+        (
+            "server/main.go",
+            "package main\n\nimport \"net/http\"\n\nfunc main() { http.ListenAndServe(\":80\", nil) }\n",
+        ),
+        ("tool/main.go", MAIN),
+    ];
+
+    // Act: Analyze them.
+    let result = analyze_files(&files);
+
+    // Assert: Each has the kind of its role.
+    assert_eq!(
+        code_lines(&result),
+        [
+            "function:main function Function Go LambdaFunction [] function/main.go:5",
+            "server:main server Server Go Server [] server/main.go:5",
+            "tool:main tool Program Go Program [] tool/main.go:3",
+        ]
+    );
+}
+
+// Summary: An import without an alias has the name of the package, and a library path matches only
+// whole elements.
+#[test]
+fn imports_without_an_alias_are_named_as_their_packages() {
+    // Arrange: Paths whose names differ from their last elements, beside paths that only start
+    // like those of libraries.
+    let store = r#"package store
+
+import (
+	"github.com/anthropics/anthropic-sdk-go"
+	"github.com/go-redis/redis_rate/v10"
+	"github.com/lib/pqueue"
+	"github.com/nats-io/nats.go"
+	"gopkg.in/gomail.v2"
+)
+
+func Save() {
+	anthropic.NewClient()
+	redis_rate.NewLimiter()
+	pqueue.New()
+	nats.Connect("")
+	gomail.NewMessage()
+}
+"#;
+
+    // Act: Analyze it.
+    let result = analyze_program_calling_store(store);
+
+    // Assert: The three libraries are used.
+    assert_eq!(
+        code_lines(&result),
+        lines_of_program_using(&[
+            ("anthropic", "Anthropic", "Ai", 12),
+            ("nats", "NATS", "Broker", 15),
+            ("smtp", "SMTP", "Email", 16),
+        ])
+    );
 }

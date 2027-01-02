@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::sync::mpsc;
 
-use architecture::{Dependency, Diagram, Evidence, Location, Rule};
+use architecture::{Dependency, Diagram, Evidence, Kind, Location, Rule};
 use gpui::{
     Entity, Modifiers, ScrollDelta, TestAppContext, TouchPhase, VisualTestContext, point, size,
 };
@@ -1470,4 +1470,82 @@ fn second_lines_follow_the_language(cx: &mut TestAppContext) {
         ])
     );
     assert!(drawn(cx, "architecture-environment-label:コード".to_string()).is_some());
+
+    // Act: Open the environment picker.
+    click_on(cx, "architecture-environment");
+
+    // Assert: Its entry for the code is in Japanese.
+    assert!(drawn(cx, "architecture-environments-item:コード".to_string()).is_some());
+}
+
+// Summary: What programs use is outside also for the directory at the repository root.
+#[gpui::test]
+fn used_components_are_outside_the_root_directory(cx: &mut TestAppContext) {
+    // Arrange: A module at the root beside another module.
+    let (_dir, root) = tree(&[
+        ("go.mod", "module example.com/api\n"),
+        (
+            "main.go",
+            "package main\n\nimport \"github.com/aws/aws-sdk-go-v2/service/s3\"\n\nfunc main() { _ = s3.Options{} }\n",
+        ),
+        ("batch/go.mod", "module example.com/batch\n"),
+        (
+            "batch/main.go",
+            "package main\n\nimport \"github.com/jackc/pgx/v5\"\n\nfunc main() { pgx.Connect(nil, \"\") }\n",
+        ),
+    ]);
+    let (view, cx) = open(cx, &root, Selection::default());
+
+    // Act: Choose the root directory.
+    click_on(cx, "architecture-directory");
+    click_on(cx, "architecture-directories-item:. (1)");
+    wait(&view, cx);
+
+    // Assert: The program and what it uses are shown, the latter as outside.
+    assert_eq!(
+        details(&view, cx),
+        lines(&[
+            (".:main", "Go · Program", false),
+            ("uses:s3", "Storage", true),
+        ])
+    );
+}
+
+// Summary: Each kind of used component has its label in each language.
+#[test]
+fn each_kind_has_its_label() {
+    // Arrange: The labels of every kind.
+    let cases = [
+        (Kind::Function, "Function", "関数"),
+        (Kind::Container, "Container", "コンテナ"),
+        (Kind::Server, "Server", "サーバー"),
+        (Kind::Database, "Database", "データベース"),
+        (Kind::Cache, "Cache", "キャッシュ"),
+        (Kind::Search, "Search", "検索"),
+        (Kind::Storage, "Storage", "ストレージ"),
+        (Kind::Queue, "Queue", "キュー"),
+        (Kind::Topic, "Topic", "トピック"),
+        (Kind::Stream, "Stream", "ストリーム"),
+        (Kind::Broker, "Message broker", "メッセージブローカー"),
+        (Kind::Event, "Events", "イベント"),
+        (Kind::Workflow, "Workflow", "ワークフロー"),
+        (Kind::Api, "API", "API"),
+        (Kind::LoadBalancer, "Load balancer", "ロードバランサー"),
+        (Kind::Cdn, "CDN", "CDN"),
+        (Kind::Auth, "Authentication", "認証"),
+        (Kind::Email, "Email", "メール"),
+        (Kind::DataProcessing, "Data processing", "データ処理"),
+        (Kind::Ai, "AI", "AI"),
+        (Kind::CloudService, "Cloud service", "クラウドのサービス"),
+        (Kind::ExternalService, "External service", "外部サービス"),
+        (Kind::Program, "Program", "プログラム"),
+    ];
+    for (kind, english, japanese) in cases {
+        // Act: Look the kind up in both languages.
+        let found = [Language::En, Language::Ja]
+            .map(|language| (crate::texts::texts_for(language).used_detail)(kind));
+
+        // Assert: They are the labels of the case.
+        assert_eq!(found, [english, japanese]);
+    }
 }

@@ -75,6 +75,16 @@ pub(super) struct Package {
     pub(super) main_function: Option<(Rc<Path>, usize)>,
     types: HashSet<Rc<str>>,
     blank_variables: Vec<(usize, Vec<Callee>)>,
+    /// The type aliases of types of other packages.
+    type_aliases: HashMap<Rc<str>, (Target, Rc<str>)>,
+    /// The values created of types named in the package, by declaration.
+    created_values: Vec<(usize, CreatedValue)>,
+}
+
+struct CreatedValue {
+    type_name: Rc<str>,
+    path: Rc<Path>,
+    line: usize,
 }
 
 enum Callee {
@@ -92,6 +102,17 @@ struct Imports {
 
 impl Package {
     pub(super) fn finish(&mut self, matters: impl Fn(&Target) -> bool) {
+        for (index, value) in std::mem::take(&mut self.created_values) {
+            if let Some((target, name)) = self.type_aliases.get(&value.type_name) {
+                self.declarations[index].references.push(Reference::Member {
+                    target: target.clone(),
+                    name: name.clone(),
+                    path: value.path,
+                    line: value.line,
+                    is_use: true,
+                });
+            }
+        }
         for declaration in &mut self.declarations {
             let has_dot_imports = !declaration.dot_imports.is_empty();
             declaration.references.retain(|reference| match reference {
@@ -206,8 +227,7 @@ impl Package {
                             .cloned();
                         let mut nodes = vec![spec];
                         if node.kind() == "const_declaration" {
-                            let is_repeated = spec.child_by_field_name("type").is_none()
-                                && spec.child_by_field_name("value").is_none();
+                            let is_repeated = spec.child_by_field_name("value").is_none();
                             if is_repeated {
                                 nodes.extend(typed_or_valued);
                             } else {
@@ -216,6 +236,12 @@ impl Package {
                         }
                         let index =
                             self.declare(&nodes, text, &path, &imports, declared_type.clone());
+                        if spec.kind() == "type_alias"
+                            && let (Some(name), Some(aliased)) =
+                                (&declared_type, aliased_type(spec, text, &imports))
+                        {
+                            self.type_aliases.insert(name.clone(), aliased);
+                        }
                         self.types.extend(declared_type);
                         if is_type {
                             self.declarations[index].is_grpc_server =
@@ -260,15 +286,19 @@ impl Package {
             names: HashSet::new(),
             definitions: HashSet::new(),
             selected: HashSet::new(),
-            local_types: HashMap::new(),
             map_and_array_keys: HashSet::new(),
             created_types: HashSet::new(),
+            created_values: Vec::new(),
             locals: HashMap::new(),
             open: Vec::new(),
         };
         for &node in nodes {
             collector.read(node);
         }
+        let index = self.declarations.len();
+        let created = collector.created_values.into_iter();
+        self.created_values
+            .extend(created.map(|value| (index, value)));
         self.declarations.push(declaration);
         self.declarations.len() - 1
     }
@@ -401,7 +431,6 @@ fn specs(declaration: Node<'_>) -> Vec<Node<'_>> {
 fn embeds_grpc_server(spec: Node<'_>, text: &str) -> bool {
     let Some(fields) = spec
         .child_by_field_name("type")
-        .filter(|written| written.kind() == "struct_type")
         .and_then(|written| written.named_child(0))
     else {
         return false;
@@ -415,6 +444,23 @@ fn embeds_grpc_server(spec: Node<'_>, text: &str) -> bool {
                 name.starts_with("Unimplemented") && name.ends_with("Server")
             })
     })
+}
+
+fn aliased_type(spec: Node<'_>, text: &str, imports: &Imports) -> Option<(Target, Rc<str>)> {
+    let written = spec.child_by_field_name("type")?;
+    let package = written.child_by_field_name("package")?;
+    let name = written.child_by_field_name("name")?;
+    let target = imports.names.get(text_of(package, text))?;
+    Some((target.clone(), text_of(name, text).into()))
+}
+
+/// The field that has the type of the elements of a map, array or slice type.
+fn element_field(written: Node<'_>) -> Option<&'static str> {
+    match written.kind() {
+        "slice_type" | "array_type" | "implicit_length_array_type" => Some("element"),
+        "map_type" => Some("value"),
+        _ => None,
+    }
 }
 
 fn has_elided_literal(body: Node<'_>) -> bool {
@@ -461,6 +507,14 @@ struct Open<'a> {
     end: usize,
 }
 
+/// A range of bytes in which a local name hides the same name outside.
+struct Local<'a> {
+    from: usize,
+    to: usize,
+    /// The type of the literal or `new` that the name is bound to.
+    written_type: Option<Node<'a>>,
+}
+
 /// The walk does not recurse, so deeply nested code cannot overflow the stack.
 struct ReferenceCollector<'a, 'b> {
     text: &'a str,
@@ -471,12 +525,10 @@ struct ReferenceCollector<'a, 'b> {
     /// The identifiers that define a local name.
     definitions: HashSet<usize>,
     selected: HashSet<&'a str>,
-    /// The types of the local names that are bound to a literal or `new`.
-    local_types: HashMap<&'a str, Node<'a>>,
     map_and_array_keys: HashSet<usize>,
     created_types: HashSet<usize>,
-    /// The ranges of bytes in which a local name hides the same name outside.
-    locals: HashMap<&'a str, Vec<(usize, usize)>>,
+    created_values: Vec<CreatedValue>,
+    locals: HashMap<&'a str, Vec<Local<'a>>>,
     open: Vec<Open<'a>>,
 }
 
@@ -613,30 +665,52 @@ impl<'a> ReferenceCollector<'a, '_> {
     }
 
     fn is_local(&self, name: &str, at: usize) -> bool {
-        self.locals
-            .get(name)
-            .is_some_and(|ranges| ranges.iter().any(|&(from, to)| (from..to).contains(&at)))
+        self.locals_at(name, at).next().is_some()
+    }
+
+    fn locals_at(&self, name: &str, at: usize) -> impl Iterator<Item = &Local<'a>> {
+        let named = self.locals.get(name).into_iter().flatten();
+        named.filter(move |local| (local.from..local.to).contains(&at))
+    }
+
+    /// The type of the local of the innermost scope. A name that is declared again in its scope
+    /// stays the same variable, so a binding without a written type keeps the one before.
+    fn written_type_of_local(&self, name: &str, at: usize) -> Option<Node<'a>> {
+        let innermost = self.locals_at(name, at).map(|local| local.to).min()?;
+        self.locals_at(name, at)
+            .filter(|local| local.to == innermost)
+            .filter_map(|local| local.written_type)
+            .last()
     }
 
     fn collect_value_keys(&mut self, literal: Node<'a>) {
-        let is_indexed = literal.child_by_field_name("type").is_some_and(|written| {
-            matches!(
-                written.kind(),
-                "map_type" | "array_type" | "slice_type" | "implicit_length_array_type"
-            )
-        });
-        let Some(body) = literal.child_by_field_name("body") else {
+        let (Some(written), Some(body)) = (
+            literal.child_by_field_name("type"),
+            literal.child_by_field_name("body"),
+        ) else {
             return;
         };
-        if !is_indexed {
-            return;
-        }
-        let mut cursor = body.walk();
-        for element in body.named_children(&mut cursor) {
-            let key = element
-                .child_by_field_name("key")
-                .and_then(|key| key.named_child(0));
-            self.map_and_array_keys.extend(key.map(|key| key.id()));
+        let mut pending = vec![(written, body)];
+        while let Some((written, body)) = pending.pop() {
+            let Some(field) = element_field(written) else {
+                continue;
+            };
+            let element_type = written.child_by_field_name(field);
+            let mut cursor = body.walk();
+            for element in body.named_children(&mut cursor) {
+                let key = element
+                    .child_by_field_name("key")
+                    .and_then(|key| key.named_child(0));
+                self.map_and_array_keys.extend(key.map(|key| key.id()));
+                let value = match element.kind() {
+                    "keyed_element" => element.child_by_field_name("value"),
+                    _ => Some(element),
+                };
+                let inner = value
+                    .and_then(|value| value.named_child(0))
+                    .filter(|value| value.kind() == "literal_value");
+                pending.extend(element_type.zip(inner));
+            }
         }
     }
 
@@ -646,12 +720,7 @@ impl<'a> ReferenceCollector<'a, '_> {
         let Some(mut written) = literal.child_by_field_name("type") else {
             return;
         };
-        let element_field = match written.kind() {
-            "slice_type" | "array_type" | "implicit_length_array_type" => Some("element"),
-            "map_type" => Some("value"),
-            _ => None,
-        };
-        if let Some(field) = element_field {
+        if let Some(field) = element_field(written) {
             let body = literal.child_by_field_name("body");
             if !body.is_some_and(has_elided_literal) {
                 return;
@@ -674,8 +743,13 @@ impl<'a> ReferenceCollector<'a, '_> {
             .named_children(&mut names)
             .zip(right.named_children(&mut values));
         for (name, value) in pairs {
-            if let Some(written) = self.written_type_of(value) {
-                self.local_types.insert(text_of(name, self.text), written);
+            if let Some(written) = self.written_type_of(value)
+                && let Some(local) = self
+                    .locals
+                    .get_mut(text_of(name, self.text))
+                    .and_then(|locals| locals.last_mut())
+            {
+                local.written_type = Some(written);
             }
         }
     }
@@ -719,7 +793,7 @@ impl<'a> ReferenceCollector<'a, '_> {
             };
             let written = self.written_type_of(argument).or_else(|| {
                 let name = named.filter(|named| named.kind() == "identifier")?;
-                self.local_types.get(text_of(name, self.text)).copied()
+                self.written_type_of_local(text_of(name, self.text), name.start_byte())
             });
             if let Some(written) = written {
                 self.pass(written);
@@ -733,7 +807,7 @@ impl<'a> ReferenceCollector<'a, '_> {
                 let name = text_of(written, self.text).into();
                 self.declaration.passed_types.push((None, name));
             }
-            "qualified_type" | "selector_expression" => {
+            "qualified_type" => {
                 let package = written.named_child(0);
                 let name = written.named_child(1);
                 if let (Some(package), Some(name)) = (package, name)
@@ -771,6 +845,13 @@ impl<'a> ReferenceCollector<'a, '_> {
             written = inner;
         }
         self.created_types.insert(written.id());
+        if written.kind() == "type_identifier" {
+            self.created_values.push(CreatedValue {
+                type_name: text_of(written, self.text).into(),
+                path: self.path.clone(),
+                line: line_of(written),
+            });
+        }
     }
 
     fn scope_end_in_function(&self) -> Option<usize> {
@@ -808,7 +889,11 @@ impl<'a> ReferenceCollector<'a, '_> {
         if let Some(to) = to
             && let Some(name) = self.text.get(name.byte_range())
         {
-            self.locals.entry(name).or_default().push((from, to));
+            self.locals.entry(name).or_default().push(Local {
+                from,
+                to,
+                written_type: None,
+            });
         }
     }
 
@@ -822,8 +907,7 @@ impl<'a> ReferenceCollector<'a, '_> {
 
     /// Whether the selector stands where Go allows a field and not a method value.
     fn is_read_as_field(&self, cursor: &TreeCursor<'a>) -> bool {
-        let mut open = self.open.iter().rev();
-        let Some(parent) = open.next() else {
+        let Some(parent) = self.open.last() else {
             return false;
         };
         match parent.kind {
@@ -831,12 +915,7 @@ impl<'a> ReferenceCollector<'a, '_> {
                 cursor.field_name() == Some("operand")
             }
             "unary_expression" | "binary_expression" | "inc_statement" | "dec_statement" => true,
-            "expression_list" => {
-                parent.field == Some("left")
-                    && open
-                        .next()
-                        .is_some_and(|statement| statement.kind == "assignment_statement")
-            }
+            "expression_list" => parent.field == Some("left"),
             _ => false,
         }
     }

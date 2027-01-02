@@ -43,8 +43,8 @@ pub(super) fn header_unless_left_out(text: &str) -> Option<Header<'_>> {
     })
 }
 
-/// The expression of the `//go:build` line above the package clause. Go reads `// +build` lines
-/// only in a file without one, and only those that a blank line follows.
+/// The expression of the `//go:build` line above the package clause. In a file without one, it is
+/// that of the `// +build` lines there that a blank line follows, as Go reads them.
 fn build_constraint(text: &str) -> Option<String> {
     let mut old_lines = Vec::new();
     let mut old_lines_before_blank = 0;
@@ -85,7 +85,7 @@ fn build_constraint(text: &str) -> Option<String> {
 }
 
 /// A `// +build` line as the expression of a `//go:build` line. Spaces are "or", commas are
-/// "and", and a term that is not a tag or a negated tag is the tag `ignore`.
+/// "and", and a term whose tag is not valid has the tag `ignore` in its place.
 fn old_build_line(line: &str) -> Option<String> {
     let terms = line
         .strip_prefix("//")?
@@ -95,16 +95,15 @@ fn old_build_line(line: &str) -> Option<String> {
         return None;
     }
     let tag_or_ignore = |term: &str| {
-        let tag = term.strip_prefix('!').unwrap_or(term);
-        let is_tag = !tag.is_empty()
-            && tag
-                .chars()
-                .all(|c| c.is_alphanumeric() || c == '_' || c == '.');
-        if is_tag {
-            term.to_string()
-        } else {
-            "ignore".to_string()
-        }
+        let (negation, tag) = match term.strip_prefix('!') {
+            Some(tag) if !tag.is_empty() && !tag.starts_with('!') => ("!", tag),
+            _ => ("", term),
+        };
+        let is_tag = tag
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '.');
+        let tag = if is_tag { tag } else { "ignore" };
+        format!("{negation}{tag}")
     };
     let clauses: Vec<String> = terms
         .split_whitespace()
