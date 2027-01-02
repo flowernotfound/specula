@@ -16,7 +16,7 @@ log = "0.4"
 pdf = { path = "../pdf" }
 resvg = { version = "0.49", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
 ui = { path = "../ui" }
-usvg = { version = "0.49", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
+usvg = { version = "0.51", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
 
 [dev-dependencies]
 async-channel = "2.5"
