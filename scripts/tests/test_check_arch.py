@@ -38,6 +38,7 @@ DEPENDENCIES = {
     "file_view": [("ui", None), ("project", None)],
     "markdown_view": [("file_view", None), ("file_view", "dev"), ("ui", None)],
     "architecture_view": [("architecture", None), ("project", None), ("ui", None)],
+    "image_view": [("ui", None)],
     "sidebar": [("ui", None), ("project", None)],
     "workspace": [("terminal_view", None), ("sidebar", None), ("ui", None), ("restore", None)],
     "app": [("workspace", None), ("ui", None), ("ui", "dev"), ("restore", None)],

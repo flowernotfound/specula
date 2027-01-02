@@ -1,0 +1,23 @@
+[package]
+name = "image_view"
+description = "The image view: loading an image file, drawing it, zoom and panning"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[features]
+test-support = ["gpui/test-support", "ui/test-support", "image/png"]
+
+[dependencies]
+gpui = "0.3"
+image = { version = "0.25", default-features = false }
+log = "0.4"
+ui = { path = "../ui" }
+
+[dev-dependencies]
+async-channel = "2.5"
+gpui = { version = "0.3", features = ["test-support"] }
+image = { version = "0.25", default-features = false, features = ["gif", "png"] }
+tempfile = "3"
+ui = { path = "../ui", features = ["test-support"] }

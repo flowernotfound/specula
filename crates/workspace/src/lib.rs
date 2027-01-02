@@ -22,6 +22,8 @@ mod architecture;
 mod closing;
 mod drag;
 mod finder;
+#[cfg(test)]
+mod image_tests;
 mod pane_tree;
 mod panes;
 mod preview;
@@ -431,7 +433,7 @@ impl Workspace {
         if pane
             .tabs
             .get(pane.active)
-            .is_some_and(|tab| tab.file().is_some())
+            .is_some_and(|tab| tab.shows_file())
         {
             self.panes.set_last_file_pane(self.panes.focused());
         }

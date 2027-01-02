@@ -18,6 +18,7 @@ use watch::Changes;
 use crate::pane_tree::{PaneId, Rect};
 use architecture_view::ArchitectureView;
 use file_view::FileView;
+use image_view::ImageView;
 use markdown_view::MarkdownView;
 use project::Position;
 use sidebar::file_tree::{ROW_HEIGHT_PX, RowKind};
@@ -157,6 +158,7 @@ fn bind_view_keys(cx: &mut App) {
     file_view::bind_keys(cx);
     markdown_view::bind_keys(cx);
     architecture_view::bind_keys(cx);
+    image_view::bind_keys(cx);
 }
 
 pub fn folder(name: &str) -> (TempDir, PathBuf) {
@@ -772,6 +774,28 @@ pub fn architecture_views(cx: &mut TestAppContext) -> Vec<Entity<ArchitectureVie
             })
             .collect()
     })
+}
+
+/// The views of the image tabs of the first window, in pane order, then tab order.
+pub fn image_views(cx: &mut TestAppContext) -> Vec<Entity<ImageView>> {
+    with_workspace(cx, |workspace, _, _| {
+        workspace
+            .panes
+            .leaves()
+            .into_iter()
+            .flat_map(|pane| &workspace.panes[pane].tabs)
+            .filter_map(Tab::image)
+            .cloned()
+            .collect()
+    })
+}
+
+pub fn wait_for_images(cx: &mut TestAppContext) {
+    let views = image_views(cx);
+    assert_eventually(cx, "the images are not loaded", |cx| {
+        cx.update(|cx| views.iter().all(|view| !view.read(cx).is_loading()))
+    });
+    draw_frame(cx);
 }
 
 pub fn wait_for_diagrams(cx: &mut TestAppContext) {
