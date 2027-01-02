@@ -19,7 +19,8 @@ fn template(text: &str) -> Vec<String> {
     short(&analyze_files(&[("app/template.yaml", text)]))
 }
 
-// Summary: Each way of writing a use in a template is a dependency from its line.
+// Summary: Each way of writing a use in a template is a dependency from its line, and what SAM
+// ignores is none.
 #[test]
 fn each_form_is_a_dependency() {
     let cases: &[(&str, &str, &[&str])] = &[
@@ -450,6 +451,394 @@ Resources:
                 "T -> Q | Trigger 13",
             ],
         ),
+        (
+            "a reference in a function without a conversion",
+            "Resources:
+  F:
+    Type: AWS::Serverless::Function
+    Properties:
+      Environment:
+        Variables:
+          A: !Base64 {Ref: Q}
+  Q: {Type: AWS::SQS::Queue}
+",
+            &["F -> Q | Reference 7"],
+        ),
+        (
+            "an alias of a function and the API and role that SAM makes",
+            "Resources:
+  F:
+    Type: AWS::Serverless::Function
+    Properties:
+      Events:
+        A:
+          Type: Api
+  G:
+    Type: AWS::Lambda::Function
+    Properties:
+      Environment:
+        Variables:
+          ALIAS: !Ref F.Alias
+          API: !Ref ServerlessRestApi
+  P:
+    Type: AWS::IAM::Policy
+    Properties:
+      Roles: [!Ref FRole]
+      PolicyDocument:
+        Statement:
+          - {Effect: Allow, Action: sqs:SendMessage, Resource: !GetAtt Q.Arn}
+  Q: {Type: AWS::SQS::Queue}
+",
+            &[
+                "F -> Q | IamPolicy 21",
+                "G -> F | Reference 13",
+                "G -> ServerlessRestApi | Reference 14",
+                "ServerlessRestApi -> F | Routing 6",
+            ],
+        ),
+        (
+            "variables and definitions keep the case of their keys",
+            "Resources:
+  F:
+    Type: AWS::Serverless::Function
+    Properties:
+      Environment:
+        Variables:
+          TargetGroupArn: !Ref Q
+  M:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Definition:
+        States:
+          A:
+            Parameters:
+              TargetGroupArn: !GetAtt R.Arn
+  Q: {Type: AWS::SQS::Queue}
+  R: {Type: AWS::SQS::Queue}
+",
+            &["F -> Q | Reference 7", "M -> R | Reference 15"],
+        ),
+        (
+            "DocumentDB and IoT rule events",
+            "Resources:
+  F:
+    Type: AWS::Serverless::Function
+    Properties:
+      Events:
+        A:
+          Type: DocumentDB
+          Properties:
+            Cluster: !GetAtt C.Arn
+        Sensor:
+          Type: IoTRule
+  C: {Type: AWS::DocDB::DBCluster}
+",
+            &["C -> F | Trigger 9", "FSensor -> F | Reference 10"],
+        ),
+        (
+            "an SNS event that turns its queue off",
+            "Resources:
+  F:
+    Type: AWS::Serverless::Function
+    Properties:
+      Events:
+        A:
+          Type: SNS
+          Properties:
+            Topic: !Ref T
+            SqsSubscription: false
+  T: {Type: AWS::SNS::Topic}
+",
+            &["T -> F | Trigger 9"],
+        ),
+        (
+            "two functions of one user pool",
+            "Resources:
+  F:
+    Type: AWS::Serverless::Function
+    Properties:
+      Events:
+        A:
+          Type: Cognito
+          Properties: {UserPool: !Ref P, Trigger: PreSignUp}
+  G:
+    Type: AWS::Serverless::Function
+    Properties:
+      Events:
+        A:
+          Type: Cognito
+          Properties: {UserPool: !Ref P, Trigger: PostConfirmation}
+  P: {Type: AWS::Cognito::UserPool}
+",
+            &["P -> F | Reference 8", "P -> G | Reference 15"],
+        ),
+        (
+            "policies as an ARN of the template and under a condition",
+            "Resources:
+  F:
+    Type: AWS::Serverless::Function
+    Properties:
+      Policies:
+        - !Ref Managed
+        - !If
+          - c
+          - SQSSendMessagePolicy:
+              QueueName: !GetAtt Q2.QueueName
+          - SQSSendMessagePolicy:
+              QueueName: !GetAtt Q3.QueueName
+  Managed:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      PolicyDocument:
+        Statement:
+          - {Effect: Allow, Action: sqs:SendMessage, Resource: !GetAtt Q1.Arn}
+  Q1: {Type: AWS::SQS::Queue}
+  Q2: {Type: AWS::SQS::Queue}
+  Q3: {Type: AWS::SQS::Queue}
+",
+            &[
+                "F -> Q1 | IamPolicy 18",
+                "F -> Q2 | IamPolicy 10",
+                "F -> Q3 | IamPolicy 12",
+            ],
+        ),
+        (
+            "policies that are one document",
+            "Resources:
+  F:
+    Type: AWS::Serverless::Function
+    Properties:
+      Policies:
+        Statement:
+          - {Effect: Allow, Action: sqs:SendMessage, Resource: !GetAtt Q.Arn}
+  Q: {Type: AWS::SQS::Queue}
+",
+            &["F -> Q | IamPolicy 7"],
+        ),
+        (
+            "policies and roles of state machines",
+            "Resources:
+  M:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Policies:
+        - SQSSendMessagePolicy:
+            QueueName: !GetAtt Q.QueueName
+  N:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Role: !GetAtt R.Arn
+      Policies:
+        - SQSSendMessagePolicy:
+            QueueName: !GetAtt Q.QueueName
+  R:
+    Type: AWS::IAM::Role
+    Properties:
+      Policies:
+        - PolicyName: inline
+          PolicyDocument:
+            Statement:
+              - {Effect: Allow, Action: sns:Publish, Resource: !Ref T}
+  Q: {Type: AWS::SQS::Queue}
+  T: {Type: AWS::SNS::Topic}
+",
+            &["M -> Q | IamPolicy 7", "N -> T | IamPolicy 22"],
+        ),
+        (
+            "networks of both kinds of function",
+            "Resources:
+  F:
+    Type: AWS::Serverless::Function
+    Properties:
+      VpcConfig:
+        SecurityGroupIds: [!Ref SamGroup]
+  G:
+    Type: AWS::Lambda::Function
+    Properties:
+      VpcConfig:
+        SecurityGroupIds: [!Ref PlainGroup]
+  Db:
+    Type: AWS::RDS::DBCluster
+    Properties:
+      VpcSecurityGroupIds: [!Ref DbGroup]
+  DbGroup: {Type: AWS::EC2::SecurityGroup}
+  FromSam:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref DbGroup
+      SourceSecurityGroupId: !Ref SamGroup
+  FromPlain:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref DbGroup
+      SourceSecurityGroupId: !Ref PlainGroup
+  SamGroup: {Type: AWS::EC2::SecurityGroup}
+  PlainGroup: {Type: AWS::EC2::SecurityGroup}
+",
+            &["F -> Db | SecurityGroup 21", "G -> Db | SecurityGroup 26"],
+        ),
+        (
+            "a connector to an ARN and a notification of a topic",
+            "Resources:
+  F:
+    Type: AWS::Serverless::Function
+    Connectors:
+      Write:
+        Properties:
+          Destination:
+            Type: AWS::SQS::Queue
+            Arn: !GetAtt Q.Arn
+          Permissions: [Write]
+  B:
+    Type: AWS::S3::Bucket
+    Properties:
+      NotificationConfiguration:
+        TopicConfigurations:
+          - Topic: !Ref T
+  Q: {Type: AWS::SQS::Queue}
+  T: {Type: AWS::SNS::Topic}
+",
+            &["B -> T | Trigger 16", "F -> Q | IamPolicy 9"],
+        ),
+        (
+            "code of a function is not read",
+            "Resources:
+  F:
+    Type: AWS::Lambda::Function
+    Properties:
+      Code:
+        ZipFile: !Sub 'send(${Unread})'
+      Environment:
+        Variables:
+          A: !Ref Q
+  Q: {Type: AWS::SQS::Queue}
+  Unread: {Type: AWS::SQS::Queue}
+",
+            &["F -> Q | Reference 9"],
+        ),
+        (
+            "methods of an API and a schedule",
+            "Resources:
+  Api: {Type: AWS::ApiGateway::RestApi}
+  Call:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref Api
+      Integration:
+        Uri: !Sub 'arn:aws:apigateway:r:lambda:path/${F.Arn}/invocations'
+  Start:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref Api
+      Integration:
+        RequestTemplates:
+          application/json: !Sub '${M}'
+  Nightly:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Target:
+        Arn: !GetAtt F.Arn
+  F: {Type: AWS::Lambda::Function}
+  M: {Type: AWS::StepFunctions::StateMachine}
+",
+            &[
+                "Api -> F | Routing 8",
+                "Api -> M | Routing 15",
+                "Nightly -> F | Reference 20",
+            ],
+        ),
+        (
+            "a managed policy that names its roles",
+            "Resources:
+  F:
+    Type: AWS::Lambda::Function
+    Properties:
+      Role: !GetAtt R.Arn
+  R: {Type: AWS::IAM::Role}
+  P:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Roles: [!Ref R]
+      PolicyDocument:
+        Statement:
+          - {Effect: Allow, Action: sqs:SendMessage, Resource: !GetAtt Q.Arn}
+  Q: {Type: AWS::SQS::Queue}
+",
+            &["F -> Q | IamPolicy 13"],
+        ),
+        (
+            "data sources of AppSync",
+            "Resources:
+  Api: {Type: AWS::AppSync::GraphQLApi}
+  ByFunction:
+    Type: AWS::AppSync::DataSource
+    Properties:
+      ApiId: !GetAtt Api.ApiId
+      LambdaConfig:
+        LambdaFunctionArn: !GetAtt F.Arn
+  ByTable:
+    Type: AWS::AppSync::DataSource
+    Properties:
+      ApiId: !Ref Api
+      DynamoDBConfig:
+        TableName: !Ref D
+  F: {Type: AWS::Lambda::Function}
+  D: {Type: AWS::DynamoDB::Table}
+",
+            &["Api -> D | Routing 14", "Api -> F | Routing 8"],
+        ),
+        (
+            "a service of ECS behind a load balancer",
+            "Resources:
+  Balancer: {Type: AWS::ElasticLoadBalancingV2::LoadBalancer}
+  Listener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref Balancer
+      DefaultActions:
+        - TargetGroupArn: !Ref Group
+  Group:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Targets:
+        - Id: !Ref Server
+  Server: {Type: AWS::EC2::Instance}
+  Service:
+    Type: AWS::ECS::Service
+    Properties:
+      TaskDefinition: !Ref Task
+      LoadBalancers:
+        - TargetGroupArn: !Ref Group
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          SecurityGroups: [!Ref ServiceGroup]
+  Task:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      ContainerDefinitions:
+        - Name: app
+          Secrets:
+            - Name: QUEUE
+              ValueFrom: !Ref Q
+  Db:
+    Type: AWS::RDS::DBCluster
+    Properties:
+      VpcSecurityGroupIds: [!Ref DbGroup]
+  ServiceGroup: {Type: AWS::EC2::SecurityGroup}
+  DbGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      SecurityGroupIngress:
+        - SourceSecurityGroupId: !Ref ServiceGroup
+  Q: {Type: AWS::SQS::Queue}
+",
+            &[
+                "Balancer -> Server | Routing 13",
+                "Balancer -> Service | Routing 20",
+                "Service -> Db | SecurityGroup 41",
+                "Service -> Q | Reference 31",
+            ],
+        ),
     ];
     for (name, text, expected) in cases {
         // Act: Analyze the template.
@@ -604,7 +993,7 @@ fn unknown_types_are_problems() {
     // Act: Analyze the template.
     let result = analyze_files(&[("app/template.yaml", text)]);
 
-    // Assert: The unknown type is counted as written, at its first use.
+    // Assert: The one problem has the unknown type, its two uses and the line of the first.
     assert_eq!(
         result.problems,
         [Problem::UnsupportedResource {
@@ -618,7 +1007,8 @@ fn unknown_types_are_problems() {
     );
 }
 
-// Summary: Templates are named like templates, and generated files are not sources.
+// Summary: A file is a source by its extension, the words of its name or its directory, outside
+// the directories of generated files.
 #[test]
 fn templates_and_configurations_are_sources_by_name() {
     let cases = [
@@ -632,7 +1022,9 @@ fn templates_and_configurations_are_sources_by_name() {
         ("app/samconfig.yaml", true),
         ("app/samples.yaml", false),
         ("app/openapi.yaml", false),
+        ("samconfig.yml", true),
         ("samconfig.json", false),
+        ("app/template.txt", false),
         (".aws-sam/build/template.yaml", false),
         (".aws-sam/build/main.tf", false),
         (".aws-sam/build/taskdef.json", false),
@@ -875,6 +1267,85 @@ fn policy_templates_name_what_they_allow() {
             &[][..],
         ),
         (
+            "a function",
+            "LambdaInvokePolicy: {FunctionName: target}",
+            "AWS::Lambda::Function\n    Properties: {FunctionName: target}",
+            &["F -> T | IamPolicy 6"],
+        ),
+        (
+            "a topic",
+            "SNSPublishMessagePolicy: {TopicName: news}",
+            "AWS::SNS::Topic\n    Properties: {TopicName: news}",
+            &["F -> T | IamPolicy 6"],
+        ),
+        (
+            "a state machine with a name",
+            "StepFunctionsExecutionPolicy: {StateMachineName: flow}",
+            "AWS::Serverless::StateMachine\n    Properties: {Name: flow}",
+            &["F -> T | IamPolicy 6"],
+        ),
+        (
+            "an event bus",
+            "EventBridgePutEventsPolicy: {EventBusName: orders}",
+            "AWS::Events::EventBus\n    Properties: {Name: orders}",
+            &["F -> T | IamPolicy 6"],
+        ),
+        (
+            "a delivery stream",
+            "FirehoseWritePolicy: {DeliveryStreamName: audit}",
+            "AWS::KinesisFirehose::DeliveryStream\n    Properties: {DeliveryStreamName: audit}",
+            &["F -> T | IamPolicy 6"],
+        ),
+        (
+            "a parameter",
+            "SSMParameterReadPolicy: {ParameterName: settings}",
+            "AWS::SQS::Queue\n  Held:\n    Type: AWS::SSM::Parameter\n    \
+             Properties: {Name: settings, Value: !GetAtt T.Arn}",
+            &["F -> T | IamPolicy 6"],
+        ),
+        (
+            "a task definition",
+            "EcsRunTaskPolicy: {TaskDefinition: job}",
+            "AWS::ECS::TaskDefinition\n    Properties: {Family: job}",
+            &["F -> T | IamPolicy 6"],
+        ),
+        (
+            "a search domain",
+            "ElasticsearchHttpPostPolicy: {DomainName: search}",
+            "AWS::OpenSearchService::Domain\n    Properties: {DomainName: search}",
+            &["F -> T | IamPolicy 6"],
+        ),
+        (
+            "a stream to write to",
+            "KinesisCrudPolicy: {StreamName: clicks}",
+            "AWS::Kinesis::Stream\n    Properties: {Name: clicks}",
+            &["F -> T | IamPolicy 6"],
+        ),
+        (
+            "a queue to receive from",
+            "SQSPollerPolicy: {QueueName: jobs}",
+            "AWS::SQS::Queue\n    Properties: {QueueName: jobs}",
+            &["T -> F | IamPolicy 6"],
+        ),
+        (
+            "a stream to receive from",
+            "KinesisStreamReadPolicy: {StreamName: clicks}",
+            "AWS::Kinesis::Stream\n    Properties: {Name: clicks}",
+            &["T -> F | IamPolicy 6"],
+        ),
+        (
+            "the stream of a table",
+            "DynamoDBStreamReadPolicy: {TableName: orders, StreamName: clicks}",
+            "AWS::DynamoDB::Table\n    Properties: {TableName: orders}",
+            &["T -> F | IamPolicy 6"],
+        ),
+        (
+            "a stream of a table that has the name of a Kinesis stream",
+            "DynamoDBStreamReadPolicy: {TableName: orders, StreamName: clicks}",
+            "AWS::Kinesis::Stream\n    Properties: {Name: clicks}",
+            &[],
+        ),
+        (
             "an identity of SES",
             "SESCrudPolicy: {IdentityName: shop.example.com}",
             "AWS::SES::EmailIdentity\n    Properties: {EmailIdentity: shop.example.com}",
@@ -1007,5 +1478,298 @@ resource "aws_lambda_event_source_mapping" "read" {
     assert_eq!(
         dependencies(&from_terraform),
         ["aws_kinesis_stream.events -> aws_lambda_function.read | Trigger main.tf:8"]
+    );
+}
+
+// Summary: A value that a template composes names the resource that it writes, and a NoEcho value
+// names none.
+#[test]
+fn composed_values_name_their_resource() {
+    let cases = [
+        (
+            "Join with its delimiter",
+            "!Join ['-', [orders, !Ref Env]]",
+            "orders-stg",
+            "ordersstg",
+            &["Named"][..],
+        ),
+        (
+            "Join without NoValue",
+            "!Join ['-', [orders, !Ref 'AWS::NoValue', stg]]",
+            "orders-stg",
+            "orders-prd-stg",
+            &["Named"],
+        ),
+        (
+            "Select",
+            "!Select [1, [a-files, b-files]]",
+            "b-files",
+            "a-files",
+            &["Named"],
+        ),
+        (
+            "Split",
+            "!Select [1, !Split ['/', a-files/b-files]]",
+            "b-files",
+            "a-files",
+            &["Named"],
+        ),
+        (
+            "a list parameter with commas",
+            "!Select [1, !Ref Commas]",
+            "b-files",
+            "a-files",
+            &["Named"],
+        ),
+        (
+            "a List type",
+            "!Select [1, !Ref Typed]",
+            "b-files",
+            "a-files",
+            &["Named"],
+        ),
+        (
+            "the account",
+            "!Sub 'shop-${AWS::AccountId}'",
+            "!Sub 'shop-${AWS::AccountId}'",
+            "!Sub 'shop-${AWS::Region}'",
+            &["Named"],
+        ),
+        (
+            "the region",
+            "!Sub 'shop-${AWS::Region}'",
+            "!Sub 'shop-${AWS::Region}'",
+            "!Sub 'shop-${AWS::AccountId}'",
+            &["Named"],
+        ),
+        (
+            "a literal of Sub",
+            "!Sub 'shop-${!Env}'",
+            "'shop-${Env}'",
+            "shop-stg",
+            &["Named"],
+        ),
+        (
+            "NoEcho written with a capital",
+            "!Ref Secret",
+            "a-files",
+            "b-files",
+            &[],
+        ),
+    ];
+    for (name, value, named, other, expected) in cases {
+        // Arrange: A function with a policy for the value, its resource and another bucket.
+        let text = format!(
+            "Parameters:
+  Env: {{Type: String, Default: stg}}
+  Commas: {{Type: CommaDelimitedList, Default: 'a-files,b-files'}}
+  Typed: {{Type: 'List<String>', Default: 'a-files,b-files'}}
+  Secret: {{Type: String, NoEcho: True, Default: a-files}}
+Resources:
+  F:
+    Type: AWS::Serverless::Function
+    Properties:
+      Policies:
+        - S3ReadPolicy:
+            BucketName: {value}
+  Named:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: {named}
+  Other:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: {other}
+"
+        );
+
+        // Act: Analyze the template.
+        let found = template(&text);
+
+        // Assert: The function depends on the buckets of the case.
+        let expected: Vec<String> = expected
+            .iter()
+            .map(|bucket| format!("F -> {bucket} | IamPolicy 12"))
+            .collect();
+        assert_eq!(found, expected, "{name}");
+    }
+}
+
+// Summary: The name of a queue from GetAtt is a part of a longer name.
+#[test]
+fn the_name_of_a_queue_composes_a_name() {
+    // Arrange: A policy for the queue whose name is that of another queue with a suffix.
+    let text = "Resources:
+  F:
+    Type: AWS::Serverless::Function
+    Properties:
+      Policies:
+        - SQSSendMessagePolicy:
+            QueueName: !Sub '${Q.QueueName}-dead'
+  Q:
+    Type: AWS::SQS::Queue
+    Properties: {QueueName: jobs}
+  Dead:
+    Type: AWS::SQS::Queue
+    Properties: {QueueName: jobs-dead}
+";
+
+    // Act: Analyze the template.
+    let found = template(text);
+
+    // Assert: The function depends on the queue with the suffix and on the one it names.
+    assert_eq!(found, ["F -> Dead | IamPolicy 7", "F -> Q | IamPolicy 7"]);
+}
+
+// Summary: Parameters of SSM types and dynamic references of SSM lead through the parameter at
+// their path, and references of other services lead nowhere.
+#[test]
+fn ssm_paths_of_a_template_lead_through_their_parameter() {
+    let terraform = r#"resource "aws_sqs_queue" "jobs" {}
+resource "aws_ssm_parameter" "jobs" {
+  name  = "/shop/jobs_arn"
+  value = aws_sqs_queue.jobs.arn
+}
+resource "aws_sqs_queue" "secret" {}
+resource "aws_ssm_parameter" "secret" {
+  name  = "secretsmanager:/shop/jobs_arn"
+  value = aws_sqs_queue.secret.arn
+}
+"#;
+    let started = &[
+        "envs/staging:aws_sqs_queue.jobs -> app/envs/staging:template.yaml/F \
+                     | Trigger app/envs/staging/template.yaml:11",
+    ][..];
+    let cases: &[(&str, &str, &[&str])] = &[
+        ("a parameter of an SSM type", "!Ref Path", started),
+        ("ssm", "'{{resolve:ssm:/shop/jobs_arn}}'", started),
+        ("a version", "'{{resolve:ssm:/shop/jobs_arn:3}}'", started),
+        (
+            "ssm-secure",
+            "'{{resolve:ssm-secure:/shop/jobs_arn}}'",
+            started,
+        ),
+        (
+            "another service",
+            "'{{resolve:secretsmanager:/shop/jobs_arn}}'",
+            &[],
+        ),
+    ];
+    for &(name, queue, expected) in cases {
+        // Arrange: A function with an event of the queue.
+        let text = format!(
+            "Parameters:
+  Path:
+    Type: AWS::SSM::Parameter::Value<String>
+    Default: /shop/jobs_arn
+Resources:
+  F:
+    Type: AWS::Serverless::Function
+    Properties:
+      Events:
+        A: {{Type: SQS, Properties:
+          {{Queue: {queue}}}}}
+"
+        );
+
+        // Act: Analyze it with the parameters of its environment.
+        let found = dependencies(&analyze_files(&[
+            ("envs/staging/main.tf", terraform),
+            ("app/envs/staging/template.yaml", &text),
+        ]));
+
+        // Assert: The dependencies are those of the case.
+        assert_eq!(found, expected, "{name}");
+    }
+}
+
+// Summary: A component has the logical ID, or the name of its event, on the line of its key, and a
+// repeated ID is one component.
+#[test]
+fn components_have_their_names_and_lines() {
+    // Arrange: An ID that starts with a digit, a schedule event and a repeated ID.
+    let text = "Resources:
+  1Queue:
+    Type: AWS::SQS::Queue
+  F:
+    Type: AWS::Serverless::Function
+    Properties:
+      Environment:
+        Variables:
+          QUEUE: !Ref 1Queue
+      Events:
+        Nightly: {Type: Schedule}
+  Twice:
+    Type: AWS::SNS::Topic
+  Twice:
+    Type: AWS::SQS::Queue
+";
+
+    // Act: Analyze the template.
+    let result = analyze_files(&[("app/template.yaml", text)]);
+
+    // Assert: Each component has its ID, name and line.
+    let found: Vec<(&str, &str, usize)> = result.diagrams[0]
+        .components
+        .iter()
+        .map(|component| {
+            (
+                component.id.as_str(),
+                component.name.as_str(),
+                component.location.line,
+            )
+        })
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("app:template.yaml/1Queue", "1Queue", 2),
+            ("app:template.yaml/F", "F", 4),
+            ("app:template.yaml/FNightly", "Nightly", 11),
+            ("app:template.yaml/Twice", "Twice", 12),
+        ]
+    );
+
+    // Assert: The function refers to the queue and is started by the schedule.
+    assert_eq!(
+        short(&result),
+        ["F -> 1Queue | Reference 9", "FNightly -> F | Trigger 11"]
+    );
+}
+
+// Summary: The sections of Globals for APIs, tables and state machines apply to their resources.
+#[test]
+fn globals_apply_to_their_kinds_of_resource() {
+    // Arrange: A reference in the section of each kind.
+    let text = "Globals:
+  Api:
+    Variables:
+      QUEUE: !Ref ForApi
+  SimpleTable:
+    SSESpecification:
+      KMSMasterKeyId: !Ref ForTable
+  StateMachine:
+    DefinitionSubstitutions:
+      queue: !Ref ForMachine
+Resources:
+  Api: {Type: AWS::Serverless::Api}
+  Table: {Type: AWS::Serverless::SimpleTable}
+  Machine: {Type: AWS::Serverless::StateMachine}
+  ForApi: {Type: AWS::SQS::Queue}
+  ForTable: {Type: AWS::SQS::Queue}
+  ForMachine: {Type: AWS::SQS::Queue}
+";
+
+    // Act: Analyze the template.
+    let found = template(text);
+
+    // Assert: Each resource has the reference of its section.
+    assert_eq!(
+        found,
+        [
+            "Api -> ForApi | Reference 4",
+            "Machine -> ForMachine | Reference 10",
+            "Table -> ForTable | Reference 7",
+        ]
     );
 }
