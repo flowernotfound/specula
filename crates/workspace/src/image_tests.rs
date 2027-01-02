@@ -31,8 +31,7 @@ fn open_image_window(cx: &mut TestAppContext) -> (Fixture, TempDir, PathBuf) {
     (fixture, dir, root)
 }
 
-/// The title, kind and preview flag of every file or image tab of the first window.
-fn tabs(cx: &mut TestAppContext) -> Vec<(String, &'static str, bool)> {
+fn file_tab_rows(cx: &mut TestAppContext) -> Vec<(String, &'static str, bool)> {
     with_workspace(cx, |workspace, _, cx| {
         workspace
             .panes
@@ -142,7 +141,7 @@ fn images_open_as_image_tabs(cx: &mut TestAppContext) {
 
     // Assert: The images are image tabs, beside the text tabs in one pane.
     assert_eq!(
-        tabs(cx),
+        file_tab_rows(cx),
         [
             row("a.png", "image", false),
             row("c.txt", "text", false),
@@ -165,6 +164,8 @@ fn images_open_as_image_tabs(cx: &mut TestAppContext) {
             .count()
     });
     assert_eq!(file_panes, 1);
+
+    // Assert: The image tab has the image icon.
     let id = with_workspace(cx, |workspace, _, _| {
         workspace
             .panes
@@ -191,19 +192,19 @@ fn images_use_the_preview_tab(cx: &mut TestAppContext) {
     open_preview(cx, "a.png");
 
     // Assert: It is in a preview tab.
-    assert_eq!(tabs(cx), [row("a.png", "image", true)]);
+    assert_eq!(file_tab_rows(cx), [row("a.png", "image", true)]);
 
     // Act: Click another image.
     open_preview(cx, "b.PNG");
 
     // Assert: The preview tab shows that one.
-    assert_eq!(tabs(cx), [row("b.PNG", "image", true)]);
+    assert_eq!(file_tab_rows(cx), [row("b.PNG", "image", true)]);
 
     // Act: Double-click it.
     click_file(cx, "b.PNG", 2);
 
     // Assert: The tab is kept.
-    assert_eq!(tabs(cx), [row("b.PNG", "image", false)]);
+    assert_eq!(file_tab_rows(cx), [row("b.PNG", "image", false)]);
 }
 
 // Summary: Closing an image tab removes its image from the atlas.
@@ -293,7 +294,7 @@ fn renaming_follows_the_extension(cx: &mut TestAppContext) {
     rename(cx, &root.join("a.png"), &root.join("z.png"));
 
     // Assert: The same kind of tab has the new path.
-    assert_eq!(tabs(cx), [row("z.png", "image", false)]);
+    assert_eq!(file_tab_rows(cx), [row("z.png", "image", false)]);
     assert_eq!(image_paths(cx), [root.join("z.png")]);
     assert_widths(cx, &[40]);
 
@@ -301,14 +302,14 @@ fn renaming_follows_the_extension(cx: &mut TestAppContext) {
     rename(cx, &root.join("z.png"), &root.join("z.txt"));
 
     // Assert: The tab is a focused text tab.
-    assert_eq!(tabs(cx), [row("z.txt", "text", false)]);
+    assert_eq!(file_tab_rows(cx), [row("z.txt", "text", false)]);
     assert!(active_content_has_focus(cx));
 
     // Act: Rename it back to an image name.
     rename(cx, &root.join("z.txt"), &root.join("z.png"));
 
     // Assert: The tab is a focused image tab again.
-    assert_eq!(tabs(cx), [row("z.png", "image", false)]);
+    assert_eq!(file_tab_rows(cx), [row("z.png", "image", false)]);
     assert!(active_content_has_focus(cx));
     assert_widths(cx, &[40]);
 }
@@ -326,7 +327,7 @@ fn renaming_an_unsaved_text_keeps_its_changes(cx: &mut TestAppContext) {
     rename(cx, &root.join("c.txt"), &root.join("c.png"));
 
     // Assert: The tab is still the text with the change.
-    assert_eq!(tabs(cx), [row("c.png", "text", false)]);
+    assert_eq!(file_tab_rows(cx), [row("c.png", "text", false)]);
     let text = file_views(cx).remove(0);
     assert_eq!(
         cx.update(|cx| text.read(cx).text()).as_deref(),
@@ -346,7 +347,7 @@ fn renaming_onto_an_open_image_closes_its_tab(cx: &mut TestAppContext) {
     rename(cx, &root.join("a.png"), &root.join("e.jpeg"));
 
     // Assert: One tab shows the moved file.
-    assert_eq!(tabs(cx), [row("e.jpeg", "image", false)]);
+    assert_eq!(file_tab_rows(cx), [row("e.jpeg", "image", false)]);
     assert_widths(cx, &[40]);
 }
 
@@ -365,7 +366,7 @@ fn trashing_marks_the_image_tab_as_deleted(cx: &mut TestAppContext) {
 
     // Assert: The title gets the suffix and the image stays.
     assert_eventually(cx, "the tab was not marked", |cx| {
-        tabs(cx) == [row("a.png (Deleted)", "image", false)]
+        file_tab_rows(cx) == [row("a.png (Deleted)", "image", false)]
     });
     assert_eq!(widths(cx), [Some(40)]);
 }
@@ -381,14 +382,20 @@ fn an_open_image_is_not_opened_twice(cx: &mut TestAppContext) {
     // Act: Open the image again.
     open_pinned(cx, "a.png");
 
-    // Assert: There is one tab of each.
+    // Assert: There is one tab of each, and the image tab is active.
     assert_eq!(
-        tabs(cx),
+        file_tab_rows(cx),
         [row("a.png", "image", false), row("c.txt", "text", false)]
     );
+    let active = with_workspace(cx, |workspace, _, cx| {
+        let pane = workspace.panes.focused_pane();
+        pane.tabs[pane.active].title(cx)
+    });
+    assert_eq!(active, "a.png");
 }
 
-// Summary: A file opened from a terminal goes to the pane of the image tab that had the focus.
+// Summary: A file opened while a terminal has the focus goes to the pane of the image tab focused
+// before it.
 #[gpui::test]
 fn a_focused_image_pane_takes_the_next_file(cx: &mut TestAppContext) {
     // Arrange: A text and an image in two panes beside the terminal, the text pane focused last.
@@ -432,13 +439,13 @@ fn renaming_across_kinds_keeps_the_preview_tab(cx: &mut TestAppContext) {
     rename(cx, &root.join("c.txt"), &root.join("c.png"));
 
     // Assert: The image is in a preview tab.
-    assert_eq!(tabs(cx), [row("c.png", "image", true)]);
+    assert_eq!(file_tab_rows(cx), [row("c.png", "image", true)]);
 
     // Act: Rename it back.
     rename(cx, &root.join("c.png"), &root.join("c.txt"));
 
     // Assert: The text is in a preview tab.
-    assert_eq!(tabs(cx), [row("c.txt", "text", true)]);
+    assert_eq!(file_tab_rows(cx), [row("c.txt", "text", true)]);
 }
 
 // Summary: Renaming a Markdown file with a side preview to an image name closes the side preview.
@@ -455,7 +462,7 @@ fn renaming_markdown_to_an_image_closes_its_side_preview(cx: &mut TestAppContext
 
     // Assert: The side preview is gone and the tab shows the image.
     assert!(side_tabs(cx).is_empty());
-    assert_eq!(tabs(cx), [row("note.png", "image", false)]);
+    assert_eq!(file_tab_rows(cx), [row("note.png", "image", false)]);
 }
 
 // Summary: A text outside the folder that is renamed to an image name is watched as an image.

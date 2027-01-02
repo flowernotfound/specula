@@ -147,7 +147,6 @@ impl Tab {
         }
     }
 
-    /// The file the tab shows, as text or as an image.
     pub(super) fn path<'a>(&self, cx: &'a App) -> Option<&'a Path> {
         match &self.content {
             TabContent::File(file) => Some(file.read(cx).path()),
@@ -210,17 +209,16 @@ impl Tab {
     }
 
     pub(super) fn tooltip(&self, cx: &App) -> String {
+        if let Some(path) = self.path(cx) {
+            return tilde_path(path, cx.global::<Launch>().home.as_deref());
+        }
         match &self.content {
-            TabContent::File(file) => {
-                tilde_path(file.read(cx).path(), cx.global::<Launch>().home.as_deref())
-            }
-            TabContent::Image(image) => {
-                tilde_path(image.read(cx).path(), cx.global::<Launch>().home.as_deref())
-            }
             TabContent::Terminal(terminal) => terminal.read(cx).tooltip(),
-            TabContent::SidePreview(_) | TabContent::Architecture(_) | TabContent::Failed(_) => {
-                self.title(cx)
-            }
+            TabContent::File(_)
+            | TabContent::Image(_)
+            | TabContent::SidePreview(_)
+            | TabContent::Architecture(_)
+            | TabContent::Failed(_) => self.title(cx),
         }
     }
 }

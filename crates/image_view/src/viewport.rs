@@ -8,23 +8,18 @@ pub(crate) const MAX_ZOOM: f32 = 20.0;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Viewport {
     pub(crate) zoom: f32,
-    /// Where the top left of the image is, relative to the area.
-    pub(crate) offset: Point<f32>,
+    pub(crate) top_left_in_area: Point<f32>,
 }
 
 impl Viewport {
-    /// Shrinks an image larger than the area to fit, even below `MIN_ZOOM`, and keeps a smaller
-    /// one at its own size.
     pub(crate) fn initial(image: Size<f32>, area: Size<f32>) -> Self {
         Viewport {
-            zoom: fitting(image, area).min(1.0),
-            offset: point(0.0, 0.0),
+            zoom: fitting_zoom(image, area).min(1.0),
+            top_left_in_area: point(0.0, 0.0),
         }
         .clamped(image, area)
     }
 
-    /// Keeps the image pixel under `anchor` where it is, as far as `clamped` allows. The zoom goes
-    /// below `MIN_ZOOM` only down to the fitting zoom or the current one.
     pub(crate) fn zoomed(
         self,
         zoom: f32,
@@ -32,14 +27,13 @@ impl Viewport {
         image: Size<f32>,
         area: Size<f32>,
     ) -> Self {
-        let lowest = MIN_ZOOM.min(fitting(image, area)).min(self.zoom);
-        let zoom = zoom.clamp(lowest, MAX_ZOOM);
+        let zoom = zoom.clamp(lowest_zoom(self.zoom, image, area), MAX_ZOOM);
         let scale = zoom / self.zoom;
         Viewport {
             zoom,
-            offset: point(
-                anchor.x - (anchor.x - self.offset.x) * scale,
-                anchor.y - (anchor.y - self.offset.y) * scale,
+            top_left_in_area: point(
+                anchor.x - (anchor.x - self.top_left_in_area.x) * scale,
+                anchor.y - (anchor.y - self.top_left_in_area.y) * scale,
             ),
         }
         .clamped(image, area)
@@ -48,13 +42,14 @@ impl Viewport {
     pub(crate) fn panned(self, delta: Point<f32>, image: Size<f32>, area: Size<f32>) -> Self {
         Viewport {
             zoom: self.zoom,
-            offset: point(self.offset.x + delta.x, self.offset.y + delta.y),
+            top_left_in_area: point(
+                self.top_left_in_area.x + delta.x,
+                self.top_left_in_area.y + delta.y,
+            ),
         }
         .clamped(image, area)
     }
 
-    /// Centers the image along a direction where it fits, and leaves no gap at either edge along
-    /// a direction where it does not.
     pub(crate) fn clamped(self, image: Size<f32>, area: Size<f32>) -> Self {
         let clamp = |offset: f32, length: f32, room: f32| {
             if length <= room {
@@ -65,16 +60,23 @@ impl Viewport {
         };
         Viewport {
             zoom: self.zoom,
-            offset: point(
-                clamp(self.offset.x, image.width * self.zoom, area.width),
-                clamp(self.offset.y, image.height * self.zoom, area.height),
+            top_left_in_area: point(
+                clamp(self.top_left_in_area.x, image.width * self.zoom, area.width),
+                clamp(
+                    self.top_left_in_area.y,
+                    image.height * self.zoom,
+                    area.height,
+                ),
             ),
         }
     }
 }
 
-/// The zoom at which the whole image fills the area along one direction.
-fn fitting(image: Size<f32>, area: Size<f32>) -> f32 {
+fn lowest_zoom(current: f32, image: Size<f32>, area: Size<f32>) -> f32 {
+    MIN_ZOOM.min(fitting_zoom(image, area)).min(current)
+}
+
+fn fitting_zoom(image: Size<f32>, area: Size<f32>) -> f32 {
     (area.width.max(1.0) / image.width).min(area.height.max(1.0) / image.height)
 }
 
@@ -94,12 +96,19 @@ mod tests {
             ("wide", size(4000.0, 1000.0), 0.25, point(0.0, 125.0)),
             ("tall", size(1000.0, 2000.0), 0.25, point(375.0, 0.0)),
         ];
-        for (name, image, zoom, offset) in cases {
+        for (name, image, zoom, top_left_in_area) in cases {
             // Act: Take the first view.
             let viewport = Viewport::initial(image, area);
 
             // Assert: The zoom and position are those of the case.
-            assert_eq!(viewport, Viewport { zoom, offset }, "{name}");
+            assert_eq!(
+                viewport,
+                Viewport {
+                    zoom,
+                    top_left_in_area
+                },
+                "{name}"
+            );
         }
     }
 
@@ -111,14 +120,14 @@ mod tests {
         let area = size(1000.0, 500.0);
         let start = Viewport {
             zoom: 1.0,
-            offset: point(-100.0, -50.0),
+            top_left_in_area: point(-100.0, -50.0),
         };
 
         // Act: Zoom in about a point away from the center.
         let zoomed = start.zoomed(2.0, point(300.0, 200.0), image, area);
 
         // Assert: The image pixel (400, 250) stays at the anchor.
-        assert_eq!(zoomed.offset, point(-500.0, -300.0));
+        assert_eq!(zoomed.top_left_in_area, point(-500.0, -300.0));
 
         // Act & Assert: The zoom stops at both ends of the range.
         assert_eq!(start.zoomed(100.0, point(0.0, 0.0), image, area).zoom, 20.0);
@@ -150,7 +159,7 @@ mod tests {
         let area = size(1000.0, 500.0);
         let start = Viewport {
             zoom: 0.05,
-            offset: point(400.0, 200.0),
+            top_left_in_area: point(400.0, 200.0),
         };
 
         // Act: Zoom out.
@@ -169,7 +178,7 @@ mod tests {
         let area = size(1000.0, 500.0);
         let start = Viewport {
             zoom: 1.0,
-            offset: point(-500.0, 200.0),
+            top_left_in_area: point(-500.0, 200.0),
         };
 
         // Act: Pan far to both sides.
@@ -177,7 +186,7 @@ mod tests {
         let towards_end = start.panned(point(9000.0, 9000.0), image, area);
 
         // Assert: The edges of the image stop at the edges of the area.
-        assert_eq!(towards_start.offset, point(-2000.0, 200.0));
-        assert_eq!(towards_end.offset, point(0.0, 200.0));
+        assert_eq!(towards_start.top_left_in_area, point(-2000.0, 200.0));
+        assert_eq!(towards_end.top_left_in_area, point(0.0, 200.0));
     }
 }

@@ -15,7 +15,6 @@ use image::{Frame, ImageBuffer, Rgba, imageops};
 #[derive(Debug)]
 pub(crate) enum LoadError {
     UnsupportedFormat,
-    /// There is no file at the path.
     Missing(String),
     Unreadable(String),
 }
@@ -27,19 +26,16 @@ const HEADER_BYTES: u64 = 32;
 /// `gpui_platform_apple` 0.3.0, which GPUI does not expose.
 const MAX_SIDE_PX: u32 = 16_384;
 
-/// A decoded image, which can be held smaller than the file has it.
 pub(crate) struct Picture {
-    /// No side is longer than `MAX_SIDE_PX`.
-    pub(crate) image: Arc<RenderImage>,
-    /// The size of the image in the file, after its orientation is applied.
-    pub(crate) original: Size<DevicePixels>,
+    pub(crate) paintable_image: Arc<RenderImage>,
+    /// The size in the file, after its orientation is applied.
+    pub(crate) original_size: Size<DevicePixels>,
 }
 
 pub(crate) type Loaded = Result<Picture, LoadError>;
 
 pub(crate) type Loading = Pin<Box<dyn Future<Output = Loaded> + Send>>;
 
-/// False also when the file cannot be read, which is left to the loader to report.
 fn has_unsupported_format(path: &Path) -> bool {
     // Opening a named pipe can block forever, so check the file type first.
     if !fs::metadata(path).is_ok_and(|metadata| metadata.is_file()) {
@@ -50,12 +46,14 @@ fn has_unsupported_format(path: &Path) -> bool {
     read.is_ok() && image::guess_format(&header).is_err()
 }
 
-/// Scales every frame down by the same ratio when a side is longer than `MAX_SIDE_PX`.
 fn within_max_side(image: Arc<RenderImage>) -> Picture {
-    let original = image.size(0);
-    let longer = original.width.0.max(original.height.0) as u64;
+    let original_size = image.size(0);
+    let longer = original_size.width.0.max(original_size.height.0) as u64;
     if longer <= u64::from(MAX_SIDE_PX) {
-        return Picture { image, original };
+        return Picture {
+            paintable_image: image,
+            original_size,
+        };
     }
     let scaled = |side: i32| {
         let rounded = (side as u64 * u64::from(MAX_SIDE_PX) + longer / 2) / longer;
@@ -74,14 +72,13 @@ fn within_max_side(image: Arc<RenderImage>) -> Picture {
         })
         .collect();
     Picture {
-        image: Arc::new(RenderImage::new(frames)),
-        original,
+        paintable_image: Arc::new(RenderImage::new(frames)),
+        original_size,
     }
 }
 
-/// Decodes without the asset cache, which is keyed by the path and would return the old image
-/// after the file is rewritten. GPUI's loader hands bytes of no raster format to its SVG decoder, so
-/// those are refused first.
+// GPUI's asset cache is keyed by the path, so it returns the old image after the file is rewritten.
+// GPUI's image loader hands bytes of no raster format to its SVG decoder.
 pub(crate) fn load_file(path: PathBuf, cx: &mut App) -> Loading {
     let load = ImageAssetLoader::load(Resource::Path(path.clone().into()), cx);
     Box::pin(async move {

@@ -63,9 +63,9 @@ impl Workspace {
             };
             let tab = &self.panes[pane].tabs[index];
             let is_image = image_view::is_image(&path);
+            let keeps_text_view = !is_image || tab.dirty_file(cx).is_some();
             match (tab.file().cloned(), tab.image().cloned()) {
-                // A text with unsaved changes stays a text, so the changes are not lost.
-                (Some(file), _) if !is_image || file.read(cx).is_dirty() => {
+                (Some(file), _) if keeps_text_view => {
                     self.follow_file_rename(id, file, path, window, cx)
                 }
                 (_, Some(image)) if is_image => self.follow_image_rename(id, image, path, cx),
@@ -130,7 +130,6 @@ impl Workspace {
         }
     }
 
-    /// Replaces the content of the tab with the view that the new extension calls for.
     fn reopen_tab(&mut self, id: u64, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let had_focus = self.locate_tab(id).is_some_and(|(pane, index)| {
             self.panes[pane].tabs[index]

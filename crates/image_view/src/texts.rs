@@ -7,7 +7,6 @@ pub(crate) struct Texts {
     pub(crate) loading: &'static str,
     pub(crate) failed: &'static str,
     pub(crate) unsupported_format: &'static str,
-    /// Put after the name of a file that was deleted.
     pub(crate) deleted_suffix: &'static str,
 }
 

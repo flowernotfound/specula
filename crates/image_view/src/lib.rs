@@ -68,37 +68,31 @@ enum State {
 #[derive(Clone)]
 enum Failure {
     UnsupportedFormat,
-    /// With what the reader or the decoder said.
-    Unreadable(SharedString),
+    Unreadable { reason: SharedString },
 }
 
 #[derive(Clone, Copy)]
 struct Placement {
-    /// The original size of the image the viewport was made for.
-    image: Size<f32>,
+    original_size: Size<f32>,
     viewport: Viewport,
-    /// Whether the user zoomed or moved the image. Until then the viewport follows the area.
     chosen_by_user: bool,
 }
 
 pub struct ImageView {
     path: PathBuf,
     state: State,
-    /// `None` until the image is first drawn.
     placement: Option<Placement>,
     has_loaded: bool,
     deleted: bool,
-    /// Where the pointer was last, while the left button drags the image.
-    drag: Option<Point<Pixels>>,
+    last_drag_position: Option<Point<Pixels>>,
     area: Bounds<Pixels>,
     focus_handle: FocusHandle,
     loader: Loader,
     load_task: Option<Task<()>>,
 }
 
-/// The size that zoom and position work on, whatever size the image is held at.
 fn original_size(picture: &Picture) -> Size<f32> {
-    let pixels = picture.original;
+    let pixels = picture.original_size;
     size(pixels.width.0 as f32, pixels.height.0 as f32)
 }
 
@@ -110,7 +104,7 @@ impl ImageView {
     fn with_loader(path: PathBuf, loader: Loader, cx: &mut Context<Self>) -> Self {
         cx.on_release(|this, cx| {
             if let State::Loaded(picture) = std::mem::replace(&mut this.state, State::Loading) {
-                cx.drop_image(picture.image, None);
+                cx.drop_image(picture.paintable_image, None);
             }
         })
         .detach();
@@ -120,7 +114,7 @@ impl ImageView {
             placement: None,
             has_loaded: false,
             deleted: false,
-            drag: None,
+            last_drag_position: None,
             area: Bounds::default(),
             focus_handle: cx.focus_handle(),
             loader,
@@ -151,7 +145,6 @@ impl ImageView {
         }
     }
 
-    /// Follows a rename of the file.
     pub fn set_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.path = path;
         self.deleted = false;
@@ -159,8 +152,7 @@ impl ImageView {
         cx.notify();
     }
 
-    /// Reads the file again. The image shown stays until the new one is decoded, and only the
-    /// latest call takes effect.
+    /// The image shown stays until the new one is decoded, and only the latest call takes effect.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         let loading = (self.loader)(self.path.clone(), cx);
         self.load_task = Some(cx.spawn(async move |this, cx| {
@@ -182,14 +174,16 @@ impl ImageView {
                 None
             }
             Err(LoadError::Missing(reason) | LoadError::Unreadable(reason)) => {
-                Some(self.fail(Failure::Unreadable(reason.into())))
+                Some(self.fail(Failure::Unreadable {
+                    reason: reason.into(),
+                }))
             }
             Err(LoadError::UnsupportedFormat) => Some(self.fail(Failure::UnsupportedFormat)),
         };
         if let Some(state) = state
             && let State::Loaded(old) = std::mem::replace(&mut self.state, state)
         {
-            cx.drop_image(old.image, None);
+            cx.drop_image(old.paintable_image, None);
         }
         cx.notify();
     }
@@ -199,13 +193,14 @@ impl ImageView {
             Failure::UnsupportedFormat => {
                 log::warn!("failed to load the image: unsupported format")
             }
-            Failure::Unreadable(reason) => log::warn!("failed to load the image: {reason}"),
+            Failure::Unreadable { reason } => log::warn!("failed to load the image: {reason}"),
         }
         self.deleted = false;
         State::Failed(failure)
     }
 
-    /// `None` until the image has been drawn.
+    /// `None` while the current image is not placed: before it is drawn, and after a reset or a
+    /// new size until the next frame.
     pub fn zoom(&self) -> Option<f32> {
         self.placement().map(|placement| placement.viewport.zoom)
     }
@@ -215,7 +210,7 @@ impl ImageView {
             return None;
         };
         self.placement
-            .filter(|placement| placement.image == original_size(picture))
+            .filter(|placement| placement.original_size == original_size(picture))
     }
 
     fn area_size(&self) -> Size<f32> {
@@ -230,15 +225,14 @@ impl ImageView {
         point(f32::from(relative.x), f32::from(relative.y))
     }
 
-    /// A change that leaves the viewport as it was does not count as the user's.
-    fn change_viewport(
+    fn change_viewport_by_user(
         &mut self,
         cx: &mut Context<Self>,
         change: impl FnOnce(Viewport, Size<f32>, Size<f32>) -> Viewport,
     ) {
         let area = self.area_size();
         if let Some(placement) = self.placement() {
-            let viewport = change(placement.viewport, placement.image, area);
+            let viewport = change(placement.viewport, placement.original_size, area);
             if viewport != placement.viewport {
                 self.placement = Some(Placement {
                     viewport,
@@ -256,7 +250,7 @@ impl ImageView {
     }
 
     fn zoom_by(&mut self, factor: f32, anchor: Point<f32>, cx: &mut Context<Self>) {
-        self.change_viewport(cx, |viewport, image, area| {
+        self.change_viewport_by_user(cx, |viewport, image, area| {
             viewport.zoomed(viewport.zoom * factor, anchor, image, area)
         });
     }
@@ -268,25 +262,25 @@ impl ImageView {
 
     fn pan(&mut self, delta: Point<Pixels>, cx: &mut Context<Self>) {
         let delta = point(f32::from(delta.x), f32::from(delta.y));
-        self.change_viewport(cx, |viewport, image, area| {
+        self.change_viewport_by_user(cx, |viewport, image, area| {
             viewport.panned(delta, image, area)
         });
     }
 
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle, cx);
-        self.drag = Some(event.position);
+        self.last_drag_position = Some(event.position);
     }
 
     fn mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
-        let Some(last) = self.drag else {
+        let Some(last) = self.last_drag_position else {
             return;
         };
         if event.pressed_button != Some(MouseButton::Left) {
-            self.drag = None;
+            self.last_drag_position = None;
             return;
         }
-        self.drag = Some(event.position);
+        self.last_drag_position = Some(event.position);
         self.pan(event.position - last, cx);
     }
 
@@ -305,7 +299,6 @@ impl ImageView {
         self.zoom_by(factor, self.in_area(event.position), cx);
     }
 
-    /// Takes the size of the area for this frame and returns the image and where it goes.
     fn place(
         &mut self,
         area: Bounds<Pixels>,
@@ -315,7 +308,7 @@ impl ImageView {
         let State::Loaded(picture) = &self.state else {
             return None;
         };
-        let image = picture.image.clone();
+        let image = picture.paintable_image.clone();
         let pixels = original_size(picture);
         let area_size = self.area_size();
         let shown = self.placement();
@@ -324,17 +317,21 @@ impl ImageView {
             Some(placement) if chosen_by_user => placement.viewport.clamped(pixels, area_size),
             _ => Viewport::initial(pixels, area_size),
         };
-        // The bar is rendered before the area is known, so a new zoom needs another frame.
+        // GPUI calls `render` before layout.
         if shown.is_none_or(|placement| placement.viewport.zoom != viewport.zoom) {
             window.request_animation_frame();
         }
         self.placement = Some(Placement {
-            image: pixels,
+            original_size: pixels,
             viewport,
             chosen_by_user,
         });
         let drawn = Bounds::new(
-            area.origin + point(px(viewport.offset.x), px(viewport.offset.y)),
+            area.origin
+                + point(
+                    px(viewport.top_left_in_area.x),
+                    px(viewport.top_left_in_area.y),
+                ),
             size(
                 px(pixels.width * viewport.zoom),
                 px(pixels.height * viewport.zoom),
@@ -353,7 +350,7 @@ impl ImageView {
         let released = view.clone();
         window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
             if phase == DispatchPhase::Bubble && event.button == MouseButton::Left {
-                released.update(cx, |view, _| view.drag = None);
+                released.update(cx, |view, _| view.last_drag_position = None);
             }
         });
     }
@@ -404,7 +401,7 @@ impl ImageView {
     }
 
     fn render_bar(&self, picture: &Picture, theme: &Theme) -> impl IntoElement {
-        let pixels = picture.original;
+        let pixels = picture.original_size;
         let dimensions = format!("{} × {}", pixels.width.0, pixels.height.0);
         let zoom = self
             .zoom()
@@ -472,7 +469,7 @@ impl Render for ImageView {
                 let message = texts.failed;
                 let reason = match failure {
                     Failure::UnsupportedFormat => SharedString::from(texts.unsupported_format),
-                    Failure::Unreadable(reason) => reason.clone(),
+                    Failure::Unreadable { reason } => reason.clone(),
                 };
                 let selector = format!("image-view-error:{reason}");
                 root.child(
@@ -503,7 +500,7 @@ impl ImageView {
 
     pub fn loaded_image(&self) -> Option<Arc<RenderImage>> {
         match &self.state {
-            State::Loaded(picture) => Some(picture.image.clone()),
+            State::Loaded(picture) => Some(picture.paintable_image.clone()),
             _ => None,
         }
     }

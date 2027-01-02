@@ -90,8 +90,7 @@ fn keys(cx: &mut VisualTestContext, keystroke: &str, times: usize) {
     draw(cx);
 }
 
-/// The image pixel drawn at `position`.
-fn pixel_at(
+fn image_pixel_at(
     view: &Entity<ImageView>,
     cx: &mut VisualTestContext,
     position: Point<Pixels>,
@@ -222,7 +221,7 @@ fn pinch_and_command_scroll_keep_the_pointed_pixel(cx: &mut TestAppContext) {
 
     // Assert: The same pixel is under the pointer.
     assert_eq!(zoom(&view, cx), 2.0);
-    assert_close(pixel_at(&view, cx, pointer), (200.0, 150.0));
+    assert_close(image_pixel_at(&view, cx, pointer), (200.0, 150.0));
 
     // Act: Scroll up by one doubling with the command key.
     cx.simulate_event(ScrollEvent {
@@ -235,7 +234,7 @@ fn pinch_and_command_scroll_keep_the_pointed_pixel(cx: &mut TestAppContext) {
 
     // Assert: The same pixel is still under the pointer.
     assert_eq!(zoom(&view, cx), 4.0);
-    assert_close(pixel_at(&view, cx, pointer), (200.0, 150.0));
+    assert_close(image_pixel_at(&view, cx, pointer), (200.0, 150.0));
 }
 
 // Summary: Scrolling and dragging move an image larger than the area, and stop at its edges.
@@ -390,6 +389,13 @@ fn only_the_latest_load_is_shown(cx: &mut TestAppContext) {
     assert_eq!(width_of(&view, cx), Some(60));
 }
 
+fn unreadable_reason(view: &Entity<ImageView>, cx: &mut VisualTestContext) -> String {
+    view.read_with(cx, |view, _| match &view.state {
+        State::Failed(Failure::Unreadable { reason }) => reason.to_string(),
+        _ => String::new(),
+    })
+}
+
 // Summary: A file that cannot be decoded shows the failure and the decoder's reason, also when a
 // reload finds it so, and the next reload recovers.
 #[gpui::test]
@@ -405,10 +411,7 @@ fn a_broken_file_shows_why_and_recovers(cx: &mut TestAppContext) {
         cx,
         "image-view-failed:Couldn't load the image".to_string()
     ));
-    let reason = view.read_with(cx, |view, _| match &view.state {
-        State::Failed(Failure::Unreadable(reason)) => reason.to_string(),
-        _ => String::new(),
-    });
+    let reason = unreadable_reason(&view, cx);
     assert!(!reason.is_empty());
     assert!(is_drawn(cx, format!("image-view-error:{reason}")));
 
@@ -432,11 +435,14 @@ fn a_broken_file_shows_why_and_recovers(cx: &mut TestAppContext) {
     });
     draw(cx);
 
-    // Assert: The failure is shown and the old image left the atlas.
+    // Assert: The failure and its reason are shown, and the old image left the atlas.
     assert!(is_drawn(
         cx,
         "image-view-failed:Couldn't load the image".to_string()
     ));
+    let reason = unreadable_reason(&view, cx);
+    assert!(!reason.is_empty());
+    assert!(is_drawn(cx, format!("image-view-error:{reason}")));
     assert!(!in_atlas(cx, &old));
 }
 
@@ -653,11 +659,11 @@ fn a_huge_image_fits_below_the_smallest_zoom(cx: &mut TestAppContext) {
     assert_eq!(zoom(&view, cx), 0.04);
 }
 
-// Summary: Bytes of no raster format, SVG included, fail as an unsupported format under an image
-// extension.
+// Summary: Bytes of no raster format, SVG and an empty file included, fail as an unsupported format
+// under an image extension.
 #[gpui::test]
 fn an_unsupported_format_is_said_so(cx: &mut TestAppContext) {
-    // Arrange: A text and an SVG, each named as a PNG.
+    // Arrange: A text, an SVG and an empty file, each named as a PNG.
     let cases: [&[u8]; 3] = [
         b"not an image\n",
         b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"4\" height=\"4\"/>",
@@ -693,10 +699,9 @@ fn every_image_extension_has_the_image_icon() {
     }
 }
 
-/// Puts the view away from the top left of the window.
-struct Offset(Entity<ImageView>);
+struct OffsetFromWindowOrigin(Entity<ImageView>);
 
-impl Render for Offset {
+impl Render for OffsetFromWindowOrigin {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
             .size_full()
@@ -716,7 +721,7 @@ fn open_offset<'a>(
     });
     let path = path.to_path_buf();
     let window = cx.open_window(size(px(WIDTH), px(HEIGHT)), |_, cx| {
-        Offset(cx.new(|cx| ImageView::new(path, cx)))
+        OffsetFromWindowOrigin(cx.new(|cx| ImageView::new(path, cx)))
     });
     let view = window
         .root(cx)
@@ -766,7 +771,7 @@ fn the_pointer_anchor_is_taken_from_the_origin_of_the_area(cx: &mut TestAppConte
 
     // Assert: The same pixel is under the pointer.
     assert_eq!(zoom(&view, cx), 2.0);
-    assert_close(pixel_at(&view, cx, pointer), (200.0, 150.0));
+    assert_close(image_pixel_at(&view, cx, pointer), (200.0, 150.0));
 
     // Act: Scroll up by one doubling with the command key.
     cx.simulate_event(ScrollEvent {
@@ -779,7 +784,7 @@ fn the_pointer_anchor_is_taken_from_the_origin_of_the_area(cx: &mut TestAppConte
 
     // Assert: The same pixel is still under the pointer.
     assert_eq!(zoom(&view, cx), 4.0);
-    assert_close(pixel_at(&view, cx, pointer), (200.0, 150.0));
+    assert_close(image_pixel_at(&view, cx, pointer), (200.0, 150.0));
 }
 
 // Summary: The zoom keys keep the pixel at the center of the area.
@@ -796,19 +801,19 @@ fn the_zoom_keys_keep_the_center_of_the_area(cx: &mut TestAppContext) {
         ..Default::default()
     });
     draw(cx);
-    let before = pixel_at(&view, cx, center);
+    let before = image_pixel_at(&view, cx, center);
 
     // Act: Zoom in.
     keys(cx, "cmd-=", 1);
 
     // Assert: The same pixel is at the center.
-    assert_close(pixel_at(&view, cx, center), before);
+    assert_close(image_pixel_at(&view, cx, center), before);
 
     // Act: Zoom out.
     keys(cx, "cmd--", 1);
 
     // Assert: The same pixel is at the center.
-    assert_close(pixel_at(&view, cx, center), before);
+    assert_close(image_pixel_at(&view, cx, center), before);
 }
 
 // Summary: The pointer no longer moves the image after the button is released, even when it comes
@@ -832,6 +837,93 @@ fn releasing_the_button_ends_the_drag(cx: &mut TestAppContext) {
 
     // Assert: The image stays.
     assert_eq!(picture(cx), released);
+}
+
+// Summary: A move without the left button ends the drag, so a later move with it pressed does not
+// pan.
+#[gpui::test]
+fn a_move_without_the_button_ends_the_drag(cx: &mut TestAppContext) {
+    // Arrange: An overflowing image with the button pressed on it and never released.
+    let (_dir, path) = file("a.png", &png(800, 600));
+    let (_view, cx) = open(cx, &path);
+    pinch(cx, point(px(400.0), px(300.0)), 1.0);
+    let pressed = picture(cx);
+    cx.simulate_mouse_down(
+        point(px(400.0), px(300.0)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+
+    // Act: Move with no button.
+    cx.simulate_mouse_move(point(px(450.0), px(340.0)), None, Modifiers::default());
+    draw(cx);
+
+    // Assert: The image stays.
+    assert_eq!(picture(cx), pressed);
+
+    // Act: Move with the left button pressed.
+    cx.simulate_mouse_move(
+        point(px(100.0), px(100.0)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    draw(cx);
+
+    // Assert: The image stays.
+    assert_eq!(picture(cx), pressed);
+}
+
+// Summary: A named pipe with an image extension fails to load without waiting for a writer.
+#[gpui::test]
+fn a_named_pipe_fails_without_blocking(cx: &mut TestAppContext) {
+    // Arrange: A named pipe that nothing writes to.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.png");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let mut loading = cx.update(|cx| load_file(path, cx));
+
+    // Act: Load it on a thread, so that a blocked read does not hang the test.
+    let load = std::thread::spawn(move || {
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        match loading.as_mut().poll(&mut context) {
+            std::task::Poll::Ready(loaded) => loaded.err(),
+            std::task::Poll::Pending => None,
+        }
+    });
+    ui::test_support::assert_eventually(cx, "the load is blocked", |_| load.is_finished());
+
+    // Assert: The failure is that the file cannot be read.
+    let error = load.join().unwrap();
+    assert!(
+        matches!(&error, Some(LoadError::Unreadable(reason)) if reason.contains("not a regular file")),
+        "{error:?}"
+    );
+}
+
+// Summary: The failure of a file in no supported format is said in Japanese when the screens are.
+#[gpui::test]
+fn the_failure_is_said_in_japanese(cx: &mut TestAppContext) {
+    // Arrange: A text named as a PNG, shown as a failure.
+    let (_dir, path) = file("a.png", b"not an image\n");
+    let (_view, cx) = open(cx, &path);
+
+    // Act: Switch the screens to Japanese.
+    cx.update(|_, cx| ui::test_support::use_language(cx, ui::settings::Language::Ja));
+    draw(cx);
+
+    // Assert: The message and the reason are in Japanese.
+    assert!(is_drawn(
+        cx,
+        "image-view-failed:画像を読み込めません".to_string()
+    ));
+    assert!(is_drawn(
+        cx,
+        "image-view-error:対応している画像の形式ではありません".to_string()
+    ));
 }
 
 // Summary: A file that does not exist from the start shows the failure.
@@ -878,7 +970,7 @@ fn a_file_written_back_loses_the_deleted_mark(cx: &mut TestAppContext) {
 // Summary: The bar gets the zoom on the next frame, after opening and after a resize.
 #[gpui::test]
 fn the_bar_asks_for_a_frame_for_a_new_zoom(cx: &mut TestAppContext) {
-    // Arrange: A window whose image is not loaded yet.
+    // Arrange: A window that has shown a large image, before the frame it asks for.
     let (_dir, path) = file("a.png", &png(1600, 400));
     let (view, cx) = show(cx, move |cx| ImageView::new(path, cx));
     let next_frame = |cx: &mut VisualTestContext| {
@@ -887,10 +979,11 @@ fn the_bar_asks_for_a_frame_for_a_new_zoom(cx: &mut TestAppContext) {
         cx.run_until_parked();
     };
 
-    // Act: Let the image load and deliver the frame it asks for.
     assert_eventually_in(&view, cx, "the image was not loaded", |view| {
         !view.is_loading()
     });
+
+    // Act: Deliver the frame.
     next_frame(cx);
 
     // Assert: The bar has the zoom.
@@ -962,7 +1055,9 @@ fn every_frame_of_an_oversized_animation_is_scaled_down(cx: &mut TestAppContext)
         assert_eq!((size.width.0, size.height.0), (16384, 2), "{index}");
         assert_eq!(image.delay(index).numer_denom_ms(), (delay, 1), "{index}");
     }
-    assert_ne!(image.as_bytes(0), image.as_bytes(1));
+    let first_pixel = |index| image.as_bytes(index).map(|bytes| &bytes[..4]);
+    assert_eq!(first_pixel(0), Some(&[0, 0, 200, 255][..]));
+    assert_eq!(first_pixel(1), Some(&[0, 0, 20, 255][..]));
 }
 
 // Summary: A reload with another original size starts the zoom over, even when the scaled-down

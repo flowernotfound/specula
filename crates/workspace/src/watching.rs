@@ -97,11 +97,10 @@ impl Watch {
         })
     }
 
-    /// Calls `reload` when the file at `path` changes. Stops when `reload` returns false.
     fn single(
         path: PathBuf,
         cx: &mut Context<Workspace>,
-        mut reload: impl FnMut(&mut AsyncApp) -> bool + 'static,
+        mut reload_while_alive: impl FnMut(&mut AsyncApp) -> bool + 'static,
     ) -> Option<Watch> {
         let parent = path.parent()?.to_path_buf();
         Watch::start(&parent, false, cx, move |changes, _, cx| {
@@ -112,7 +111,7 @@ impl Watch {
                 Changes::Rescan => true,
                 Changes::Paths(paths) => paths.contains(&path),
             };
-            !affected || reload(cx)
+            !affected || reload_while_alive(cx)
         })
     }
 }

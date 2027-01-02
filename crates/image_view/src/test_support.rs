@@ -4,7 +4,6 @@ use std::io::Cursor;
 
 use image::{ImageFormat, Rgba, RgbaImage};
 
-/// The bytes of a PNG file of a single color.
 pub fn png(width: u32, height: u32) -> Vec<u8> {
     let mut bytes = Cursor::new(Vec::new());
     RgbaImage::from_pixel(width, height, Rgba([200, 30, 30, 255]))
