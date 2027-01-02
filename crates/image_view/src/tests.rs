@@ -1081,3 +1081,581 @@ fn reload_compares_the_original_sizes(cx: &mut TestAppContext) {
     // Assert: The zoom is the fit of the new original size.
     assert_eq!(zoom(&view, cx), 800.0 / 18000.0);
 }
+
+const SMALL_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20">
+    <rect width="40" height="20" fill="red"/>
+</svg>"#;
+const WIDER_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="60" height="30">
+    <rect width="60" height="30" fill="red"/>
+</svg>"#;
+const BROKEN_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="40""#;
+
+fn open_svg<'a>(
+    cx: &'a mut TestAppContext,
+    text: &str,
+) -> (Entity<ImageView>, &'a mut VisualTestContext) {
+    let (view, cx) = show(cx, |cx| ImageView::svg(PathBuf::from("/nowhere/a.svg"), cx));
+    set_text(&view, cx, text);
+    (view, cx)
+}
+
+fn set_text(view: &Entity<ImageView>, cx: &mut VisualTestContext, text: &str) {
+    let text = text.to_owned();
+    view.update(cx, |view, cx| view.set_svg_text(text, cx));
+    cx.run_until_parked();
+    draw(cx);
+}
+
+fn settle_scale(cx: &mut VisualTestContext) {
+    cx.executor().advance_clock(SCALE_SETTLE_DELAY);
+    cx.run_until_parked();
+    draw(cx);
+}
+
+fn pixels_of(view: &Entity<ImageView>, cx: &mut VisualTestContext) -> (i32, i32) {
+    let size = image_of(view, cx).size(0);
+    (size.width.0, size.height.0)
+}
+
+fn svg_error(view: &Entity<ImageView>, cx: &mut VisualTestContext) -> Option<String> {
+    view.read_with(cx, |view, _| match &view.source {
+        Source::SvgText(svg) => svg.error.as_ref().map(ToString::to_string),
+        Source::File(_) => None,
+    })
+}
+
+// Summary: An SVG is drawn at the size it declares, with pixels for the scale of the screen.
+#[gpui::test]
+fn an_svg_is_drawn_at_its_size(cx: &mut TestAppContext) {
+    // Act: Give an SVG of 40 by 20, and let the scale settle on a screen of scale 2.
+    let (view, cx) = open_svg(cx, SMALL_SVG);
+    settle_scale(cx);
+
+    // Assert: The picture is 40 by 20 on the screen and 80 by 40 in pixels.
+    assert_eq!(
+        bounds(cx, "image-view-picture").size,
+        size(px(40.0), px(20.0))
+    );
+    assert!(is_drawn(cx, "image-view-size:40 × 20".to_string()));
+    assert_eq!(pixels_of(&view, cx), (80, 40));
+}
+
+// Summary: A text that cannot be parsed keeps the last picture and shows why, also after a zoom,
+// until a text that can be parsed replaces both.
+#[gpui::test]
+fn a_broken_text_keeps_the_last_picture(cx: &mut TestAppContext) {
+    // Arrange: A drawn SVG.
+    let (view, cx) = open_svg(cx, SMALL_SVG);
+    settle_scale(cx);
+    let drawn = image_of(&view, cx);
+
+    // Act: Give a text cut short.
+    set_text(&view, cx, BROKEN_SVG);
+
+    // Assert: The same picture stays, and the reason is drawn.
+    assert_eq!(image_of(&view, cx).id, drawn.id);
+    let reason = svg_error(&view, cx).expect("a reason");
+    assert!(is_drawn(cx, format!("image-view-svg-error:{reason}")));
+
+    // Act: Zoom in and let the scale settle.
+    keys(cx, "cmd-=", 1);
+    settle_scale(cx);
+
+    // Assert: The last SVG is redrawn larger, and the reason stays.
+    assert_eq!(pixels_of(&view, cx), (96, 48));
+    assert!(is_drawn(cx, format!("image-view-svg-error:{reason}")));
+
+    // Act: Give a text that can be parsed.
+    set_text(&view, cx, WIDER_SVG);
+
+    // Assert: The new picture is drawn and the reason is gone.
+    assert_eq!(
+        view.read_with(cx, |view, _| view.original_size()),
+        Some(size(60.0, 30.0))
+    );
+    assert_eq!(svg_error(&view, cx), None);
+    assert!(!is_drawn(cx, format!("image-view-svg-error:{reason}")));
+}
+
+// Summary: A view that never had a readable text shows the failure and its reason.
+#[gpui::test]
+fn a_text_never_parsed_shows_the_failure(cx: &mut TestAppContext) {
+    // Act: Give a text cut short to a new view.
+    let (view, cx) = open_svg(cx, BROKEN_SVG);
+
+    // Assert: The failure and a reason are drawn.
+    assert!(is_drawn(
+        cx,
+        "image-view-failed:Couldn't load the image".to_string()
+    ));
+    let reason = unreadable_reason(&view, cx);
+    assert!(!reason.is_empty());
+    assert!(is_drawn(cx, format!("image-view-error:{reason}")));
+}
+
+// Summary: A text still being drawn when the text becomes unavailable does not replace the failure.
+#[gpui::test]
+fn a_drawing_under_way_does_not_replace_the_unavailable_text(cx: &mut TestAppContext) {
+    // Arrange: A new view of SVG text.
+    let (view, cx) = show(cx, |cx| ImageView::svg(PathBuf::from("/nowhere/a.svg"), cx));
+
+    // Act: Give a text, and say it is unavailable without letting the drawing finish.
+    view.update(cx, |view, cx| {
+        view.set_svg_text(SMALL_SVG.to_owned(), cx);
+        view.set_svg_unavailable(|_| "gone".to_owned(), cx);
+    });
+    cx.run_until_parked();
+    draw(cx);
+
+    // Assert: The failure and its reason are drawn.
+    assert_eq!(view.read_with(cx, |view, _| view.original_size()), None);
+    assert!(is_drawn(cx, "image-view-error:gone".to_string()));
+}
+
+// Summary: A text given after the text was unavailable ends the failure at once.
+#[gpui::test]
+fn a_new_text_ends_the_unavailable_failure(cx: &mut TestAppContext) {
+    // Arrange: A view that says its text is unavailable.
+    let (view, cx) = show(cx, |cx| ImageView::svg(PathBuf::from("/nowhere/a.svg"), cx));
+    view.update(cx, |view, cx| {
+        view.set_svg_unavailable(|_| "gone".to_owned(), cx)
+    });
+    draw(cx);
+
+    // Act: Give a text, without letting the drawing finish.
+    let loading = view.update(cx, |view, cx| {
+        view.set_svg_text(SMALL_SVG.to_owned(), cx);
+        view.is_loading()
+    });
+
+    // Assert: The view is loading.
+    assert!(loading);
+}
+
+// Summary: A text given while an earlier one is being drawn is the one shown.
+#[gpui::test]
+fn the_latest_text_is_shown(cx: &mut TestAppContext) {
+    // Arrange: A new view of SVG text.
+    let (view, cx) = show(cx, |cx| ImageView::svg(PathBuf::from("/nowhere/a.svg"), cx));
+
+    // Act: Give two texts without letting the first finish.
+    view.update(cx, |view, cx| {
+        view.set_svg_text(SMALL_SVG.to_owned(), cx);
+        view.set_svg_text(WIDER_SVG.to_owned(), cx);
+    });
+    cx.run_until_parked();
+
+    // Assert: The second one is shown.
+    assert_eq!(
+        view.read_with(cx, |view, _| view.original_size()),
+        Some(size(60.0, 30.0))
+    );
+}
+
+// Summary: A scale that settles while the SVG is being drawn is drawn once that drawing ends.
+#[gpui::test]
+fn a_scale_settled_during_a_drawing_is_drawn_after_it(cx: &mut TestAppContext) {
+    // Arrange: A drawn SVG on a screen of scale 2.
+    let (view, cx) = open_svg(cx, SMALL_SVG);
+    settle_scale(cx);
+
+    // Act: Give a wider text, and settle a scale of 4 as the timer does, before the drawing ends.
+    let was_drawing = view.update(cx, |view, cx| {
+        view.set_svg_text(WIDER_SVG.to_owned(), cx);
+        let Source::SvgText(svg) = &mut view.source else {
+            panic!("the view is not of SVG text");
+        };
+        let was_drawing = svg.rendering;
+        svg.settled_scale = 4.0;
+        view.render_svg(cx);
+        was_drawing
+    });
+    cx.run_until_parked();
+
+    // Assert: The scale settled during a drawing, and the wider picture has the pixels of the new
+    // scale.
+    assert!(was_drawing);
+    assert_eq!(pixels_of(&view, cx), (240, 120));
+}
+
+// Summary: Zooms that follow each other within the settle delay are drawn only after the last one
+// has settled.
+#[gpui::test]
+fn zooming_without_a_pause_does_not_redraw_the_svg(cx: &mut TestAppContext) {
+    // Arrange: A drawn SVG of 40 by 20 on a screen of scale 2.
+    let (view, cx) = open_svg(cx, SMALL_SVG);
+    settle_scale(cx);
+
+    for _ in 0..3 {
+        // Act: Zoom in, and let less than the settle delay pass.
+        keys(cx, "cmd-=", 1);
+        cx.executor().advance_clock(SCALE_SETTLE_DELAY * 2 / 3);
+        cx.run_until_parked();
+
+        // Assert: The pixels are still those of the first view.
+        assert_eq!(pixels_of(&view, cx), (80, 40));
+    }
+
+    // Act: Let the last zoom settle.
+    settle_scale(cx);
+
+    // Assert: The pixels are those of the last zoom.
+    assert_eq!(pixels_of(&view, cx), (139, 70));
+}
+
+// Summary: After a zoom the SVG is redrawn with pixels for the new zoom, once the zoom has settled.
+#[gpui::test]
+fn zooming_redraws_the_svg_after_it_settles(cx: &mut TestAppContext) {
+    // Arrange: A drawn SVG of 40 by 20 on a screen of scale 2.
+    let (view, cx) = open_svg(cx, SMALL_SVG);
+    settle_scale(cx);
+
+    // Act: Zoom in three times.
+    keys(cx, "cmd-=", 3);
+
+    // Assert: The pixels are still those of the first view.
+    assert_eq!(pixels_of(&view, cx), (80, 40));
+
+    // Act: Let the zoom settle.
+    settle_scale(cx);
+
+    // Assert: There are 1.728 times as many pixels on each side, and the zoom is kept.
+    assert_eq!(pixels_of(&view, cx), (139, 70));
+    assert!((zoom(&view, cx) - 1.728).abs() < 1e-4);
+}
+
+// Summary: The pixels of a side stop at 16384 however far the SVG is zoomed.
+#[gpui::test]
+fn pixels_stop_at_the_largest_side(cx: &mut TestAppContext) {
+    // Arrange: A thin SVG 1000 wide.
+    let thin = r#"<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="1"/>"#;
+    let (view, cx) = open_svg(cx, thin);
+
+    // Act: Zoom to 2000% and let it settle.
+    keys(cx, "cmd-=", 40);
+    settle_scale(cx);
+
+    // Assert: The longer side is at the limit.
+    assert_eq!(zoom(&view, cx), 20.0);
+    assert_eq!(pixels_of(&view, cx), (16384, 17));
+}
+
+// Summary: The pixels of the whole picture stop at 32,000,000 however far the SVG is zoomed, and
+// the size and zoom stay those of the SVG.
+#[gpui::test]
+fn pixels_stop_at_the_largest_total(cx: &mut TestAppContext) {
+    // Arrange: A square SVG 1000 wide.
+    let square = r#"<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="1000"/>"#;
+    let (view, cx) = open_svg(cx, square);
+
+    // Act: Zoom to 2000% and let it settle.
+    keys(cx, "cmd-=", 40);
+    settle_scale(cx);
+
+    // Assert: The pixels are the largest square within the limit, shown at 2000% of 1000.
+    assert_eq!(pixels_of(&view, cx), (5656, 5656));
+    assert_eq!(zoom(&view, cx), 20.0);
+    assert_eq!(
+        bounds(cx, "image-view-picture").size,
+        size(px(20000.0), px(20000.0))
+    );
+    assert!(is_drawn(cx, "image-view-size:1000 × 1000".to_string()));
+}
+
+// Summary: A redrawn picture and the picture of a closed view leave the atlas.
+#[gpui::test]
+fn old_svg_pictures_are_released(cx: &mut TestAppContext) {
+    // Arrange: A view of SVG text drawn inside a window that stays, and its picture.
+    let (view, cx) = open_svg(cx, SMALL_SVG);
+    settle_scale(cx);
+    let first = image_of(&view, cx);
+    assert!(in_atlas(cx, &first));
+
+    // Act: Give another text.
+    set_text(&view, cx, WIDER_SVG);
+    let second = image_of(&view, cx);
+
+    // Assert: Only the new picture is in the atlas.
+    assert!(!in_atlas(cx, &first));
+    assert!(in_atlas(cx, &second));
+
+    // Act: Zoom, and let the scale settle.
+    keys(cx, "cmd-=", 1);
+    settle_scale(cx);
+
+    // Assert: The picture before the zoom left the atlas.
+    assert!(!in_atlas(cx, &second));
+    let third = image_of(&view, cx);
+    assert!(in_atlas(cx, &third));
+
+    // Act: Close the view.
+    cx.update(|window, cx| window.replace_root(cx, |_, _| gpui::Empty));
+    drop(view);
+    cx.update(|_, _| {});
+    cx.run_until_parked();
+
+    // Assert: Its picture left the atlas.
+    assert!(!in_atlas(cx, &third));
+}
+
+struct Hideable {
+    view: Entity<ImageView>,
+    shown: bool,
+}
+
+impl Render for Hideable {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .children(self.shown.then(|| self.view.clone()))
+    }
+}
+
+fn open_hidden_svg(
+    cx: &mut TestAppContext,
+) -> (Entity<Hideable>, Entity<ImageView>, &mut VisualTestContext) {
+    cx.update(|cx| {
+        ui::test_support::install_defaults(cx);
+        bind_keys(cx);
+    });
+    let window = cx.open_window(size(px(WIDTH), px(HEIGHT)), |_, cx| Hideable {
+        view: cx.new(|cx| ImageView::svg(PathBuf::from("/nowhere/a.svg"), cx)),
+        shown: false,
+    });
+    let root = window.root(cx).unwrap();
+    let view = root.read_with(cx, |root, _| root.view.clone());
+    let cx = VisualTestContext::from_window(*window, cx).into_mut();
+    set_text(&view, cx, SMALL_SVG);
+    (root, view, cx)
+}
+
+fn set_shown(root: &Entity<Hideable>, cx: &mut VisualTestContext, shown: bool) {
+    root.update(cx, |root, cx| {
+        root.shown = shown;
+        cx.notify();
+    });
+    draw(cx);
+}
+
+fn parsed_width(view: &Entity<ImageView>, cx: &mut VisualTestContext) -> Option<f32> {
+    view.read_with(cx, |view, _| match &view.source {
+        Source::SvgText(svg) => svg.last_parsed.as_ref().map(|tree| tree.size().width()),
+        Source::File(_) => None,
+    })
+}
+
+// Summary: A view of SVG text that has not been on screen has drawn nothing, and draws its picture
+// when it is shown.
+#[gpui::test]
+fn an_svg_is_drawn_only_once_it_is_on_screen(cx: &mut TestAppContext) {
+    // Act: Give a text to a view that is not on screen.
+    let (root, view, cx) = open_hidden_svg(cx);
+
+    // Assert: Nothing is parsed or drawn.
+    assert_eq!(parsed_width(&view, cx), None);
+    assert!(view.read_with(cx, |view, _| view.loaded_image().is_none()));
+
+    // Act: Show the view.
+    set_shown(&root, cx, true);
+
+    // Assert: The picture is drawn.
+    let image = image_of(&view, cx);
+    assert!(in_atlas(cx, &image));
+}
+
+// Summary: Hiding a view of SVG text releases its pixels, edits while hidden are not drawn, and
+// showing it again draws the latest text at the zoom the user chose.
+#[gpui::test]
+fn a_hidden_svg_releases_its_pixels_and_does_not_redraw(cx: &mut TestAppContext) {
+    // Arrange: A zoomed SVG on screen.
+    let (root, view, cx) = open_hidden_svg(cx);
+    set_shown(&root, cx, true);
+    cx.update(|window, cx| {
+        let handle = view.read(cx).focus_handle().clone();
+        window.focus(&handle, cx);
+        window.activate_window();
+    });
+    draw(cx);
+    keys(cx, "cmd-=", 1);
+    settle_scale(cx);
+    let zoomed = zoom(&view, cx);
+    let shown = image_of(&view, cx);
+
+    // Act: Hide the view.
+    set_shown(&root, cx, false);
+
+    // Assert: The picture left the view and the atlas.
+    assert!(view.read_with(cx, |view, _| view.loaded_image().is_none()));
+    assert!(!in_atlas(cx, &shown));
+
+    // Act: Give a wider text.
+    set_text(&view, cx, WIDER_SVG);
+
+    // Assert: It is neither parsed nor drawn.
+    assert_eq!(parsed_width(&view, cx), Some(40.0));
+    assert!(view.read_with(cx, |view, _| view.loaded_image().is_none()));
+
+    // Act: Show the view again.
+    set_shown(&root, cx, true);
+
+    // Assert: The wider picture has the fitting zoom of its size, and the scale of the last zoom.
+    assert_eq!(pixels_of(&view, cx), (144, 72));
+    assert_eq!(zoom(&view, cx), 1.0);
+    assert!(zoomed > 1.0);
+}
+
+// Summary: A drawing that ends after its view was hidden leaves the view without pixels.
+#[gpui::test]
+fn a_drawing_that_ends_while_hidden_is_not_kept(cx: &mut TestAppContext) {
+    // Arrange: A drawn SVG on screen.
+    let (root, view, cx) = open_hidden_svg(cx);
+    set_shown(&root, cx, true);
+
+    // Act: Give a wider text, and hide the view before the drawing ends.
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.set_svg_text(WIDER_SVG.to_owned(), cx);
+        });
+        root.update(cx, |root, cx| {
+            root.shown = false;
+            cx.notify();
+        });
+        window.refresh();
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+
+    // Assert: The wider text is parsed, and no picture is kept.
+    assert_eq!(parsed_width(&view, cx), Some(60.0));
+    assert!(view.read_with(cx, |view, _| view.loaded_image().is_none()));
+}
+
+// Summary: A text that cannot be parsed, given while hidden, shows the last picture and why when
+// the view is shown again.
+#[gpui::test]
+fn a_broken_text_given_while_hidden_keeps_the_last_picture(cx: &mut TestAppContext) {
+    // Arrange: An SVG that was drawn and then hidden.
+    let (root, view, cx) = open_hidden_svg(cx);
+    set_shown(&root, cx, true);
+    set_shown(&root, cx, false);
+
+    // Act: Give a text cut short, and show the view.
+    set_text(&view, cx, BROKEN_SVG);
+    set_shown(&root, cx, true);
+
+    // Assert: The last picture is drawn again with the reason.
+    assert_eq!(
+        view.read_with(cx, |view, _| view.original_size()),
+        Some(size(40.0, 20.0))
+    );
+    let reason = svg_error(&view, cx).expect("a reason");
+    assert!(is_drawn(cx, format!("image-view-svg-error:{reason}")));
+}
+
+// Summary: An SVG nested close to the limit of usvg is drawn from a thread with a 512 KB stack, the
+// size of the background threads of macOS.
+#[test]
+fn a_deeply_nested_svg_is_drawn_from_a_small_stack() {
+    // Arrange: A rectangle inside 1000 groups.
+    let text = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20">{}<rect width="4" height="4"/>{}</svg>"#,
+        "<g>".repeat(1000),
+        "</g>".repeat(1000)
+    );
+
+    // Act: Draw it from a small stack.
+    let drawn = std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(move || rasterize_svg(SvgInput::Text(text.into()), 1.0).map(|_| ()))
+        .unwrap()
+        .join()
+        .unwrap();
+
+    // Assert: The drawing succeeds.
+    assert_eq!(drawn, Ok(()));
+}
+
+// Summary: Text inside an SVG is drawn with the fonts of the system.
+#[gpui::test]
+fn text_in_an_svg_is_drawn(cx: &mut TestAppContext) {
+    // Arrange: An SVG that holds nothing but a text.
+    let text = r#"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40">
+        <text x="5" y="30" font-size="30">Ab</text>
+    </svg>"#;
+
+    // Act: Draw it.
+    let (view, cx) = open_svg(cx, text);
+
+    // Assert: Some pixel is opaque.
+    let image = image_of(&view, cx);
+    let pixels = image.as_bytes(0).unwrap();
+    assert!(
+        pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|pixel| pixel[3] == 255)
+    );
+}
+
+// Summary: A file that an SVG links to as an image is not read.
+#[gpui::test]
+fn linked_image_files_are_not_read(cx: &mut TestAppContext) {
+    // Arrange: An SVG that links to another SVG file by its absolute path.
+    let (_dir, linked) = file("linked.svg", SMALL_SVG.as_bytes());
+    let text = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20">
+            <image width="40" height="20" href="{}"/>
+        </svg>"#,
+        linked.display()
+    );
+
+    // Act: Draw it.
+    let (view, cx) = open_svg(cx, &text);
+
+    // Assert: Every pixel is transparent.
+    let image = image_of(&view, cx);
+    assert!(image.as_bytes(0).unwrap().iter().all(|byte| *byte == 0));
+}
+
+// Summary: A drawing of a text that cannot be parsed, which carries a newly settled scale, still
+// redraws the last picture at that scale.
+#[gpui::test]
+fn a_failed_drawing_still_draws_the_new_scale(cx: &mut TestAppContext) {
+    // Arrange: A drawn SVG on a screen of scale 2.
+    let (view, cx) = open_svg(cx, SMALL_SVG);
+    settle_scale(cx);
+
+    // Act: Settle a scale of 4 during a drawing, then give a broken text before that drawing ends.
+    view.update(cx, |view, cx| {
+        view.set_svg_text(WIDER_SVG.to_owned(), cx);
+        let Source::SvgText(svg) = &mut view.source else {
+            panic!("the view is not of SVG text");
+        };
+        svg.settled_scale = 4.0;
+        view.set_svg_text(BROKEN_SVG.to_owned(), cx);
+    });
+    cx.run_until_parked();
+
+    // Assert: The last picture has the pixels of the new scale.
+    assert_eq!(pixels_of(&view, cx), (160, 80));
+}
+
+// Summary: A picture replaced by an unavailable text leaves the atlas.
+#[gpui::test]
+fn an_unavailable_text_releases_the_picture(cx: &mut TestAppContext) {
+    // Arrange: A drawn SVG.
+    let (view, cx) = open_svg(cx, SMALL_SVG);
+    settle_scale(cx);
+    let drawn = image_of(&view, cx);
+    assert!(in_atlas(cx, &drawn));
+
+    // Act: Say that the text is unavailable.
+    view.update(cx, |view, cx| {
+        view.set_svg_unavailable(|_| "gone".to_owned(), cx)
+    });
+    draw(cx);
+
+    // Assert: The picture left the atlas.
+    assert!(!in_atlas(cx, &drawn));
+}

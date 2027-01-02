@@ -16,14 +16,14 @@ impl Workspace {
         let Some(pane) = self.panes.get_mut(focused) else {
             return;
         };
-        let Some(markdown) = pane
+        let Some(rendered) = pane
             .tabs
             .get_mut(pane.active)
-            .and_then(|tab| tab.markdown.as_mut())
+            .and_then(|tab| tab.rendered.as_mut())
         else {
             return;
         };
-        markdown.showing = match markdown.showing {
+        rendered.showing = match rendered.showing {
             Showing::Preview => Showing::Source,
             Showing::Source => Showing::Preview,
         };
@@ -44,10 +44,10 @@ impl Workspace {
         let Some(tab) = pane.tabs.get_mut(pane.active) else {
             return;
         };
-        let (Some(markdown), TabContent::File(file)) = (tab.markdown.as_mut(), &tab.content) else {
+        let (Some(rendered), TabContent::File(file)) = (tab.rendered.as_mut(), &tab.content) else {
             return;
         };
-        markdown.showing = Showing::Source;
+        rendered.showing = Showing::Source;
         tab.preview = false;
         let (source_tab, file) = (tab.id, file.clone());
         if let Some(existing) = self.side_previews_of(source_tab).first() {
@@ -128,13 +128,13 @@ impl Workspace {
         };
         let pane = self.panes.get_mut(pane_id).expect("pane exists");
         let is_active = pane.active == index;
-        let Some(markdown) = pane.tabs[index].markdown.as_mut() else {
+        let Some(rendered) = pane.tabs[index].rendered.as_mut() else {
             return;
         };
-        let newly_conflicted = conflicted && !markdown.conflicted;
-        markdown.conflicted = conflicted;
-        if newly_conflicted && markdown.showing == Showing::Preview {
-            markdown.showing = Showing::Source;
+        let newly_conflicted = conflicted && !rendered.conflicted;
+        rendered.conflicted = conflicted;
+        if newly_conflicted && rendered.showing == Showing::Preview {
+            rendered.showing = Showing::Source;
             if is_active && pane_id == self.panes.focused() && !self.sidebar_has_focus(window, cx) {
                 self.focus_active(window, cx);
             }
@@ -159,8 +159,9 @@ impl Workspace {
             .values()
             .flat_map(|pane| &pane.tabs)
             .find(|tab| tab.file().is_some_and(|file| file.read(cx).path() == path))
-            .and_then(|tab| tab.markdown.as_ref())
-            .map(|markdown| markdown.view.clone());
+            .and_then(|tab| tab.rendered.as_ref())
+            .and_then(|rendered| rendered.view.markdown())
+            .cloned();
         if let Some(view) = view {
             view.update(cx, |view, cx| view.show_anchor(&anchor, cx));
         }
@@ -226,7 +227,7 @@ mod tests {
                 })
                 .expect("the tab exists");
             (
-                tab.markdown.as_ref().map(|markdown| markdown.showing),
+                tab.rendered.as_ref().map(|rendered| rendered.showing),
                 tab.previewing().is_some(),
             )
         })
@@ -251,8 +252,9 @@ mod tests {
                     tab.file()
                         .is_some_and(|file| file.read(cx).path().ends_with(name))
                 })
-                .and_then(|tab| tab.markdown.as_ref())
-                .map(|markdown| markdown.view.clone())
+                .and_then(|tab| tab.rendered.as_ref())
+                .and_then(|rendered| rendered.view.markdown())
+                .cloned()
                 .expect("the preview exists")
         })
     }
@@ -858,7 +860,7 @@ mod tests {
                 .panes
                 .values()
                 .flat_map(|pane| &pane.tabs)
-                .find(|tab| tab.markdown.is_some())
+                .find(|tab| tab.rendered.is_some())
                 .and_then(Tab::file)
                 .cloned()
                 .expect("the source tab exists")
@@ -872,7 +874,7 @@ mod tests {
                 .values()
                 .flat_map(|pane| &pane.tabs)
                 .find_map(|tab| match &tab.content {
-                    TabContent::SidePreview(side) => Some(side.view.clone()),
+                    TabContent::SidePreview(side) => side.view.markdown().cloned(),
                     _ => None,
                 })
                 .expect("the side preview exists")

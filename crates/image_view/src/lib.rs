@@ -1,7 +1,8 @@
-//! The view that shows an image file, with zoom and panning.
+//! The view that shows an image file or an SVG being edited, with zoom and panning.
 
 mod draw;
 mod load;
+mod svg;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 #[cfg(test)]
@@ -12,13 +13,14 @@ mod viewport;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::{
-    App, AvailableSpace, Bounds, Context, DispatchPhase, Entity, FocusHandle, ImageSource,
-    InteractiveElement, IntoElement, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ObjectFit, ParentElement, PinchEvent, Pixels, Point, Render, RenderImage,
-    ScrollEvent, SharedString, Size, Styled, StyledImage as _, Task, Window, actions, canvas, div,
-    img, point, px, size,
+    App, AvailableSpace, Bounds, Context, DispatchPhase, Entity, EntityId, FocusHandle,
+    ImageSource, InteractiveElement, IntoElement, KeyBinding, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, PinchEvent, Pixels, Point, Render,
+    RenderImage, ScrollEvent, SharedString, Size, Styled, StyledImage as _, Task, Window, actions,
+    canvas, div, img, point, px, size,
 };
 use ui::theme::Theme;
 
@@ -35,6 +37,7 @@ const SCROLL_PER_DOUBLING: f32 = 200.0;
 const SCROLL_LINE_PX: f32 = 20.0;
 const BAR_HEIGHT_PX: f32 = 28.0;
 const FONT_SIZE_PX: f32 = 12.0;
+const SCALE_SETTLE_DELAY: Duration = Duration::from_millis(150);
 
 actions!(specula, [ImageZoomIn, ImageZoomOut, ImageResetZoom]);
 
@@ -59,6 +62,62 @@ pub fn is_image(path: &Path) -> bool {
 
 type Loader = Rc<dyn Fn(PathBuf, &mut App) -> Loading>;
 
+enum Source {
+    File(Loader),
+    SvgText(SvgText),
+}
+
+struct SvgText {
+    latest: Arc<str>,
+    latest_version: u64,
+    parsed_version: u64,
+    last_parsed: Option<Arc<usvg::Tree>>,
+    error: Option<SharedString>,
+    seen_scale: f32,
+    settled_scale: f32,
+    settle_task: Option<Task<()>>,
+    rendering: bool,
+    on_screen: Option<EntityId>,
+}
+
+impl Default for SvgText {
+    fn default() -> Self {
+        SvgText {
+            latest: Arc::from(""),
+            latest_version: 0,
+            parsed_version: 0,
+            last_parsed: None,
+            error: None,
+            seen_scale: 1.0,
+            settled_scale: 1.0,
+            settle_task: None,
+            rendering: false,
+            on_screen: None,
+        }
+    }
+}
+
+/// Element state that GPUI drops after a frame that does not have the view.
+struct OnScreen;
+
+enum SvgInput {
+    Text(Arc<str>),
+    Tree(Arc<usvg::Tree>),
+}
+
+type Rasterized = Result<(Arc<usvg::Tree>, Arc<RenderImage>), String>;
+
+fn rasterize_svg(input: SvgInput, scale: f32) -> Rasterized {
+    svg::on_deep_stack(move || {
+        let tree = match input {
+            SvgInput::Text(text) => Arc::new(svg::parse(&text)?),
+            SvgInput::Tree(tree) => tree,
+        };
+        let image = svg::rasterize(&tree, scale)?;
+        Ok((tree, image))
+    })
+}
+
 enum State {
     Loading,
     Loaded(Picture),
@@ -69,6 +128,7 @@ enum State {
 enum Failure {
     UnsupportedFormat,
     Unreadable { reason: SharedString },
+    NoText { reason: Rc<dyn Fn(&App) -> String> },
 }
 
 #[derive(Clone, Copy)]
@@ -87,13 +147,8 @@ pub struct ImageView {
     last_drag_position: Option<Point<Pixels>>,
     area: Bounds<Pixels>,
     focus_handle: FocusHandle,
-    loader: Loader,
+    source: Source,
     load_task: Option<Task<()>>,
-}
-
-fn original_size(picture: &Picture) -> Size<f32> {
-    let pixels = picture.original_size;
-    size(pixels.width.0 as f32, pixels.height.0 as f32)
 }
 
 impl ImageView {
@@ -101,14 +156,25 @@ impl ImageView {
         Self::with_loader(path, Rc::new(load_file), cx)
     }
 
+    /// A view of the SVG text given by `set_svg_text`. The file at `path` is never read.
+    pub fn svg(path: PathBuf, cx: &mut Context<Self>) -> Self {
+        Self::with_source(path, Source::SvgText(SvgText::default()), cx)
+    }
+
     fn with_loader(path: PathBuf, loader: Loader, cx: &mut Context<Self>) -> Self {
+        let mut view = Self::with_source(path, Source::File(loader), cx);
+        view.reload(cx);
+        view
+    }
+
+    fn with_source(path: PathBuf, source: Source, cx: &mut Context<Self>) -> Self {
         cx.on_release(|this, cx| {
             if let State::Loaded(picture) = std::mem::replace(&mut this.state, State::Loading) {
                 cx.drop_image(picture.paintable_image, None);
             }
         })
         .detach();
-        let mut view = Self {
+        Self {
             path,
             state: State::Loading,
             placement: None,
@@ -117,11 +183,9 @@ impl ImageView {
             last_drag_position: None,
             area: Bounds::default(),
             focus_handle: cx.focus_handle(),
-            loader,
+            source,
             load_task: None,
-        };
-        view.reload(cx);
-        view
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -153,13 +217,208 @@ impl ImageView {
     }
 
     /// The image shown stays until the new one is decoded, and only the latest call takes effect.
+    /// Does nothing on a view of SVG text.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
-        let loading = (self.loader)(self.path.clone(), cx);
+        let Source::File(loader) = &self.source else {
+            return;
+        };
+        let loading = loader(self.path.clone(), cx);
         self.load_task = Some(cx.spawn(async move |this, cx| {
             let loaded = cx.background_executor().spawn(loading).await;
             this.update(cx, |this, cx| this.finish_load(loaded, cx))
                 .ok();
         }));
+    }
+
+    /// The picture is drawn in the background and only while the view is on screen, and only the
+    /// latest text is shown. The last picture, if any, stays when the text cannot be parsed. Does
+    /// nothing on a view of a file.
+    pub fn set_svg_text(&mut self, text: String, cx: &mut Context<Self>) {
+        let Source::SvgText(svg) = &mut self.source else {
+            return;
+        };
+        svg.latest = text.into();
+        svg.latest_version += 1;
+        if matches!(self.state, State::Failed(Failure::NoText { .. })) {
+            self.state = State::Loading;
+            cx.notify();
+        }
+        self.render_svg(cx);
+    }
+
+    /// Replaces the picture with a failure showing `reason`, until the next `set_svg_text`.
+    /// `reason` is called on each draw. Does nothing on a view of a file.
+    pub fn set_svg_unavailable(
+        &mut self,
+        reason: impl Fn(&App) -> String + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let Source::SvgText(svg) = &mut self.source else {
+            return;
+        };
+        svg.latest_version += 1;
+        svg.parsed_version = svg.latest_version;
+        svg.last_parsed = None;
+        svg.error = None;
+        self.replace_state(
+            State::Failed(Failure::NoText {
+                reason: Rc::new(reason),
+            }),
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn render_svg(&mut self, cx: &mut Context<Self>) {
+        let Source::SvgText(svg) = &mut self.source else {
+            return;
+        };
+        if svg.rendering || svg.on_screen.is_none() {
+            return;
+        }
+        let scale = svg.settled_scale;
+        let input = if svg.parsed_version != svg.latest_version {
+            SvgInput::Text(svg.latest.clone())
+        } else {
+            let Some(tree) = &svg.last_parsed else {
+                return;
+            };
+            if let State::Loaded(picture) = &self.state {
+                let shown = picture.paintable_image.size(0);
+                let (width, height) = svg::capped_pixel_size(tree, scale);
+                if (shown.width.0 as u32, shown.height.0 as u32) == (width, height) {
+                    return;
+                }
+            }
+            SvgInput::Tree(tree.clone())
+        };
+        svg.rendering = true;
+        let parses_text = matches!(input, SvgInput::Text(_));
+        let version = svg.latest_version;
+        self.load_task = Some(cx.spawn(async move |this, cx| {
+            let rasterized = cx
+                .background_executor()
+                .spawn(async move { rasterize_svg(input, scale) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.finish_svg(version, scale, parses_text, rasterized, cx)
+            })
+            .ok();
+        }));
+    }
+
+    fn finish_svg(
+        &mut self,
+        version: u64,
+        scale: f32,
+        parses_text: bool,
+        rasterized: Rasterized,
+        cx: &mut Context<Self>,
+    ) {
+        let Source::SvgText(svg) = &mut self.source else {
+            return;
+        };
+        svg.rendering = false;
+        if version != svg.latest_version {
+            self.render_svg(cx);
+            return;
+        }
+        svg.parsed_version = version;
+        let mut draws_again = svg.settled_scale != scale;
+        match rasterized {
+            Ok((tree, paintable_image)) => {
+                if parses_text {
+                    svg.error = None;
+                }
+                let original_size = size(tree.size().width(), tree.size().height());
+                svg.last_parsed = Some(tree);
+                if svg.on_screen.is_some() {
+                    self.replace_state(
+                        State::Loaded(Picture {
+                            paintable_image,
+                            original_size,
+                        }),
+                        cx,
+                    );
+                }
+            }
+            Err(reason)
+                if matches!(self.state, State::Loaded(_))
+                    || parses_text && svg.last_parsed.is_some() =>
+            {
+                svg.error = Some(reason.into());
+                draws_again |= parses_text;
+            }
+            Err(reason) => {
+                let failed = self.fail(Failure::Unreadable {
+                    reason: reason.into(),
+                });
+                self.replace_state(failed, cx);
+            }
+        }
+        cx.notify();
+        if draws_again {
+            self.render_svg(cx);
+        }
+    }
+
+    fn draw_svg_while_on_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.source, Source::SvgText(_)) {
+            return;
+        }
+        let marker = window.use_keyed_state("image-view-on-screen", cx, |_, _| OnScreen);
+        let marker_id = marker.entity_id();
+        let Source::SvgText(svg) = &mut self.source else {
+            return;
+        };
+        if svg.on_screen == Some(marker_id) {
+            return;
+        }
+        svg.on_screen = Some(marker_id);
+        cx.observe_release(&marker, move |this, _, cx| {
+            this.release_hidden_pixels(marker_id, cx)
+        })
+        .detach();
+        self.render_svg(cx);
+    }
+
+    fn release_hidden_pixels(&mut self, marker_id: EntityId, cx: &mut Context<Self>) {
+        let Source::SvgText(svg) = &mut self.source else {
+            return;
+        };
+        if svg.on_screen != Some(marker_id) {
+            return;
+        }
+        svg.on_screen = None;
+        if matches!(self.state, State::Loaded(_)) {
+            self.replace_state(State::Loading, cx);
+        }
+    }
+
+    fn follow_shown_scale(&mut self, scale: f32, cx: &mut Context<Self>) {
+        let Source::SvgText(svg) = &mut self.source else {
+            return;
+        };
+        if svg.seen_scale == scale {
+            return;
+        }
+        svg.seen_scale = scale;
+        svg.settle_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SCALE_SETTLE_DELAY).await;
+            this.update(cx, |this, cx| {
+                if let Source::SvgText(svg) = &mut this.source {
+                    svg.settled_scale = scale;
+                }
+                this.render_svg(cx);
+            })
+            .ok();
+        }));
+    }
+
+    fn replace_state(&mut self, state: State, cx: &mut Context<Self>) {
+        if let State::Loaded(old) = std::mem::replace(&mut self.state, state) {
+            cx.drop_image(old.paintable_image, None);
+        }
     }
 
     fn finish_load(&mut self, loaded: Loaded, cx: &mut Context<Self>) {
@@ -180,10 +439,8 @@ impl ImageView {
             }
             Err(LoadError::UnsupportedFormat) => Some(self.fail(Failure::UnsupportedFormat)),
         };
-        if let Some(state) = state
-            && let State::Loaded(old) = std::mem::replace(&mut self.state, state)
-        {
-            cx.drop_image(old.paintable_image, None);
+        if let Some(state) = state {
+            self.replace_state(state, cx);
         }
         cx.notify();
     }
@@ -194,6 +451,7 @@ impl ImageView {
                 log::warn!("failed to load the image: unsupported format")
             }
             Failure::Unreadable { reason } => log::warn!("failed to load the image: {reason}"),
+            Failure::NoText { .. } => {}
         }
         self.deleted = false;
         State::Failed(failure)
@@ -210,7 +468,7 @@ impl ImageView {
             return None;
         };
         self.placement
-            .filter(|placement| placement.original_size == original_size(picture))
+            .filter(|placement| placement.original_size == picture.original_size)
     }
 
     fn area_size(&self) -> Size<f32> {
@@ -303,13 +561,14 @@ impl ImageView {
         &mut self,
         area: Bounds<Pixels>,
         window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Option<(Arc<RenderImage>, Bounds<Pixels>)> {
         self.area = area;
         let State::Loaded(picture) = &self.state else {
             return None;
         };
         let image = picture.paintable_image.clone();
-        let pixels = original_size(picture);
+        let pixels = picture.original_size;
         let area_size = self.area_size();
         let shown = self.placement();
         let chosen_by_user = shown.is_some_and(|placement| placement.chosen_by_user);
@@ -326,6 +585,7 @@ impl ImageView {
             viewport,
             chosen_by_user,
         });
+        self.follow_shown_scale(viewport.zoom * window.scale_factor(), cx);
         let drawn = Bounds::new(
             area.origin
                 + point(
@@ -374,7 +634,7 @@ impl ImageView {
             .child(
                 canvas(
                     move |area, window, cx| {
-                        let placed = view.update(cx, |view, _| view.place(area, window));
+                        let placed = view.update(cx, |view, cx| view.place(area, window, cx));
                         placed.map(|(image, picture)| {
                             let mut element = img(ImageSource::Render(image))
                                 .id("image-view-picture")
@@ -401,8 +661,12 @@ impl ImageView {
     }
 
     fn render_bar(&self, picture: &Picture, theme: &Theme) -> impl IntoElement {
-        let pixels = picture.original_size;
-        let dimensions = format!("{} × {}", pixels.width.0, pixels.height.0);
+        let original = picture.original_size;
+        let dimensions = format!("{} × {}", original.width.round(), original.height.round());
+        let error = match &self.source {
+            Source::SvgText(svg) => svg.error.clone(),
+            Source::File(_) => None,
+        };
         let zoom = self
             .zoom()
             .map(|zoom| format!("{}%", (zoom * 100.0).round() as u32));
@@ -423,6 +687,15 @@ impl ImageView {
             .border_color(theme.border.subtle)
             .text_size(px(FONT_SIZE_PX))
             .text_color(theme.text.muted)
+            .children(error.map(|reason| {
+                let selector = format!("image-view-svg-error:{reason}");
+                div()
+                    .debug_selector(move || selector)
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .child(reason)
+            }))
             .child(label("image-view-size", dimensions))
             .children(zoom.map(|zoom| label("image-view-zoom", zoom)))
     }
@@ -441,7 +714,8 @@ impl ImageView {
 }
 
 impl Render for ImageView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.draw_svg_while_on_screen(window, cx);
         let theme = *Theme::of(cx);
         let texts = texts(cx);
         let root =
@@ -470,6 +744,7 @@ impl Render for ImageView {
                 let reason = match failure {
                     Failure::UnsupportedFormat => SharedString::from(texts.unsupported_format),
                     Failure::Unreadable { reason } => reason.clone(),
+                    Failure::NoText { reason } => reason(cx).into(),
                 };
                 let selector = format!("image-view-error:{reason}");
                 root.child(
@@ -496,6 +771,22 @@ impl Render for ImageView {
 impl ImageView {
     pub fn is_loading(&self) -> bool {
         matches!(self.state, State::Loading)
+    }
+
+    /// The size of the picture before zoom: the pixels of a file, or the size an SVG declares.
+    pub fn original_size(&self) -> Option<Size<f32>> {
+        match &self.state {
+            State::Loaded(picture) => Some(picture.original_size),
+            _ => None,
+        }
+    }
+
+    /// The text last given by `set_svg_text`.
+    pub fn svg_text(&self) -> Option<Arc<str>> {
+        match &self.source {
+            Source::SvgText(svg) => Some(svg.latest.clone()),
+            Source::File(_) => None,
+        }
     }
 
     pub fn loaded_image(&self) -> Option<Arc<RenderImage>> {

@@ -7,9 +7,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 
-use gpui::{
-    App, Asset as _, DevicePixels, ImageAssetLoader, ImageCacheError, RenderImage, Resource, Size,
-};
+use gpui::{App, Asset as _, ImageAssetLoader, ImageCacheError, RenderImage, Resource, Size, size};
 use image::{Frame, ImageBuffer, Rgba, imageops};
 
 #[derive(Debug)]
@@ -24,12 +22,13 @@ const HEADER_BYTES: u64 = 32;
 
 /// The longest side GPUI can paint. It is `MAX_ATLAS_SIZE` in `metal_atlas.rs` of
 /// `gpui_platform_apple` 0.3.0, which GPUI does not expose.
-const MAX_SIDE_PX: u32 = 16_384;
+pub(crate) const MAX_SIDE_PX: u32 = 16_384;
 
 pub(crate) struct Picture {
     pub(crate) paintable_image: Arc<RenderImage>,
-    /// The size in the file, after its orientation is applied.
-    pub(crate) original_size: Size<DevicePixels>,
+    /// The size before zoom: the pixels of a file after its orientation is applied, or the size
+    /// an SVG declares.
+    pub(crate) original_size: Size<f32>,
 }
 
 pub(crate) type Loaded = Result<Picture, LoadError>;
@@ -47,8 +46,9 @@ fn has_unsupported_format(path: &Path) -> bool {
 }
 
 fn within_max_side(image: Arc<RenderImage>) -> Picture {
-    let original_size = image.size(0);
-    let longer = original_size.width.0.max(original_size.height.0) as u64;
+    let pixels = image.size(0);
+    let original_size = size(pixels.width.0 as f32, pixels.height.0 as f32);
+    let longer = pixels.width.0.max(pixels.height.0) as u64;
     if longer <= u64::from(MAX_SIDE_PX) {
         return Picture {
             paintable_image: image,
