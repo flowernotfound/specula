@@ -1263,24 +1263,31 @@ mod tests {
         launch(cx, None, true);
         activate_first_window(cx);
         wait_for_files_loaded(cx);
-        draw_frame(cx);
+        assert_eventually(cx, "the picture was not drawn", |cx| {
+            draw_frame(cx);
+            is_drawn_in_first_window(cx, "image-view-picture".to_string())
+        });
 
-        // Assert: The tabs are recorded as saved, and all three pictures have their files.
+        // Assert: The tabs are recorded as saved, and all three pictures have the texts of their
+        // files.
         assert_eq!(layout(cx), windows);
         let views = svg_views(cx);
+        let texts: Vec<Option<String>> = cx.update(|cx| {
+            views
+                .iter()
+                .map(|view| view.read(cx).svg_text().map(|text| text.to_string()))
+                .collect()
+        });
+        assert_eq!(texts, [svg(60), svg(40), svg(60)].map(Some));
+
+        // Assert: Only the picture of the tab that showed it is drawn.
         let widths: Vec<Option<f32>> = cx.update(|cx| {
             views
                 .iter()
                 .map(|view| view.read(cx).original_size().map(|size| size.width))
                 .collect()
         });
-        assert_eq!(widths, [Some(60.0), Some(40.0), Some(60.0)]);
-
-        // Assert: The picture is drawn for the tab that showed it.
-        assert!(is_drawn_in_first_window(
-            cx,
-            "image-view-picture".to_string()
-        ));
+        assert_eq!(widths, [None, Some(40.0), None]);
     }
 
     // Summary: A launch brings back an SVG tab saved without what it showed in its source.

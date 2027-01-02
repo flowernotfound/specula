@@ -26,7 +26,8 @@ pub(crate) const MAX_SIDE_PX: u32 = 16_384;
 
 pub(crate) struct Picture {
     pub(crate) paintable_image: Arc<RenderImage>,
-    /// The size in the file, after its orientation is applied.
+    /// The size before zoom: the pixels of a file after its orientation is applied, or the size
+    /// an SVG declares.
     pub(crate) original_size: Size<f32>,
 }
 

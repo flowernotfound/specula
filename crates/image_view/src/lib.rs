@@ -16,11 +16,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    App, AvailableSpace, Bounds, Context, DispatchPhase, Entity, FocusHandle, ImageSource,
-    InteractiveElement, IntoElement, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ObjectFit, ParentElement, PinchEvent, Pixels, Point, Render, RenderImage,
-    ScrollEvent, SharedString, Size, Styled, StyledImage as _, Task, Window, actions, canvas, div,
-    img, point, px, size,
+    App, AvailableSpace, Bounds, Context, DispatchPhase, Entity, EntityId, FocusHandle,
+    ImageSource, InteractiveElement, IntoElement, KeyBinding, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, PinchEvent, Pixels, Point, Render,
+    RenderImage, ScrollEvent, SharedString, Size, Styled, StyledImage as _, Task, Window, actions,
+    canvas, div, img, point, px, size,
 };
 use ui::theme::Theme;
 
@@ -77,6 +77,7 @@ struct SvgText {
     settled_scale: f32,
     settle_task: Option<Task<()>>,
     rendering: bool,
+    on_screen: Option<EntityId>,
 }
 
 impl Default for SvgText {
@@ -91,9 +92,13 @@ impl Default for SvgText {
             settled_scale: 1.0,
             settle_task: None,
             rendering: false,
+            on_screen: None,
         }
     }
 }
+
+/// Element state that GPUI drops after a frame that does not have the view.
+struct OnScreen;
 
 enum SvgInput {
     Text(Arc<str>),
@@ -103,12 +108,14 @@ enum SvgInput {
 type Rasterized = Result<(Arc<usvg::Tree>, Arc<RenderImage>), String>;
 
 fn rasterize_svg(input: SvgInput, scale: f32) -> Rasterized {
-    let tree = match input {
-        SvgInput::Text(text) => Arc::new(svg::parse(&text)?),
-        SvgInput::Tree(tree) => tree,
-    };
-    let image = svg::rasterize(&tree, scale)?;
-    Ok((tree, image))
+    svg::on_deep_stack(move || {
+        let tree = match input {
+            SvgInput::Text(text) => Arc::new(svg::parse(&text)?),
+            SvgInput::Tree(tree) => tree,
+        };
+        let image = svg::rasterize(&tree, scale)?;
+        Ok((tree, image))
+    })
 }
 
 enum State {
@@ -223,20 +230,24 @@ impl ImageView {
         }));
     }
 
-    /// The picture is redrawn in the background, and only the latest text is shown. The picture
-    /// stays when the text cannot be parsed. Does nothing on a view of a file.
+    /// The picture is drawn in the background and only while the view is on screen, and only the
+    /// latest text is shown. The last picture, if any, stays when the text cannot be parsed. Does
+    /// nothing on a view of a file.
     pub fn set_svg_text(&mut self, text: String, cx: &mut Context<Self>) {
         let Source::SvgText(svg) = &mut self.source else {
             return;
         };
         svg.latest = text.into();
         svg.latest_version += 1;
+        if matches!(self.state, State::Failed(Failure::NoText { .. })) {
+            self.state = State::Loading;
+            cx.notify();
+        }
         self.render_svg(cx);
     }
 
-    /// For an SVG whose text cannot be had: the picture gives way to the failure with `reason`,
-    /// which is asked for each time it is drawn, until the next `set_svg_text`. Does nothing on a
-    /// view of a file.
+    /// Replaces the picture with a failure showing `reason`, until the next `set_svg_text`.
+    /// `reason` is called on each draw. Does nothing on a view of a file.
     pub fn set_svg_unavailable(
         &mut self,
         reason: impl Fn(&App) -> String + 'static,
@@ -262,7 +273,7 @@ impl ImageView {
         let Source::SvgText(svg) = &mut self.source else {
             return;
         };
-        if svg.rendering {
+        if svg.rendering || svg.on_screen.is_none() {
             return;
         }
         let scale = svg.settled_scale;
@@ -274,7 +285,7 @@ impl ImageView {
             };
             if let State::Loaded(picture) = &self.state {
                 let shown = picture.paintable_image.size(0);
-                let (width, height) = svg::pixel_size(tree, scale);
+                let (width, height) = svg::capped_pixel_size(tree, scale);
                 if (shown.width.0 as u32, shown.height.0 as u32) == (width, height) {
                     return;
                 }
@@ -313,7 +324,7 @@ impl ImageView {
             return;
         }
         svg.parsed_version = version;
-        let scale_changed = svg.settled_scale != scale;
+        let mut draws_again = svg.settled_scale != scale;
         match rasterized {
             Ok((tree, paintable_image)) => {
                 if parses_text {
@@ -321,16 +332,22 @@ impl ImageView {
                 }
                 let original_size = size(tree.size().width(), tree.size().height());
                 svg.last_parsed = Some(tree);
-                self.replace_state(
-                    State::Loaded(Picture {
-                        paintable_image,
-                        original_size,
-                    }),
-                    cx,
-                );
+                if svg.on_screen.is_some() {
+                    self.replace_state(
+                        State::Loaded(Picture {
+                            paintable_image,
+                            original_size,
+                        }),
+                        cx,
+                    );
+                }
             }
-            Err(reason) if matches!(self.state, State::Loaded(_)) => {
+            Err(reason)
+                if matches!(self.state, State::Loaded(_))
+                    || parses_text && svg.last_parsed.is_some() =>
+            {
                 svg.error = Some(reason.into());
+                draws_again |= parses_text;
             }
             Err(reason) => {
                 let failed = self.fail(Failure::Unreadable {
@@ -340,8 +357,41 @@ impl ImageView {
             }
         }
         cx.notify();
-        if scale_changed {
+        if draws_again {
             self.render_svg(cx);
+        }
+    }
+
+    fn draw_svg_while_on_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.source, Source::SvgText(_)) {
+            return;
+        }
+        let marker = window.use_keyed_state("image-view-on-screen", cx, |_, _| OnScreen);
+        let marker_id = marker.entity_id();
+        let Source::SvgText(svg) = &mut self.source else {
+            return;
+        };
+        if svg.on_screen == Some(marker_id) {
+            return;
+        }
+        svg.on_screen = Some(marker_id);
+        cx.observe_release(&marker, move |this, _, cx| {
+            this.release_hidden_pixels(marker_id, cx)
+        })
+        .detach();
+        self.render_svg(cx);
+    }
+
+    fn release_hidden_pixels(&mut self, marker_id: EntityId, cx: &mut Context<Self>) {
+        let Source::SvgText(svg) = &mut self.source else {
+            return;
+        };
+        if svg.on_screen != Some(marker_id) {
+            return;
+        }
+        svg.on_screen = None;
+        if matches!(self.state, State::Loaded(_)) {
+            self.replace_state(State::Loading, cx);
         }
     }
 
@@ -664,7 +714,8 @@ impl ImageView {
 }
 
 impl Render for ImageView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.draw_svg_while_on_screen(window, cx);
         let theme = *Theme::of(cx);
         let texts = texts(cx);
         let root =
@@ -727,6 +778,14 @@ impl ImageView {
         match &self.state {
             State::Loaded(picture) => Some(picture.original_size),
             _ => None,
+        }
+    }
+
+    /// The text last given by `set_svg_text`.
+    pub fn svg_text(&self) -> Option<Arc<str>> {
+        match &self.source {
+            Source::SvgText(svg) => Some(svg.latest.clone()),
+            Source::File(_) => None,
         }
     }
 

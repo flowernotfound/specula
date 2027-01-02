@@ -53,10 +53,6 @@ enum TabPlan {
 }
 
 impl Plan {
-    /// Drops the tabs of files that are gone, the side previews of files that have no tab left or
-    /// are neither Markdown nor SVG, the diagrams of a window without a folder, and the panes without tabs, and
-    /// repairs values the saved session can get wrong. When no pane stays, the plan is one pane
-    /// that starts one default terminal.
     pub(super) fn of(window: &restore::Window) -> Plan {
         let mut leaves = Vec::new();
         let mut counted = 0;

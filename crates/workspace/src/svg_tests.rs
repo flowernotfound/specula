@@ -31,8 +31,7 @@ fn open_svg_window(cx: &mut TestAppContext) -> (Fixture, TempDir, PathBuf) {
     (fixture, dir, root)
 }
 
-/// What each file tab shows, by its title: `None` for a tab without a picture.
-fn shown(cx: &mut TestAppContext) -> Vec<(String, Option<Showing>)> {
+fn file_tabs_showing(cx: &mut TestAppContext) -> Vec<(String, Option<Showing>)> {
     with_workspace(cx, |workspace, _, cx| {
         workspace
             .panes
@@ -109,14 +108,20 @@ fn svg_files_open_in_source_and_switch_to_the_picture(cx: &mut TestAppContext) {
         open_pinned_and_loaded(cx, name);
 
         // Assert: The source is shown.
-        assert_eq!(shown(cx)[index], row(name, Some(Showing::Source)));
+        assert_eq!(
+            file_tabs_showing(cx)[index],
+            row(name, Some(Showing::Source))
+        );
         assert!(!picture_is_drawn(cx));
 
         // Act: Switch.
         type_keys(cx, "cmd-shift-v");
 
         // Assert: The picture of the file is drawn and has focus.
-        assert_eq!(shown(cx)[index], row(name, Some(Showing::Preview)));
+        assert_eq!(
+            file_tabs_showing(cx)[index],
+            row(name, Some(Showing::Preview))
+        );
         assert_eventually(cx, "the picture was not drawn", picture_is_drawn);
         assert_eq!(widths(cx)[index], Some(width));
         assert!(active_content_has_focus(cx));
@@ -126,7 +131,10 @@ fn svg_files_open_in_source_and_switch_to_the_picture(cx: &mut TestAppContext) {
         type_keys(cx, "cmd-shift-v");
 
         // Assert: The source is back with focus.
-        assert_eq!(shown(cx)[index], row(name, Some(Showing::Source)));
+        assert_eq!(
+            file_tabs_showing(cx)[index],
+            row(name, Some(Showing::Source))
+        );
         assert!(!picture_is_drawn(cx));
         assert!(file_view_has_focus(cx));
     }
@@ -135,11 +143,14 @@ fn svg_files_open_in_source_and_switch_to_the_picture(cx: &mut TestAppContext) {
     open_pinned_and_loaded(cx, "note.md");
 
     // Assert: It is in the preview.
-    assert_eq!(shown(cx)[2], row("note.md", Some(Showing::Preview)));
+    assert_eq!(
+        file_tabs_showing(cx)[2],
+        row("note.md", Some(Showing::Preview))
+    );
 }
 
-// Summary: Opening the preview to the side of an SVG adds one tab with its picture in a pane on the
-// right, and the next time moves to that tab.
+// Summary: Opening the preview to the side of an SVG adds one tab with its picture in another pane,
+// and the next time moves to that tab.
 #[gpui::test]
 fn the_side_preview_of_an_svg_is_its_picture(cx: &mut TestAppContext) {
     // Arrange: A loaded SVG tab.
@@ -150,13 +161,13 @@ fn the_side_preview_of_an_svg_is_its_picture(cx: &mut TestAppContext) {
     // Act: Open the preview to the side.
     type_keys(cx, "cmd-k v");
 
-    // Assert: A focused tab on the right draws the picture, and the file tab shows the source.
+    // Assert: A focused tab in another pane draws the picture, and the file tab shows the source.
     let sides = side_tabs(cx);
     assert_eq!(sides.len(), 1);
     assert_ne!(sides[0].0, source_pane);
-    assert_eq!(shown(cx), [row("a.svg", Some(Showing::Source))]);
-    assert_widths(cx, &[40.0, 40.0]);
+    assert_eq!(file_tabs_showing(cx), [row("a.svg", Some(Showing::Source))]);
     assert!(picture_is_drawn(cx));
+    assert_eq!(widths(cx), [None, Some(40.0)]);
     assert!(active_content_has_focus(cx));
 
     // Act: Go back to the source and do it again.
@@ -184,20 +195,42 @@ fn unsaved_edits_reach_both_pictures(cx: &mut TestAppContext) {
         type_keys(cx, "cmd-a");
         input(cx, &svg(width));
 
-        // Assert: Both pictures have the new width, and the file is as it was.
-        assert_widths(cx, &[width as f32, width as f32]);
+        // Assert: The picture to the side has the new width, and the file is as it was.
+        assert_eventually(cx, "the side picture is not redrawn", |cx| {
+            draw_frame(cx);
+            widths(cx) == [None, Some(width as f32)]
+        });
         assert_eq!(disk(&root, "a.svg"), svg(40));
+
+        // Act: Switch the tab to its picture.
+        type_keys(cx, "cmd-shift-v");
+
+        // Assert: Both pictures have the new width.
+        assert_widths(cx, &[width as f32, width as f32]);
+
+        // Act: Switch back.
+        type_keys(cx, "cmd-shift-v");
+        draw_frame(cx);
+
+        // Assert: The source has focus again.
+        assert!(file_view_has_focus(cx));
     }
 }
 
 // Summary: Moving the cursor in the source of an SVG does not draw its picture again.
 #[gpui::test]
 fn moving_the_cursor_does_not_redraw_the_picture(cx: &mut TestAppContext) {
-    // Arrange: A loaded SVG tab in its source, with its picture drawn.
+    // Arrange: A loaded SVG tab in its source, with its picture drawn to the side.
     let _fixture = open_svg_window(cx);
     open_pinned_and_loaded(cx, "a.svg");
-    assert_widths(cx, &[40.0]);
-    let view = svg_views(cx)[0].clone();
+    let (source_pane, _) = source_tab(cx);
+    type_keys(cx, "cmd-k v");
+    focus_pane_now(cx, source_pane);
+    assert_eventually(cx, "the side picture was not drawn", |cx| {
+        draw_frame(cx);
+        widths(cx) == [None, Some(40.0)]
+    });
+    let view = svg_views(cx)[1].clone();
     let image = cx.update(|cx| view.read(cx).loaded_image().unwrap().id);
 
     // Act: Move the cursor.
@@ -214,8 +247,8 @@ fn moving_the_cursor_does_not_redraw_the_picture(cx: &mut TestAppContext) {
     );
 }
 
-// Summary: A renamed file gets the picture that suits its new extension, starting in the source, and
-// loses its side preview when the kind changes.
+// Summary: A renamed file gets the view that suits its new extension, if any, starting in the
+// source, and loses its side preview when the kind changes.
 #[gpui::test]
 fn renaming_changes_the_kind_of_picture(cx: &mut TestAppContext) {
     // Arrange: Two SVG tabs with a side preview each, and a text tab.
@@ -251,7 +284,7 @@ fn renaming_changes_the_kind_of_picture(cx: &mut TestAppContext) {
 
     // Assert: Each tab has the kind of its new name, and no side preview is left.
     assert_eq!(
-        shown(cx),
+        file_tabs_showing(cx),
         [
             row("c.md", Some(Showing::Source)),
             row("b.txt", None),
@@ -260,7 +293,38 @@ fn renaming_changes_the_kind_of_picture(cx: &mut TestAppContext) {
     );
     assert!(side_tabs(cx).is_empty());
     assert_eq!(file_tab_preview_views(cx).len(), 1);
+
+    // Act: Switch the tab of the new SVG to its picture.
+    type_keys(cx, "cmd-shift-v");
+
+    // Assert: The picture has the width of the text.
     assert_widths(cx, &[70.0]);
+}
+
+// Summary: The tab of an SVG holds pixels only while its picture is on screen.
+#[gpui::test]
+fn an_svg_tab_holds_pixels_only_while_its_picture_is_shown(cx: &mut TestAppContext) {
+    // Act: Open an SVG, which shows its source.
+    let _fixture = open_svg_window(cx);
+    open_pinned_and_loaded(cx, "a.svg");
+    draw_frame(cx);
+
+    // Assert: No picture is held.
+    assert_eq!(widths(cx), [None]);
+
+    // Act: Switch to the picture.
+    type_keys(cx, "cmd-shift-v");
+
+    // Assert: The picture is held.
+    assert_widths(cx, &[40.0]);
+
+    // Act: Open another file in the same pane.
+    open_pinned_and_loaded(cx, "plain.txt");
+    draw_frame(cx);
+    draw_frame(cx);
+
+    // Assert: The hidden picture is released.
+    assert_eq!(widths(cx), [None]);
 }
 
 // Summary: When an SVG with unsaved edits conflicts while its picture is shown, the tab switches to
@@ -272,7 +336,10 @@ fn conflict_switches_an_svg_picture_to_source(cx: &mut TestAppContext) {
     open_pinned_and_loaded(cx, "a.svg");
     type_keys(cx, "Z");
     type_keys(cx, "cmd-shift-v");
-    assert_eq!(shown(cx), [row("a.svg", Some(Showing::Preview))]);
+    assert_eq!(
+        file_tabs_showing(cx),
+        [row("a.svg", Some(Showing::Preview))]
+    );
     stop_watching(cx);
 
     // Act: Rewrite it externally and deliver the change.
@@ -281,7 +348,7 @@ fn conflict_switches_an_svg_picture_to_source(cx: &mut TestAppContext) {
 
     // Assert: The source is shown with focus, and the tab is conflicted.
     assert_eventually(cx, "the tab did not switch to the source", |cx| {
-        shown(cx) == [row("a.svg", Some(Showing::Source))]
+        file_tabs_showing(cx) == [row("a.svg", Some(Showing::Source))]
     });
     assert!(file_view_has_focus(cx));
     assert!(with_workspace(cx, |workspace, _, cx| {
