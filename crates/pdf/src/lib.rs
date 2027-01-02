@@ -8,6 +8,7 @@ mod thread;
 
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use objc2_core_foundation::{CFData, CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
@@ -19,10 +20,13 @@ use crate::thread::{Documents, on_pdf_thread, send_to_pdf_thread};
 
 const BYTES_PER_PIXEL: usize = 4;
 
+static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OpenError {
-    /// The file cannot be read or is not a PDF. CoreGraphics also refuses a PDF without pages.
-    Unreadable,
+    /// The file cannot be read, is not a PDF, or has no pages. Holds the message of the system
+    /// when reading a regular file failed.
+    Unreadable(Option<String>),
     /// A password is needed to read the pages.
     Encrypted,
 }
@@ -41,13 +45,14 @@ pub struct Bitmap {
 }
 
 impl Document {
-    /// Blocks while another document is read or drawn.
+    /// Blocks while a document is read or drawn.
     pub fn open(path: &Path) -> Result<Document, OpenError> {
-        // Reading a named pipe can block forever, so check the file type first.
+        // Opening a named pipe for reading can block forever, so check the file type first.
         if !fs::metadata(path).is_ok_and(|metadata| metadata.is_file()) {
-            return Err(OpenError::Unreadable);
+            return Err(OpenError::Unreadable(None));
         }
-        let bytes = fs::read(path).map_err(|_| OpenError::Unreadable)?;
+        let bytes =
+            fs::read(path).map_err(|error| OpenError::Unreadable(Some(error.to_string())))?;
         on_pdf_thread(move |documents| open_on_pdf_thread(&bytes, documents))
     }
 
@@ -55,7 +60,9 @@ impl Document {
         self.page_sizes.len()
     }
 
-    /// The width and height in points of the page at `index` (0-based), after its rotation.
+    /// The width and height in points of the page at `index` (0-based): those of the
+    /// intersection of its crop box and media box, swapped by a quarter turn of its rotation,
+    /// each at least 1.
     ///
     /// # Panics
     ///
@@ -96,19 +103,16 @@ fn open_on_pdf_thread(bytes: &[u8], documents: &mut Documents) -> Result<Documen
     let data = CFData::from_bytes(bytes);
     let pdf = CGDataProvider::with_cf_data(Some(&data))
         .and_then(|provider| CGPDFDocument::with_provider(Some(&provider)))
-        .ok_or(OpenError::Unreadable)?;
+        .ok_or(OpenError::Unreadable(None))?;
     if CGPDFDocument::is_encrypted(Some(&pdf)) && !CGPDFDocument::is_unlocked(Some(&pdf)) {
         return Err(OpenError::Encrypted);
     }
     let count = CGPDFDocument::number_of_pages(Some(&pdf));
-    if count == 0 {
-        return Err(OpenError::Unreadable);
-    }
     let page_sizes = (0..count)
         .map(|index| page_of(&pdf, index).map(|page| cropped_size_after_rotation(&page)))
         .collect::<Option<Vec<_>>>()
-        .ok_or(OpenError::Unreadable)?;
-    let id = documents.keys().max().map_or(0, |id| id + 1);
+        .ok_or(OpenError::Unreadable(None))?;
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     documents.insert(id, pdf);
     Ok(Document { id, page_sizes })
 }

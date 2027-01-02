@@ -1,4 +1,5 @@
 use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 
 use tempfile::TempDir;
@@ -102,14 +103,68 @@ fn a_rotated_page_is_drawn_turned() {
     assert_eq!(pixel(&bitmap, 5, 195), WHITE);
 }
 
+// Summary: A page with a crop box takes its size, and only what is inside it is drawn, from its
+// own corner.
+#[test]
+fn the_crop_box_bounds_the_size_and_the_drawing() {
+    // Arrange: A page cropped away from its corner, with a black square at the bottom left of the
+    // crop box.
+    let (_dir, path) = file(&document(&[Page::new(200, 200)
+        .cropped(40, 20, 100, 50)
+        .with_black_rect(40, 20, 10, 10)]));
+
+    // Act: Open it and draw it.
+    let document = Document::open(&path).unwrap();
+    let bitmap = document.render(0, 100, 50);
+
+    // Assert: The size is that of the crop box, and the square is at the bottom left.
+    assert_eq!(document.page_size(0), (100.0, 50.0));
+    assert_eq!(pixel(&bitmap, 5, 45), BLACK);
+    assert_eq!(pixel(&bitmap, 15, 45), WHITE);
+    assert_eq!(pixel(&bitmap, 5, 35), WHITE);
+}
+
+// Summary: A dropped document is no longer held by the PDF thread.
+#[test]
+fn a_dropped_document_is_removed() {
+    // Arrange: An open document that the thread holds.
+    let (_dir, path) = file(&document(&[Page::new(100, 100)]));
+    let document = Document::open(&path).unwrap();
+    let id = document.id;
+    let is_held = move || on_pdf_thread(move |documents| documents.contains_key(&id));
+    assert!(is_held());
+
+    // Act: Drop it.
+    drop(document);
+
+    // Assert: The thread no longer holds it.
+    assert!(!is_held());
+}
+
+// Summary: A file that cannot be read fails with the message of the system.
+#[test]
+fn a_file_without_read_permission_tells_why() {
+    // Arrange: A document that nobody may read.
+    let (_dir, path) = file(&document(&[Page::new(100, 100)]));
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    let reason = fs::read(&path).unwrap_err().to_string();
+
+    // Act: Open it.
+    let opened = Document::open(&path);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Assert: The error holds the message.
+    assert_eq!(opened.err(), Some(OpenError::Unreadable(Some(reason))));
+}
+
 // Summary: A document that needs a password fails as encrypted, and a broken file, a document
 // without pages and a missing file fail as unreadable.
 #[test]
 fn unreadable_documents_say_why() {
     let cases = [
-        ("text", b"not a PDF\n".to_vec(), OpenError::Unreadable),
+        ("text", b"not a PDF\n".to_vec(), OpenError::Unreadable(None)),
         ("password", encrypted("secret"), OpenError::Encrypted),
-        ("no page", document(&[]), OpenError::Unreadable),
+        ("no page", document(&[]), OpenError::Unreadable(None)),
     ];
     for (name, bytes, expected) in cases {
         // Arrange: A file with the bytes of the case.
@@ -124,7 +179,7 @@ fn unreadable_documents_say_why() {
 
     // Act & Assert: A missing file cannot be read.
     let missing = Document::open(Path::new("/nonexistent/a.pdf"));
-    assert_eq!(missing.err(), Some(OpenError::Unreadable));
+    assert_eq!(missing.err(), Some(OpenError::Unreadable(None)));
 }
 
 // Summary: An encrypted document that needs no password to be read opens.

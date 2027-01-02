@@ -8,21 +8,23 @@ use objc2_core_graphics::{
     CGPDFContextEndPage, kCGPDFContextOwnerPassword, kCGPDFContextUserPassword,
 };
 
-/// A page of `width` by `height` points with nothing on it, so its background is transparent.
 #[derive(Clone)]
 pub struct Page {
     width: u32,
     height: u32,
     rotation: u32,
+    crop_box: Option<[u32; 4]>,
     content: String,
 }
 
 impl Page {
+    /// A page of `width` by `height` points with nothing on it, so its background is transparent.
     pub fn new(width: u32, height: u32) -> Page {
         Page {
             width,
             height,
             rotation: 0,
+            crop_box: None,
             content: String::new(),
         }
     }
@@ -35,7 +37,14 @@ impl Page {
         }
     }
 
-    /// The page with a black rectangle. `x` and `y` are measured from the bottom left corner.
+    /// The page with a `/CropBox` whose bottom left corner is at `x` and `y`.
+    pub fn cropped(self, x: u32, y: u32, width: u32, height: u32) -> Page {
+        Page {
+            crop_box: Some([x, y, x + width, y + height]),
+            ..self
+        }
+    }
+
     pub fn with_black_rect(mut self, x: u32, y: u32, width: u32, height: u32) -> Page {
         let _ = writeln!(self.content, "0 0 0 rg {x} {y} {width} {height} re f");
         self
@@ -52,8 +61,13 @@ pub fn document(pages: &[Page]) -> Vec<u8> {
         format!("<< /Type /Pages /Kids [{kids}] /Count {} >>", pages.len()),
     ];
     for (index, page) in pages.iter().enumerate() {
+        let crop_box = page
+            .crop_box
+            .map_or_else(String::new, |[left, bottom, right, top]| {
+                format!("/CropBox [{left} {bottom} {right} {top}] ")
+            });
         objects.push(format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Rotate {} /Resources << >> \
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] {crop_box}/Rotate {} /Resources << >> \
              /Contents {} 0 R >>",
             page.width,
             page.height,

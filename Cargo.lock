@@ -4878,9 +4878,9 @@ dependencies = [
 name = "pdf"
 version = "0.4.0"
 dependencies = [
+ "objc2 0.6.5",
  "objc2-core-foundation",
  "objc2-core-graphics",
- "pdf",
  "tempfile",
 ]
 

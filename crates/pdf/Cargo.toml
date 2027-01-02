@@ -16,6 +16,7 @@ test-support = [
 ]
 
 [dependencies]
+objc2 = { version = "0.6", default-features = false, features = ["std"] }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFCGTypes", "CFData"] }
 objc2-core-graphics = { version = "0.3", default-features = false, features = [
     "std",

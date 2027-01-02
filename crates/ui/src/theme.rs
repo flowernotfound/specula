@@ -176,8 +176,7 @@ impl Selections {
 /// Padding taken on the left and right of a list row.
 pub const SELECTION_MARGIN_PX: f32 = 8.0;
 
-/// The paper of a document page, the same in every theme.
-pub const PAPER: Color = Color::rgb(0xffffff);
+pub const PAGE_PAPER: Color = Color::rgb(0xffffff);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StatusColors {

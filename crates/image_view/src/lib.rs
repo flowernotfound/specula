@@ -25,7 +25,7 @@ use gpui::{
     RenderImage, ScrollEvent, SharedString, Size, Styled, StyledImage as _, Task, Window, actions,
     canvas, div, img, point, px, size,
 };
-use ui::theme::{PAPER, Theme};
+use ui::theme::{PAGE_PAPER, Theme};
 
 use crate::load::{LoadError, Loaded, Loading, Picture, capped_pixel_size, load_file};
 use crate::paged::{Pages, draw_page};
@@ -90,9 +90,8 @@ impl Source {
 
 #[derive(Default)]
 struct Redraw {
-    /// In pixels per unit of the content, and 0 until the content is first placed.
-    seen_scale: f32,
-    settled_scale: f32,
+    seen_scale: Option<f32>,
+    settled_scale: Option<f32>,
     settle_task: Option<Task<()>>,
     on_screen: Option<EntityId>,
 }
@@ -116,8 +115,8 @@ impl Default for SvgText {
             last_parsed: None,
             error: None,
             redraw: Redraw {
-                seen_scale: 1.0,
-                settled_scale: 1.0,
+                seen_scale: Some(1.0),
+                settled_scale: Some(1.0),
                 ..Redraw::default()
             },
             rendering: false,
@@ -328,7 +327,7 @@ impl ImageView {
             }
             Err(PdfLoadError::Missing(reason)) => {
                 log::warn!("failed to load the PDF: {reason}");
-                Some(self.fail(Failure::Pdf(pdf::OpenError::Unreadable)))
+                Some(self.fail(Failure::Pdf(pdf::OpenError::Unreadable(None))))
             }
             Err(PdfLoadError::Open(error)) => Some(self.fail(Failure::Pdf(error))),
         };
@@ -342,10 +341,12 @@ impl ImageView {
         let Source::Pdf(redraw) = &self.source else {
             return;
         };
-        if redraw.on_screen.is_none() || redraw.settled_scale == 0.0 {
+        if redraw.on_screen.is_none() {
             return;
         }
-        let scale = redraw.settled_scale;
+        let Some(scale) = redraw.settled_scale else {
+            return;
+        };
         let State::Pages(pages) = &mut self.state else {
             return;
         };
@@ -443,7 +444,9 @@ impl ImageView {
         if svg.rendering || svg.redraw.on_screen.is_none() {
             return;
         }
-        let scale = svg.redraw.settled_scale;
+        let Some(scale) = svg.redraw.settled_scale else {
+            return;
+        };
         let input = if svg.parsed_version != svg.latest_version {
             SvgInput::Text(svg.latest.clone())
         } else {
@@ -492,7 +495,7 @@ impl ImageView {
             return;
         }
         svg.parsed_version = version;
-        let mut draws_again = svg.redraw.settled_scale != scale;
+        let mut draws_again = svg.redraw.settled_scale != Some(scale);
         match rasterized {
             Ok((tree, paintable_image)) => {
                 if parses_text {
@@ -574,20 +577,20 @@ impl ImageView {
         let Some(redraw) = self.source.redraw_mut() else {
             return;
         };
-        if redraw.seen_scale == scale {
+        if redraw.seen_scale == Some(scale) {
             return;
         }
-        let first = redraw.seen_scale == 0.0;
-        redraw.seen_scale = scale;
+        let first = redraw.seen_scale.is_none();
+        redraw.seen_scale = Some(scale);
         if first {
-            redraw.settled_scale = scale;
+            redraw.settled_scale = Some(scale);
             return;
         }
         redraw.settle_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SCALE_SETTLE_DELAY).await;
             this.update(cx, |this, cx| {
                 if let Some(redraw) = this.source.redraw_mut() {
-                    redraw.settled_scale = scale;
+                    redraw.settled_scale = Some(scale);
                 }
                 this.redraw_pixels(cx);
             })
@@ -643,13 +646,12 @@ impl ImageView {
     }
 
     fn placement(&self) -> Option<Placement> {
-        let (content, _) = self.content()?;
+        let (content, _) = self.content_size_and_fit()?;
         self.placement
             .filter(|placement| placement.original_size == content)
     }
 
-    /// The size of what the viewport moves over, and how it is first sized.
-    fn content(&self) -> Option<(Size<f32>, Fit)> {
+    fn content_size_and_fit(&self) -> Option<(Size<f32>, Fit)> {
         match &self.state {
             State::Loaded(picture) => Some((picture.original_size, Fit::Contain)),
             State::Pages(pages) => Some((pages.layout.size, Fit::Width)),
@@ -657,8 +659,7 @@ impl ImageView {
         }
     }
 
-    /// The page (0-based) at the middle of the height of the area.
-    fn current_page(&self) -> Option<usize> {
+    fn page_at_middle(&self) -> Option<usize> {
         let State::Pages(pages) = &self.state else {
             return None;
         };
@@ -689,7 +690,7 @@ impl ImageView {
         change: impl FnOnce(Viewport, Fit, Size<f32>, Size<f32>) -> Viewport,
     ) {
         let area = self.area_size();
-        if let Some((_, fit)) = self.content()
+        if let Some((_, fit)) = self.content_size_and_fit()
             && let Some(placement) = self.placement()
         {
             let viewport = change(placement.viewport, fit, placement.original_size, area);
@@ -765,9 +766,9 @@ impl ImageView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Placed> {
-        let shown_page = self.current_page();
+        let shown_page = self.page_at_middle();
         self.area = area;
-        let (content, fit) = self.content()?;
+        let (content, fit) = self.content_size_and_fit()?;
         let area_size = self.area_size();
         let shown = self.placement();
         let chosen_by_user = shown.is_some_and(|placement| placement.chosen_by_user);
@@ -782,7 +783,7 @@ impl ImageView {
         });
         // GPUI calls `render` before layout.
         if shown.is_none_or(|placement| placement.viewport.zoom != viewport.zoom)
-            || shown_page != self.current_page()
+            || shown_page != self.page_at_middle()
         {
             window.request_animation_frame();
         }
@@ -979,7 +980,7 @@ fn page_element(index: usize, page: Size<Pixels>, image: Option<Arc<RenderImage>
         .debug_selector(move || format!("image-view-page:{index}"))
         .w(page.width)
         .h(page.height)
-        .bg(PAPER)
+        .bg(PAGE_PAPER)
         .children(image.map(|image| {
             img(ImageSource::Render(image))
                 .id(("image-view-page-picture", index))
@@ -1024,7 +1025,9 @@ impl Render for ImageView {
                     Failure::UnsupportedFormat => SharedString::from(texts.unsupported_format),
                     Failure::Unreadable { reason } => reason.clone(),
                     Failure::NoText { reason } => reason(cx).into(),
-                    Failure::Pdf(pdf::OpenError::Unreadable) => texts.unreadable_pdf.into(),
+                    Failure::Pdf(pdf::OpenError::Unreadable(reason)) => reason
+                        .as_ref()
+                        .map_or_else(|| texts.unreadable_pdf.into(), |reason| reason.into()),
                     Failure::Pdf(pdf::OpenError::Encrypted) => texts.encrypted_pdf.into(),
                 };
                 let selector = format!("image-view-error:{reason}");
@@ -1049,7 +1052,7 @@ impl Render for ImageView {
             }
             State::Pages(pages) => {
                 let count = pages.layout.pages.len();
-                let position = self.current_page().map(|page| {
+                let position = self.page_at_middle().map(|page| {
                     (
                         "image-view-page-position",
                         (texts.page_position)(page + 1, count),
@@ -1071,7 +1074,7 @@ impl ImageView {
     /// The size before zoom: the pixels of a file, the size an SVG declares, or the points of
     /// the column of the pages of a PDF.
     pub fn original_size(&self) -> Option<Size<f32>> {
-        self.content().map(|(size, _)| size)
+        self.content_size_and_fit().map(|(size, _)| size)
     }
 
     /// The indices (0-based) of the pages of a PDF that have pixels, in order.
@@ -1084,7 +1087,7 @@ impl ImageView {
         drawn
     }
 
-    /// The pixels of the page of a PDF at `index` (0-based).
+    /// `None` while the page (0-based) has no pixels.
     pub fn page_picture(&self, index: usize) -> Option<Arc<RenderImage>> {
         match &self.state {
             State::Pages(pages) => pages.drawn.get(&index).cloned(),

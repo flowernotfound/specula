@@ -1266,7 +1266,7 @@ fn a_scale_settled_during_a_drawing_is_drawn_after_it(cx: &mut TestAppContext) {
             panic!("the view is not of SVG text");
         };
         let was_drawing = svg.rendering;
-        svg.redraw.settled_scale = 4.0;
+        svg.redraw.settled_scale = Some(4.0);
         view.render_svg(cx);
         was_drawing
     });
@@ -1632,7 +1632,7 @@ fn a_failed_drawing_still_draws_the_new_scale(cx: &mut TestAppContext) {
         let Source::SvgText(svg) = &mut view.source else {
             panic!("the view is not of SVG text");
         };
-        svg.redraw.settled_scale = 4.0;
+        svg.redraw.settled_scale = Some(4.0);
         view.set_svg_text(BROKEN_SVG.to_owned(), cx);
     });
     cx.run_until_parked();

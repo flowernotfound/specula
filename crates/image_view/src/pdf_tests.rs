@@ -1,4 +1,5 @@
 use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -150,7 +151,8 @@ fn pdfs_are_judged_by_the_extension() {
 }
 
 // Summary: The pages are in one column with gaps of 16 points, each in the middle, and the widest
-// one is enlarged to the width of the area with the top of the first page at the top.
+// one is enlarged to the width of the area with the top of the first page at the top, and
+// scrolling stops at the bottom of the last page.
 #[gpui::test]
 fn the_first_view_fits_the_widest_page_to_the_width(cx: &mut TestAppContext) {
     // Arrange: Three pages of different sizes, the widest 400 points.
@@ -221,7 +223,7 @@ fn the_width_is_fitted_until_the_user_zooms(cx: &mut TestAppContext) {
 // page that leaves this range are released from the atlas.
 #[gpui::test]
 fn only_pages_near_the_area_keep_pixels(cx: &mut TestAppContext) {
-    // Arrange: Ten pages, each 800 by 800 in an area 600 high.
+    // Arrange: Ten pages, each 400 by 400 points, shown as 800 by 800 in an area 600 high.
     let (_dir, path) = file(&pages(10, 400, 400));
 
     // Act: Open it.
@@ -258,13 +260,14 @@ fn pages_are_drawn_again_once_the_zoom_settles(cx: &mut TestAppContext) {
     assert_eq!(pixels(&view, cx, 0), (first, first));
 
     // Act: Zoom in.
+    let old = picture(&view, cx, 0);
     keys(cx, "cmd-=", 1);
 
     // Assert: The pixels are still the first ones.
     assert_eq!(pixels(&view, cx, 0), (first, first));
+    assert_eq!(picture(&view, cx, 0).id, old.id);
 
     // Act: Let the zoom settle.
-    let old = picture(&view, cx, 0);
     settle_scale(cx);
 
     // Assert: The pixels are those of the new zoom, and the old ones left the atlas.
@@ -274,10 +277,85 @@ fn pages_are_drawn_again_once_the_zoom_settles(cx: &mut TestAppContext) {
     assert!(!in_atlas(cx, &old));
 }
 
+// Summary: Every page in the area is drawn again at a new zoom.
+#[gpui::test]
+fn every_page_in_the_area_is_drawn_again(cx: &mut TestAppContext) {
+    // Arrange: Pages shown as 800 by 400, two of them in an area 600 high.
+    let (_dir, path) = file(&pages(3, 400, 200));
+    let (view, cx) = open(cx, &path);
+    let scale = screen_scale(cx);
+
+    // Act: Zoom in and let it settle.
+    keys(cx, "cmd-=", 1);
+    settle_scale(cx);
+
+    // Assert: Both pages have the pixels of the new zoom.
+    let zoom = zoom(&view, cx);
+    let expected = (
+        (400.0 * zoom * scale).ceil() as i32,
+        (200.0 * zoom * scale).ceil() as i32,
+    );
+    assert_eq!(pixels(&view, cx, 0), expected);
+    assert_eq!(pixels(&view, cx, 1), expected);
+}
+
+// Summary: A page narrower than a twentieth of the area starts above 2000%, and zooming in there
+// does not shrink it.
+#[gpui::test]
+fn zooming_in_on_a_narrow_page_never_shrinks_it(cx: &mut TestAppContext) {
+    // Arrange: A page 10 points wide, shown 80 times as large.
+    let (_dir, path) = file(&pages(1, 10, 10));
+    let (view, cx) = open(cx, &path);
+    assert_eq!(zoom(&view, cx), 80.0);
+
+    // Act: Zoom in.
+    keys(cx, "cmd-=", 1);
+
+    // Assert: The zoom stays.
+    assert_eq!(zoom(&view, cx), 80.0);
+
+    // Act: Zoom out, then in twice.
+    keys(cx, "cmd--", 1);
+    keys(cx, "cmd-=", 2);
+
+    // Assert: It is back at the fitting zoom and no further.
+    assert_eq!(zoom(&view, cx), 80.0);
+}
+
+// Summary: A resize that puts another page at the middle updates the bar on the next frame.
+#[gpui::test]
+fn the_bar_asks_for_a_frame_for_a_new_page(cx: &mut TestAppContext) {
+    // Arrange: A zoomed view with the second page just above the middle, and no frame left to
+    // deliver.
+    let (_dir, path) = file(&pages(3, 400, 400));
+    let (_view, cx) = open(cx, &path);
+    keys(cx, "cmd-=", 1);
+    settle_scale(cx);
+    scroll(cx, -640.0);
+    assert!(is_drawn(
+        cx,
+        "image-view-page-position:Page 2 of 3".to_string()
+    ));
+    ui::test_support::advance_frame(cx);
+    draw(cx);
+
+    // Act: Make the window lower and deliver the frame.
+    cx.simulate_resize(size(px(WIDTH), px(428.0)));
+    cx.run_until_parked();
+    ui::test_support::advance_frame(cx);
+    cx.run_until_parked();
+
+    // Assert: The bar has the first page.
+    assert!(is_drawn(
+        cx,
+        "image-view-page-position:Page 1 of 3".to_string()
+    ));
+}
+
 // Summary: The pixels of a page stop at 16384 on a side and at 32 million in total.
 #[gpui::test]
 fn the_pixels_of_a_page_are_capped(cx: &mut TestAppContext) {
-    // Arrange: A square page zoomed as far as the keys go.
+    // Arrange: A square page of 400 by 400 points.
     let (_dir, path) = file(&pages(1, 400, 400));
     let (view, cx) = open(cx, &path);
 
@@ -320,6 +398,7 @@ fn the_bar_shows_the_page_at_the_middle(cx: &mut TestAppContext) {
         "image-view-page-position:Page 1 of 3".to_string()
     ));
     assert!(is_drawn(cx, "image-view-zoom:200%".to_string()));
+    assert!(!is_drawn(cx, "image-view-size:400 × 1232".to_string()));
 
     // Act: Scroll until the middle is in the gap below the first page.
     scroll(cx, -515.0);
@@ -402,6 +481,50 @@ fn an_unreadable_pdf_shows_its_reason(cx: &mut TestAppContext) {
     }
 }
 
+// Summary: A PDF that may not be read shows the message of the system.
+#[gpui::test]
+fn a_pdf_without_read_permission_shows_why(cx: &mut TestAppContext) {
+    // Arrange: A PDF that nobody may read.
+    let (_dir, path) = file(&pages(1, 400, 400));
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    let reason = fs::read(&path).unwrap_err();
+
+    // Act: Open it.
+    let (_view, cx) = open(cx, &path);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Assert: The reason is the message.
+    assert!(is_drawn(cx, format!("image-view-error:{reason}")));
+}
+
+// Summary: A reload with pages laid out differently in a column of the same size fits the width
+// again.
+#[gpui::test]
+fn a_reload_with_another_layout_fits_again(cx: &mut TestAppContext) {
+    // Arrange: A short page above a square one, zoomed in.
+    let (_dir, path) = file(&pdf(&[Page::new(400, 200), Page::new(400, 400)]));
+    let (view, cx) = open(cx, &path);
+    keys(cx, "cmd-=", 1);
+    settle_scale(cx);
+    let old = picture(&view, cx, 0);
+
+    // Act: Swap the pages and reload.
+    fs::write(&path, pdf(&[Page::new(400, 400), Page::new(400, 200)])).unwrap();
+    view.update(cx, |view, cx| view.reload(cx));
+    assert_eventually_in(&view, cx, "the new pages were not drawn", |view| {
+        view.page_picture(0).is_some_and(|image| image.id != old.id)
+    });
+    draw(cx);
+    draw(cx);
+
+    // Assert: The width is fitted again from the top.
+    assert_eq!(zoom(&view, cx), 2.0);
+    assert_eq!(
+        bounds(cx, "image-view-page:0"),
+        rect(0.0, 0.0, 800.0, 800.0)
+    );
+}
+
 // Summary: A rewritten PDF is drawn anew, with the zoom and position kept while the number and
 // sizes of the pages stay, and fitted again when they change.
 #[gpui::test]
@@ -452,7 +575,7 @@ fn a_reload_draws_the_new_pages(cx: &mut TestAppContext) {
         point(px(0.0), px(0.0))
     );
 
-    // Act: Add a page and reload.
+    // Act: Zoom out, then add a page and reload.
     keys(cx, "cmd--", 1);
     fs::write(&path, pages(4, 200, 400)).unwrap();
     view.update(cx, |view, cx| view.reload(cx));
@@ -567,4 +690,43 @@ fn a_hidden_pdf_keeps_no_pixels(cx: &mut TestAppContext) {
 
     // Assert: The page is drawn again.
     assert_eq!(drawn(&view, cx), [0]);
+}
+
+// Summary: A zoom that has not settled when the view is hidden draws nothing afterwards.
+#[gpui::test]
+fn a_pdf_hidden_before_the_zoom_settles_draws_nothing(cx: &mut TestAppContext) {
+    // Arrange: A PDF on screen, zoomed a moment ago.
+    let (_dir, path) = file(&pages(1, 400, 400));
+    cx.update(|cx| {
+        ui::test_support::install_defaults(cx);
+        bind_keys(cx);
+    });
+    let window = cx.open_window(size(px(WIDTH), px(HEIGHT)), |_, cx| Hideable {
+        view: cx.new(|cx| ImageView::pdf(path, cx)),
+        shown: true,
+    });
+    let root = window.root(cx).unwrap();
+    let view = root.read_with(cx, |root, _| root.view.clone());
+    let cx = VisualTestContext::from_window(*window, cx).into_mut();
+    cx.update(|window, cx| {
+        let handle = view.read(cx).focus_handle().clone();
+        window.focus(&handle, cx);
+        window.activate_window();
+    });
+    assert_eventually_in(&view, cx, "the page was not drawn", |view| {
+        !view.drawn_pages().is_empty()
+    });
+    draw(cx);
+    keys(cx, "cmd-=", 1);
+
+    // Act: Hide it, then let the zoom settle.
+    root.update(cx, |root, cx| {
+        root.shown = false;
+        cx.notify();
+    });
+    draw(cx);
+    settle_scale(cx);
+
+    // Assert: No page has pixels.
+    assert!(drawn(&view, cx).is_empty());
 }
