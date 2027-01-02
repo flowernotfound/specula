@@ -1380,10 +1380,10 @@ fn policy_templates_name_what_they_allow() {
     }
 }
 
-// Summary: A closing bracket at the indentation of its key is read, on the lines as written.
+// Summary: A list that closes at the indentation of its key is read, on the lines as written.
 #[test]
 fn a_closing_bracket_at_the_indentation_of_its_key_is_read() {
-    // Arrange: A list and a map of several lines that close at the indentation of their keys.
+    // Arrange: A list and a map that close at the indentation of their keys, and a list on one line.
     let text = "Resources:
   Q:
     Type: AWS::SQS::Queue
@@ -1394,6 +1394,8 @@ fn a_closing_bracket_at_the_indentation_of_its_key_is_read() {
       RedrivePolicy: {
         \"maxReceiveCount\": 1
       }
+      DelaySeconds: 1
+      Other: [b]
   F:
     Type: AWS::Serverless::Function
     Properties:
@@ -1407,7 +1409,7 @@ fn a_closing_bracket_at_the_indentation_of_its_key_is_read() {
 
     // Assert: The reference is on its line, without a problem.
     assert_eq!(result.problems, []);
-    assert_eq!(short(&result), ["F -> Q | Reference 16"]);
+    assert_eq!(short(&result), ["F -> Q | Reference 18"]);
 }
 
 // Summary: A text that stays broken with deeper closing brackets is reported on its first line
@@ -1598,7 +1600,7 @@ Resources:
 // Summary: The name of a queue from GetAtt is a part of a longer name.
 #[test]
 fn the_name_of_a_queue_composes_a_name() {
-    // Arrange: A policy for the queue whose name is that of another queue with a suffix.
+    // Arrange: A policy for a queue name with a suffix, that queue and a shorter name with the suffix.
     let text = "Resources:
   F:
     Type: AWS::Serverless::Function
@@ -1612,6 +1614,9 @@ fn the_name_of_a_queue_composes_a_name() {
   Dead:
     Type: AWS::SQS::Queue
     Properties: {QueueName: jobs-dead}
+  Short:
+    Type: AWS::SQS::Queue
+    Properties: {QueueName: x-dead}
 ";
 
     // Act: Analyze the template.
@@ -1772,4 +1777,50 @@ Resources:
             "Table -> ForTable | Reference 7",
         ]
     );
+}
+
+// Summary: The stack name of one template is not that of a template at another path.
+#[test]
+fn stack_names_of_templates_differ() {
+    let sender = "Resources:
+  F:
+    Type: AWS::Serverless::Function
+    Properties:
+      Policies:
+        - SQSSendMessagePolicy:
+            QueueName: !Sub '${AWS::StackName}-q'
+        - SNSPublishMessagePolicy:
+            TopicName: news
+";
+    let receiver = "Resources:
+  Q:
+    Type: AWS::SQS::Queue
+    Properties: {QueueName: !Sub '${AWS::StackName}-q'}
+  T:
+    Type: AWS::SNS::Topic
+    Properties: {TopicName: news}
+";
+    for (first, second) in [("a", "b"), ("a-b", "a_b"), ("a/b", "a_b")] {
+        // Arrange: A function and a queue of the same stack name expression, and a topic.
+        let paths = [
+            format!("{first}/template.yaml"),
+            format!("{second}/template.yaml"),
+        ];
+
+        // Act: Analyze them.
+        let found = dependencies(&analyze_files(&[
+            (&paths[0], sender),
+            (&paths[1], receiver),
+        ]));
+
+        // Assert: The function reaches the topic alone.
+        assert_eq!(
+            found,
+            [format!(
+                "{first}:template.yaml/F -> {second}:template.yaml/T \
+                 | IamPolicy {first}/template.yaml:9"
+            )],
+            "{first} and {second}"
+        );
+    }
 }

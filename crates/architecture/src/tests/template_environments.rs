@@ -639,16 +639,20 @@ Resources:
     assert_eq!(environments_of_template(&result), ["sandbox"]);
 }
 
-// Summary: A template is in a limited number of environments.
+// Summary: A template is in a limited number of environments, those that match by name before
+// the others, and then the first names.
 #[test]
 fn a_template_is_in_a_limited_number_of_environments() {
-    // Arrange: A samconfig with 100 environments.
-    let samconfig: String = (100..200)
+    // Arrange: A Terraform environment, and a samconfig with 100 other environments before it.
+    let mut samconfig: String = (100..200)
         .map(|number| format!("[e{number}.deploy.parameters]\n"))
         .collect();
+    samconfig.push_str("[staging.deploy.parameters]\n");
+    let staging = terraform("stg");
 
     // Act: Analyze it with a template.
     let result = analyze_files(&[
+        ("infra/envs/staging/main.tf", &staging),
         ("app/samconfig.toml", &samconfig),
         (
             "app/template.yaml",
@@ -656,8 +660,12 @@ fn a_template_is_in_a_limited_number_of_environments() {
         ),
     ]);
 
-    // Assert: There are 64 diagrams.
-    assert_eq!(result.diagrams.len(), 64);
+    // Assert: The template is in staging and in the first 63 of the others.
+    let mut found = environments_of_template(&result);
+    found.sort_unstable();
+    let mut expected: Vec<String> = (100..163).map(|number| format!("e{number}")).collect();
+    expected.push("staging".to_string());
+    assert_eq!(found, expected);
 }
 
 // Summary: A large template is in fewer environments.
@@ -958,6 +966,16 @@ fn a_samconfig_is_for_its_template() {
             &["sandbox: app:template.yaml/F", "-: app:template.yml/F"],
         ),
         (
+            "no file beside the default",
+            "app/samconfig.toml",
+            unnamed.to_string(),
+            &["app/other.template.yaml", "app/template.yaml"],
+            &[
+                "-: app:other.template.yaml/F",
+                "sandbox: app:template.yaml/F",
+            ],
+        ),
+        (
             "template.yml",
             "app/samconfig.toml",
             unnamed.to_string(),
@@ -1142,8 +1160,8 @@ Resources:
     }
 }
 
-// Summary: A template over the written limit has no dependencies, whether its resources, its
-// merges of Globals or the templates before it use up the limit.
+// Summary: A template over the written limit has no dependencies, whether its resources, merges of
+// Globals, events, connectors or the templates before it use up the limit.
 #[test]
 fn the_written_limit_counts_all_that_is_written() {
     let function = "Resources:
@@ -1162,6 +1180,15 @@ fn the_written_limit_counts_all_that_is_written() {
     let merged =
         format!("Globals: {{Function: {{DeploymentPreference: {{{preferences}}}}}}}\n{function}");
     let padded = format!("{function}      Description: {}\n", "d".repeat(400));
+    let long = "e".repeat(800);
+    let function_event = format!("{function}      Events: {{{long}: {{Type: Other}}}}\n");
+    let machine_event = format!(
+        "{function}  M:\n    Type: AWS::Serverless::StateMachine\n    \
+         Properties: {{Events: {{{long}: {{Type: Other}}}}}}\n"
+    );
+    let connector = format!(
+        "{function}    Connectors:\n      {long}: {{Properties: {{Destination: {{Id: Q}}}}}}\n"
+    );
     let reference =
         |directory: &str| format!("{directory}:template.yaml/F -> {directory}:template.yaml/Q");
     let cases = [
@@ -1178,6 +1205,17 @@ fn the_written_limit_counts_all_that_is_written() {
             vec![padded.as_str(), padded.as_str()],
             vec![reference("a")],
         ),
+        (
+            "an event of a function",
+            vec![function_event.as_str()],
+            vec![],
+        ),
+        (
+            "an event of a state machine",
+            vec![machine_event.as_str()],
+            vec![],
+        ),
+        ("a connector", vec![connector.as_str()], vec![]),
     ];
     for (name, templates, expected) in cases {
         // Arrange: The templates of the case, in directories in order.
@@ -1200,4 +1238,28 @@ fn the_written_limit_counts_all_that_is_written() {
             .collect();
         assert_eq!(found, expected, "{name}");
     }
+}
+
+// Summary: An environment of the path takes the spelling that Terraform has.
+#[test]
+fn an_environment_of_the_path_takes_the_spelling_of_terraform() {
+    // Arrange: A Terraform environment of `staging` and a template under a directory of `stg`.
+    let staging = terraform("stg");
+
+    // Act: Analyze them.
+    let result = analyze_files(&[
+        ("infra/envs/staging/main.tf", &staging),
+        (
+            "app/envs/stg/template.yaml",
+            "Resources:\n  F:\n    Type: AWS::Serverless::Function\n",
+        ),
+    ]);
+
+    // Assert: There is one diagram, that of staging.
+    let found: Vec<Option<&str>> = result
+        .diagrams
+        .iter()
+        .map(|diagram| diagram.environment.as_deref())
+        .collect();
+    assert_eq!(found, [Some("staging")]);
 }

@@ -1295,3 +1295,88 @@ resource "aws_iam_role_policy" "a" {
         ["template.yaml/A -> template.yaml/C | IamPolicy template.yaml:10"]
     );
 }
+
+// Summary: An unknown part that two names share at an end is not compared within one root, or in
+// any root for a data source.
+#[test]
+fn only_a_shared_end_is_left_out_of_a_match() {
+    let invoker = |name: &str| {
+        format!(
+            r#"resource "aws_lambda_function" "a" {{
+  role = aws_iam_role.a.arn
+}}
+resource "aws_iam_role" "a" {{}}
+resource "aws_iam_role_policy" "a" {{
+  role   = aws_iam_role.a.id
+  policy = jsonencode({{ Statement = [{{ Effect = "Allow", Action = "lambda:InvokeFunction", Resource = "arn:aws:lambda:*:*:function:{name}" }}] }})
+}}
+"#
+        )
+    };
+    let target = |name: &str| {
+        format!(
+            r#"resource "aws_lambda_function" "b" {{
+  function_name = "{name}"
+}}
+"#
+        )
+    };
+    let (one, first, second) = (
+        "envs/stg/main.tf",
+        "a/envs/stg/main.tf",
+        "b/envs/stg/main.tf",
+    );
+    let allowed = |from: &str, to: &str, file: &str| {
+        format!("{from}:aws_lambda_function.a -> {to}:aws_lambda_function.b | IamPolicy {file}:7")
+    };
+    let within = allowed("envs/stg", "envs/stg", one);
+    let across = allowed("a/envs/stg", "b/envs/stg", first);
+    let data = "${data.aws_region.current.name}";
+    let cases = [
+        (
+            "the same end in one root",
+            "*-A-${var.x}".to_string(),
+            "B-${var.x}".to_string(),
+            false,
+            None,
+        ),
+        (
+            "ends of different origins",
+            "${var.x}-A-*".to_string(),
+            "${var.y}-B".to_string(),
+            false,
+            Some(&within),
+        ),
+        (
+            "a variable in two roots",
+            "${var.x}-A-*".to_string(),
+            "${var.x}-B".to_string(),
+            true,
+            Some(&across),
+        ),
+        (
+            "a data source in two roots",
+            format!("{data}-A-*"),
+            format!("{data}-B"),
+            true,
+            None,
+        ),
+    ];
+    for (name, resource, function, is_apart, expected) in cases {
+        // Arrange: A function that may invoke the names of the case, and a function.
+        let (policy, named) = (invoker(&resource), target(&function));
+        let joined = format!("{policy}{named}");
+        let files = if is_apart {
+            vec![(first, policy.as_str()), (second, named.as_str())]
+        } else {
+            vec![(one, joined.as_str())]
+        };
+
+        // Act: Analyze them.
+        let found = dependencies(&analyze_files(&files));
+
+        // Assert: The permission reaches the function as the case says.
+        let expected: Vec<String> = expected.into_iter().cloned().collect();
+        assert_eq!(found, expected, "{name}");
+    }
+}

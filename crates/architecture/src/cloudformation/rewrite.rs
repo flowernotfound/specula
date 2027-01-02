@@ -77,12 +77,7 @@ pub(super) fn rewrite(
     values: &BTreeMap<String, String>,
     writable_left: usize,
 ) -> Rewritten {
-    let path_name = path.to_string_lossy();
-    let stack_variable = format!(
-        "cfn_stack_{}",
-        path_name.replace(|c: char| !c.is_ascii_alphanumeric(), "_")
-    );
-    let mut converter = Converter::new(template, values, stack_variable, writable_left);
+    let mut converter = Converter::new(template, values, stack_variable(path), writable_left);
     for (id, resource_type, _) in resources(template) {
         if let Some(written) = types::terraform_type(resource_type) {
             converter.resources.insert(id.to_string(), written);
@@ -108,6 +103,19 @@ pub(super) fn rewrite(
     }
     serverless::connectors(&mut rewriter, template);
     rewriter.finish(path)
+}
+
+/// The variable that stands for the stack name of the template at `path`, different for each path.
+fn stack_variable(path: &Path) -> String {
+    let mut name = "cfn_stack_".to_string();
+    for &byte in path.as_os_str().as_encoded_bytes() {
+        if byte.is_ascii_alphanumeric() {
+            name.push(char::from(byte));
+        } else {
+            name.push_str(&format!("_{byte:02x}"));
+        }
+    }
+    name
 }
 
 impl<'t> Rewriter<'t> {
