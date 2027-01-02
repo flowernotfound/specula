@@ -709,7 +709,7 @@ pub(super) fn new_file_tab(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> Tab {
-    if image_view::is_image(&path) {
+    if image_view::is_image(&path) || image_view::is_pdf(&path) {
         return new_image_tab(path, preview, needs_own_watch, cx);
     }
     let (file, events, watch) = new_file_tab_parts(path, position, needs_own_watch, window, cx);
@@ -730,7 +730,13 @@ fn new_image_tab(
     needs_own_watch: bool,
     cx: &mut Context<Workspace>,
 ) -> Tab {
-    let image = cx.new(|cx| ImageView::new(path, cx));
+    let image = cx.new(|cx| {
+        if image_view::is_pdf(&path) {
+            ImageView::pdf(path, cx)
+        } else {
+            ImageView::new(path, cx)
+        }
+    });
     let watch = if needs_own_watch {
         Watch::image(&image, cx)
     } else {

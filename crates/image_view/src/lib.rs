@@ -1,7 +1,10 @@
-//! The view that shows an image file or an SVG being edited, with zoom and panning.
+//! The view that shows an image file, a PDF file or an SVG being edited, with zoom and panning.
 
 mod draw;
 mod load;
+mod paged;
+#[cfg(test)]
+mod pdf_tests;
 mod svg;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
@@ -16,17 +19,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    App, AvailableSpace, Bounds, Context, DispatchPhase, Entity, EntityId, FocusHandle,
+    AnyElement, App, AvailableSpace, Bounds, Context, DispatchPhase, Entity, EntityId, FocusHandle,
     ImageSource, InteractiveElement, IntoElement, KeyBinding, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, PinchEvent, Pixels, Point, Render,
     RenderImage, ScrollEvent, SharedString, Size, Styled, StyledImage as _, Task, Window, actions,
     canvas, div, img, point, px, size,
 };
-use ui::theme::Theme;
+use ui::theme::{PAPER, Theme};
 
-use crate::load::{LoadError, Loaded, Loading, Picture, load_file};
+use crate::load::{LoadError, Loaded, Loading, Picture, capped_pixel_size, load_file};
+use crate::paged::{Pages, draw_page};
 use crate::texts::texts;
-use crate::viewport::Viewport;
+use crate::viewport::{Fit, Viewport};
 
 const KEY_CONTEXT: &str = "ImageView";
 const EXTENSIONS: [&str; 9] = [
@@ -60,11 +64,37 @@ pub fn is_image(path: &Path) -> bool {
         })
 }
 
+/// Whether the file at `path` is shown as a PDF, judged by its extension in any case.
+pub fn is_pdf(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
+}
+
 type Loader = Rc<dyn Fn(PathBuf, &mut App) -> Loading>;
 
 enum Source {
     File(Loader),
     SvgText(SvgText),
+    Pdf(Redraw),
+}
+
+impl Source {
+    fn redraw_mut(&mut self) -> Option<&mut Redraw> {
+        match self {
+            Source::File(_) => None,
+            Source::SvgText(svg) => Some(&mut svg.redraw),
+            Source::Pdf(redraw) => Some(redraw),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Redraw {
+    /// In pixels per unit of the content, and 0 until the content is first placed.
+    seen_scale: f32,
+    settled_scale: f32,
+    settle_task: Option<Task<()>>,
+    on_screen: Option<EntityId>,
 }
 
 struct SvgText {
@@ -73,11 +103,8 @@ struct SvgText {
     parsed_version: u64,
     last_parsed: Option<Arc<usvg::Tree>>,
     error: Option<SharedString>,
-    seen_scale: f32,
-    settled_scale: f32,
-    settle_task: Option<Task<()>>,
+    redraw: Redraw,
     rendering: bool,
-    on_screen: Option<EntityId>,
 }
 
 impl Default for SvgText {
@@ -88,11 +115,12 @@ impl Default for SvgText {
             parsed_version: 0,
             last_parsed: None,
             error: None,
-            seen_scale: 1.0,
-            settled_scale: 1.0,
-            settle_task: None,
+            redraw: Redraw {
+                seen_scale: 1.0,
+                settled_scale: 1.0,
+                ..Redraw::default()
+            },
             rendering: false,
-            on_screen: None,
         }
     }
 }
@@ -121,6 +149,7 @@ fn rasterize_svg(input: SvgInput, scale: f32) -> Rasterized {
 enum State {
     Loading,
     Loaded(Picture),
+    Pages(Pages),
     Failed(Failure),
 }
 
@@ -129,6 +158,38 @@ enum Failure {
     UnsupportedFormat,
     Unreadable { reason: SharedString },
     NoText { reason: Rc<dyn Fn(&App) -> String> },
+    Pdf(pdf::OpenError),
+}
+
+enum PdfLoadError {
+    Missing(String),
+    Open(pdf::OpenError),
+}
+
+fn open_pdf(path: &Path) -> Result<pdf::Document, PdfLoadError> {
+    match std::fs::metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(PdfLoadError::Missing(error.to_string()))
+        }
+        _ => pdf::Document::open(path).map_err(PdfLoadError::Open),
+    }
+}
+
+fn release_pictures(state: State, cx: &mut App) {
+    match state {
+        State::Loaded(picture) => cx.drop_image(picture.paintable_image, None),
+        State::Pages(mut pages) => {
+            for (_, image) in pages.drawn.drain() {
+                cx.drop_image(image, None);
+            }
+        }
+        State::Loading | State::Failed(_) => {}
+    }
+}
+
+enum Placed {
+    Picture(Arc<RenderImage>, Bounds<Pixels>),
+    Pages(Vec<(usize, Bounds<Pixels>, Option<Arc<RenderImage>>)>),
 }
 
 #[derive(Clone, Copy)]
@@ -156,6 +217,16 @@ impl ImageView {
         Self::with_loader(path, Rc::new(load_file), cx)
     }
 
+    pub fn pdf(path: PathBuf, cx: &mut Context<Self>) -> Self {
+        let mut view = Self::with_source(path, Source::Pdf(Redraw::default()), cx);
+        view.reload(cx);
+        view
+    }
+
+    pub fn shows_pdf(&self) -> bool {
+        matches!(self.source, Source::Pdf(_))
+    }
+
     /// A view of the SVG text given by `set_svg_text`. The file at `path` is never read.
     pub fn svg(path: PathBuf, cx: &mut Context<Self>) -> Self {
         Self::with_source(path, Source::SvgText(SvgText::default()), cx)
@@ -169,9 +240,7 @@ impl ImageView {
 
     fn with_source(path: PathBuf, source: Source, cx: &mut Context<Self>) -> Self {
         cx.on_release(|this, cx| {
-            if let State::Loaded(picture) = std::mem::replace(&mut this.state, State::Loading) {
-                cx.drop_image(picture.paintable_image, None);
-            }
+            release_pictures(std::mem::replace(&mut this.state, State::Loading), cx);
         })
         .detach();
         Self {
@@ -216,18 +285,116 @@ impl ImageView {
         cx.notify();
     }
 
-    /// The image shown stays until the new one is decoded, and only the latest call takes effect.
+    /// What is shown stays until the file is read again, and only the latest call takes effect.
     /// Does nothing on a view of SVG text.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
-        let Source::File(loader) = &self.source else {
+        match &self.source {
+            Source::File(loader) => {
+                let loading = loader(self.path.clone(), cx);
+                self.load_task = Some(cx.spawn(async move |this, cx| {
+                    let loaded = cx.background_executor().spawn(loading).await;
+                    this.update(cx, |this, cx| this.finish_load(loaded, cx))
+                        .ok();
+                }));
+            }
+            Source::Pdf(_) => {
+                let path = self.path.clone();
+                self.load_task = Some(cx.spawn(async move |this, cx| {
+                    let opened = cx
+                        .background_executor()
+                        .spawn(async move { open_pdf(&path) })
+                        .await;
+                    this.update(cx, |this, cx| this.finish_pdf(opened, cx)).ok();
+                }));
+            }
+            Source::SvgText(_) => {}
+        }
+    }
+
+    fn finish_pdf(&mut self, opened: Result<pdf::Document, PdfLoadError>, cx: &mut Context<Self>) {
+        let state = match opened {
+            Ok(document) => {
+                self.has_loaded = true;
+                self.deleted = false;
+                let pages = Pages::new(document);
+                if matches!(&self.state, State::Pages(old) if old.layout != pages.layout) {
+                    self.placement = None;
+                }
+                Some(State::Pages(pages))
+            }
+            Err(PdfLoadError::Missing(_)) if self.has_loaded => {
+                self.deleted = true;
+                None
+            }
+            Err(PdfLoadError::Missing(reason)) => {
+                log::warn!("failed to load the PDF: {reason}");
+                Some(self.fail(Failure::Pdf(pdf::OpenError::Unreadable)))
+            }
+            Err(PdfLoadError::Open(error)) => Some(self.fail(Failure::Pdf(error))),
+        };
+        if let Some(state) = state {
+            self.replace_state(state, cx);
+        }
+        cx.notify();
+    }
+
+    fn render_pages(&mut self, cx: &mut Context<Self>) {
+        let Source::Pdf(redraw) = &self.source else {
             return;
         };
-        let loading = loader(self.path.clone(), cx);
-        self.load_task = Some(cx.spawn(async move |this, cx| {
-            let loaded = cx.background_executor().spawn(loading).await;
-            this.update(cx, |this, cx| this.finish_load(loaded, cx))
+        if redraw.on_screen.is_none() || redraw.settled_scale == 0.0 {
+            return;
+        }
+        let scale = redraw.settled_scale;
+        let State::Pages(pages) = &mut self.state else {
+            return;
+        };
+        if pages.render_task.is_some() {
+            return;
+        }
+        let Some((index, width, height)) = pages.next_page_to_draw(scale) else {
+            return;
+        };
+        let document = pages.document.clone();
+        pages.render_task = Some(cx.spawn(async move |this, cx| {
+            let image = cx
+                .background_executor()
+                .spawn(async move { draw_page(&document, index, width, height) })
+                .await;
+            this.update(cx, |this, cx| this.finish_page(index, image, cx))
                 .ok();
         }));
+    }
+
+    fn finish_page(
+        &mut self,
+        index: usize,
+        image: Option<Arc<RenderImage>>,
+        cx: &mut Context<Self>,
+    ) {
+        let State::Pages(pages) = &mut self.state else {
+            return;
+        };
+        pages.render_task = None;
+        let Some(image) = image else {
+            log::warn!("failed to draw a page of the PDF");
+            return;
+        };
+        if pages.pages_with_pixels.contains(&index)
+            && let Some(old) = pages.drawn.insert(index, image)
+        {
+            cx.drop_image(old, None);
+        }
+        cx.notify();
+        self.render_pages(cx);
+    }
+
+    fn redraw_pixels(&mut self, cx: &mut Context<Self>) {
+        match self.source {
+            Source::File(_) => {}
+            Source::SvgText(_) => self.render_svg(cx),
+            Source::Pdf(_) => self.render_pages(cx),
+        }
     }
 
     /// The picture is drawn in the background and only while the view is on screen, and only the
@@ -273,10 +440,10 @@ impl ImageView {
         let Source::SvgText(svg) = &mut self.source else {
             return;
         };
-        if svg.rendering || svg.on_screen.is_none() {
+        if svg.rendering || svg.redraw.on_screen.is_none() {
             return;
         }
-        let scale = svg.settled_scale;
+        let scale = svg.redraw.settled_scale;
         let input = if svg.parsed_version != svg.latest_version {
             SvgInput::Text(svg.latest.clone())
         } else {
@@ -285,7 +452,8 @@ impl ImageView {
             };
             if let State::Loaded(picture) = &self.state {
                 let shown = picture.paintable_image.size(0);
-                let (width, height) = svg::capped_pixel_size(tree, scale);
+                let declared = tree.size();
+                let (width, height) = capped_pixel_size(declared.width(), declared.height(), scale);
                 if (shown.width.0 as u32, shown.height.0 as u32) == (width, height) {
                     return;
                 }
@@ -324,7 +492,7 @@ impl ImageView {
             return;
         }
         svg.parsed_version = version;
-        let mut draws_again = svg.settled_scale != scale;
+        let mut draws_again = svg.redraw.settled_scale != scale;
         match rasterized {
             Ok((tree, paintable_image)) => {
                 if parses_text {
@@ -332,7 +500,7 @@ impl ImageView {
                 }
                 let original_size = size(tree.size().width(), tree.size().height());
                 svg.last_parsed = Some(tree);
-                if svg.on_screen.is_some() {
+                if svg.redraw.on_screen.is_some() {
                     self.replace_state(
                         State::Loaded(Picture {
                             paintable_image,
@@ -362,63 +530,73 @@ impl ImageView {
         }
     }
 
-    fn draw_svg_while_on_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(self.source, Source::SvgText(_)) {
+    fn draw_while_on_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.source, Source::File(_)) {
             return;
         }
         let marker = window.use_keyed_state("image-view-on-screen", cx, |_, _| OnScreen);
         let marker_id = marker.entity_id();
-        let Source::SvgText(svg) = &mut self.source else {
+        let Some(redraw) = self.source.redraw_mut() else {
             return;
         };
-        if svg.on_screen == Some(marker_id) {
+        if redraw.on_screen == Some(marker_id) {
             return;
         }
-        svg.on_screen = Some(marker_id);
+        redraw.on_screen = Some(marker_id);
         cx.observe_release(&marker, move |this, _, cx| {
             this.release_hidden_pixels(marker_id, cx)
         })
         .detach();
-        self.render_svg(cx);
+        self.redraw_pixels(cx);
     }
 
     fn release_hidden_pixels(&mut self, marker_id: EntityId, cx: &mut Context<Self>) {
-        let Source::SvgText(svg) = &mut self.source else {
+        let Some(redraw) = self.source.redraw_mut() else {
             return;
         };
-        if svg.on_screen != Some(marker_id) {
+        if redraw.on_screen != Some(marker_id) {
             return;
         }
-        svg.on_screen = None;
-        if matches!(self.state, State::Loaded(_)) {
-            self.replace_state(State::Loading, cx);
+        redraw.on_screen = None;
+        match &mut self.state {
+            State::Loaded(_) => self.replace_state(State::Loading, cx),
+            State::Pages(pages) => {
+                pages.render_task = None;
+                for (_, image) in pages.drawn.drain() {
+                    cx.drop_image(image, None);
+                }
+            }
+            State::Loading | State::Failed(_) => {}
         }
     }
 
     fn follow_shown_scale(&mut self, scale: f32, cx: &mut Context<Self>) {
-        let Source::SvgText(svg) = &mut self.source else {
+        let Some(redraw) = self.source.redraw_mut() else {
             return;
         };
-        if svg.seen_scale == scale {
+        if redraw.seen_scale == scale {
             return;
         }
-        svg.seen_scale = scale;
-        svg.settle_task = Some(cx.spawn(async move |this, cx| {
+        let first = redraw.seen_scale == 0.0;
+        redraw.seen_scale = scale;
+        if first {
+            redraw.settled_scale = scale;
+            return;
+        }
+        redraw.settle_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SCALE_SETTLE_DELAY).await;
             this.update(cx, |this, cx| {
-                if let Source::SvgText(svg) = &mut this.source {
-                    svg.settled_scale = scale;
+                if let Some(redraw) = this.source.redraw_mut() {
+                    redraw.settled_scale = scale;
                 }
-                this.render_svg(cx);
+                this.redraw_pixels(cx);
             })
             .ok();
         }));
     }
 
     fn replace_state(&mut self, state: State, cx: &mut Context<Self>) {
-        if let State::Loaded(old) = std::mem::replace(&mut self.state, state) {
-            cx.drop_image(old.paintable_image, None);
-        }
+        release_pictures(std::mem::replace(&mut self.state, state), cx);
     }
 
     fn finish_load(&mut self, loaded: Loaded, cx: &mut Context<Self>) {
@@ -451,6 +629,7 @@ impl ImageView {
                 log::warn!("failed to load the image: unsupported format")
             }
             Failure::Unreadable { reason } => log::warn!("failed to load the image: {reason}"),
+            Failure::Pdf(error) => log::warn!("failed to load the PDF: {error:?}"),
             Failure::NoText { .. } => {}
         }
         self.deleted = false;
@@ -464,11 +643,32 @@ impl ImageView {
     }
 
     fn placement(&self) -> Option<Placement> {
-        let State::Loaded(picture) = &self.state else {
+        let (content, _) = self.content()?;
+        self.placement
+            .filter(|placement| placement.original_size == content)
+    }
+
+    /// The size of what the viewport moves over, and how it is first sized.
+    fn content(&self) -> Option<(Size<f32>, Fit)> {
+        match &self.state {
+            State::Loaded(picture) => Some((picture.original_size, Fit::Contain)),
+            State::Pages(pages) => Some((pages.layout.size, Fit::Width)),
+            State::Loading | State::Failed(_) => None,
+        }
+    }
+
+    /// The page (0-based) at the middle of the height of the area.
+    fn current_page(&self) -> Option<usize> {
+        let State::Pages(pages) = &self.state else {
             return None;
         };
-        self.placement
-            .filter(|placement| placement.original_size == picture.original_size)
+        let viewport = self.placement()?.viewport;
+        let middle = self.area_size().height / 2.0;
+        Some(
+            pages
+                .layout
+                .page_at((middle - viewport.top_left_in_area.y) / viewport.zoom),
+        )
     }
 
     fn area_size(&self) -> Size<f32> {
@@ -486,11 +686,13 @@ impl ImageView {
     fn change_viewport_by_user(
         &mut self,
         cx: &mut Context<Self>,
-        change: impl FnOnce(Viewport, Size<f32>, Size<f32>) -> Viewport,
+        change: impl FnOnce(Viewport, Fit, Size<f32>, Size<f32>) -> Viewport,
     ) {
         let area = self.area_size();
-        if let Some(placement) = self.placement() {
-            let viewport = change(placement.viewport, placement.original_size, area);
+        if let Some((_, fit)) = self.content()
+            && let Some(placement) = self.placement()
+        {
+            let viewport = change(placement.viewport, fit, placement.original_size, area);
             if viewport != placement.viewport {
                 self.placement = Some(Placement {
                     viewport,
@@ -508,8 +710,8 @@ impl ImageView {
     }
 
     fn zoom_by(&mut self, factor: f32, anchor: Point<f32>, cx: &mut Context<Self>) {
-        self.change_viewport_by_user(cx, |viewport, image, area| {
-            viewport.zoomed(viewport.zoom * factor, anchor, image, area)
+        self.change_viewport_by_user(cx, |viewport, fit, image, area| {
+            viewport.zoomed(viewport.zoom * factor, anchor, fit, image, area)
         });
     }
 
@@ -520,7 +722,7 @@ impl ImageView {
 
     fn pan(&mut self, delta: Point<Pixels>, cx: &mut Context<Self>) {
         let delta = point(f32::from(delta.x), f32::from(delta.y));
-        self.change_viewport_by_user(cx, |viewport, image, area| {
+        self.change_viewport_by_user(cx, |viewport, _, image, area| {
             viewport.panned(delta, image, area)
         });
     }
@@ -562,42 +764,73 @@ impl ImageView {
         area: Bounds<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<(Arc<RenderImage>, Bounds<Pixels>)> {
+    ) -> Option<Placed> {
+        let shown_page = self.current_page();
         self.area = area;
-        let State::Loaded(picture) = &self.state else {
-            return None;
-        };
-        let image = picture.paintable_image.clone();
-        let pixels = picture.original_size;
+        let (content, fit) = self.content()?;
         let area_size = self.area_size();
         let shown = self.placement();
         let chosen_by_user = shown.is_some_and(|placement| placement.chosen_by_user);
         let viewport = match shown {
-            Some(placement) if chosen_by_user => placement.viewport.clamped(pixels, area_size),
-            _ => Viewport::initial(pixels, area_size),
+            Some(placement) if chosen_by_user => placement.viewport.clamped(content, area_size),
+            _ => Viewport::initial(fit, content, area_size),
         };
-        // GPUI calls `render` before layout.
-        if shown.is_none_or(|placement| placement.viewport.zoom != viewport.zoom) {
-            window.request_animation_frame();
-        }
         self.placement = Some(Placement {
-            original_size: pixels,
+            original_size: content,
             viewport,
             chosen_by_user,
         });
+        // GPUI calls `render` before layout.
+        if shown.is_none_or(|placement| placement.viewport.zoom != viewport.zoom)
+            || shown_page != self.current_page()
+        {
+            window.request_animation_frame();
+        }
         self.follow_shown_scale(viewport.zoom * window.scale_factor(), cx);
-        let drawn = Bounds::new(
-            area.origin
-                + point(
-                    px(viewport.top_left_in_area.x),
-                    px(viewport.top_left_in_area.y),
+        let top_left = viewport.top_left_in_area;
+        let in_window = |x: f32, y: f32, width: f32, height: f32| {
+            Bounds::new(
+                area.origin + point(px(x), px(y)),
+                size(px(width), px(height)),
+            )
+        };
+        let placed = match &mut self.state {
+            State::Loaded(picture) => Placed::Picture(
+                picture.paintable_image.clone(),
+                in_window(
+                    top_left.x,
+                    top_left.y,
+                    content.width * viewport.zoom,
+                    content.height * viewport.zoom,
                 ),
-            size(
-                px(pixels.width * viewport.zoom),
-                px(pixels.height * viewport.zoom),
             ),
-        );
-        Some((image, drawn))
+            State::Pages(pages) => {
+                let visible = pages.layout.pages_between(
+                    -top_left.y / viewport.zoom,
+                    (area_size.height - top_left.y) / viewport.zoom,
+                );
+                for image in pages.show(visible.clone()) {
+                    cx.drop_image(image, Some(&mut *window));
+                }
+                Placed::Pages(
+                    visible
+                        .map(|index| {
+                            let page = pages.layout.page_in_area(index, top_left, viewport.zoom);
+                            let bounds = in_window(
+                                page.origin.x,
+                                page.origin.y,
+                                page.size.width,
+                                page.size.height,
+                            );
+                            (index, bounds, pages.drawn.get(&index).cloned())
+                        })
+                        .collect(),
+                )
+            }
+            State::Loading | State::Failed(_) => return None,
+        };
+        self.render_pages(cx);
+        Some(placed)
     }
 
     fn follow_pointer(view: &Entity<Self>, window: &mut Window) {
@@ -635,24 +868,39 @@ impl ImageView {
                 canvas(
                     move |area, window, cx| {
                         let placed = view.update(cx, |view, cx| view.place(area, window, cx));
-                        placed.map(|(image, picture)| {
-                            let mut element = img(ImageSource::Render(image))
-                                .id("image-view-picture")
-                                .debug_selector(|| "image-view-picture".to_string())
-                                .w(picture.size.width)
-                                .h(picture.size.height)
-                                .object_fit(ObjectFit::Fill)
-                                .into_any_element();
-                            let available = picture.size.map(AvailableSpace::Definite);
-                            element.prepaint_as_root(picture.origin, available, window, cx);
-                            (element, picture)
+                        placed.map(|placed| match placed {
+                            Placed::Picture(image, picture) => {
+                                let element = img(ImageSource::Render(image))
+                                    .id("image-view-picture")
+                                    .debug_selector(|| "image-view-picture".to_string())
+                                    .w(picture.size.width)
+                                    .h(picture.size.height)
+                                    .object_fit(ObjectFit::Fill)
+                                    .into_any_element();
+                                let element = prepaint_at(element, picture, window, cx);
+                                (Some(picture), vec![element])
+                            }
+                            Placed::Pages(pages) => {
+                                let elements = pages
+                                    .into_iter()
+                                    .map(|(index, page, image)| {
+                                        let element = page_element(index, page.size, image);
+                                        prepaint_at(element, page, window, cx)
+                                    })
+                                    .collect();
+                                (None, elements)
+                            }
                         })
                     },
                     move |area, prepared, window, cx| {
                         Self::follow_pointer(&pointer_view, window);
-                        if let Some((mut element, picture)) = prepared {
-                            draw::checkerboard(picture, area, &theme, window);
-                            element.paint(window, cx);
+                        if let Some((transparent, elements)) = prepared {
+                            if let Some(picture) = transparent {
+                                draw::checkerboard(picture, area, &theme, window);
+                            }
+                            for mut element in elements {
+                                element.paint(window, cx);
+                            }
                         }
                     },
                 )
@@ -660,12 +908,14 @@ impl ImageView {
             )
     }
 
-    fn render_bar(&self, picture: &Picture, theme: &Theme) -> impl IntoElement {
-        let original = picture.original_size;
-        let dimensions = format!("{} × {}", original.width.round(), original.height.round());
+    fn render_bar(
+        &self,
+        extent: Option<(&'static str, String)>,
+        theme: &Theme,
+    ) -> impl IntoElement {
         let error = match &self.source {
             Source::SvgText(svg) => svg.error.clone(),
-            Source::File(_) => None,
+            Source::File(_) | Source::Pdf(_) => None,
         };
         let zoom = self
             .zoom()
@@ -696,7 +946,7 @@ impl ImageView {
                     .truncate()
                     .child(reason)
             }))
-            .child(label("image-view-size", dimensions))
+            .children(extent.map(|(name, text)| label(name, text)))
             .children(zoom.map(|zoom| label("image-view-zoom", zoom)))
     }
 
@@ -713,9 +963,35 @@ impl ImageView {
     }
 }
 
+fn prepaint_at(
+    mut element: AnyElement,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let available = bounds.size.map(AvailableSpace::Definite);
+    element.prepaint_as_root(bounds.origin, available, window, cx);
+    element
+}
+
+fn page_element(index: usize, page: Size<Pixels>, image: Option<Arc<RenderImage>>) -> AnyElement {
+    div()
+        .debug_selector(move || format!("image-view-page:{index}"))
+        .w(page.width)
+        .h(page.height)
+        .bg(PAPER)
+        .children(image.map(|image| {
+            img(ImageSource::Render(image))
+                .id(("image-view-page-picture", index))
+                .size_full()
+                .object_fit(ObjectFit::Fill)
+        }))
+        .into_any_element()
+}
+
 impl Render for ImageView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.draw_svg_while_on_screen(window, cx);
+        self.draw_while_on_screen(window, cx);
         let theme = *Theme::of(cx);
         let texts = texts(cx);
         let root =
@@ -740,11 +1016,16 @@ impl Render for ImageView {
                     .child(texts.loading),
             ),
             State::Failed(failure) => {
-                let message = texts.failed;
+                let message = match failure {
+                    Failure::Pdf(_) => texts.failed_pdf,
+                    _ => texts.failed,
+                };
                 let reason = match failure {
                     Failure::UnsupportedFormat => SharedString::from(texts.unsupported_format),
                     Failure::Unreadable { reason } => reason.clone(),
                     Failure::NoText { reason } => reason(cx).into(),
+                    Failure::Pdf(pdf::OpenError::Unreadable) => texts.unreadable_pdf.into(),
+                    Failure::Pdf(pdf::OpenError::Encrypted) => texts.encrypted_pdf.into(),
                 };
                 let selector = format!("image-view-error:{reason}");
                 root.child(
@@ -760,7 +1041,21 @@ impl Render for ImageView {
                 )
             }
             State::Loaded(picture) => {
-                let bar = self.render_bar(picture, &theme);
+                let original = picture.original_size;
+                let dimensions =
+                    format!("{} × {}", original.width.round(), original.height.round());
+                let bar = self.render_bar(Some(("image-view-size", dimensions)), &theme);
+                root.child(self.render_picture(theme, cx)).child(bar)
+            }
+            State::Pages(pages) => {
+                let count = pages.layout.pages.len();
+                let position = self.current_page().map(|page| {
+                    (
+                        "image-view-page-position",
+                        (texts.page_position)(page + 1, count),
+                    )
+                });
+                let bar = self.render_bar(position, &theme);
                 root.child(self.render_picture(theme, cx)).child(bar)
             }
         }
@@ -773,10 +1068,26 @@ impl ImageView {
         matches!(self.state, State::Loading)
     }
 
-    /// The size of the picture before zoom: the pixels of a file, or the size an SVG declares.
+    /// The size before zoom: the pixels of a file, the size an SVG declares, or the points of
+    /// the column of the pages of a PDF.
     pub fn original_size(&self) -> Option<Size<f32>> {
+        self.content().map(|(size, _)| size)
+    }
+
+    /// The indices (0-based) of the pages of a PDF that have pixels, in order.
+    pub fn drawn_pages(&self) -> Vec<usize> {
+        let State::Pages(pages) = &self.state else {
+            return Vec::new();
+        };
+        let mut drawn: Vec<usize> = pages.drawn.keys().copied().collect();
+        drawn.sort_unstable();
+        drawn
+    }
+
+    /// The pixels of the page of a PDF at `index` (0-based).
+    pub fn page_picture(&self, index: usize) -> Option<Arc<RenderImage>> {
         match &self.state {
-            State::Loaded(picture) => Some(picture.original_size),
+            State::Pages(pages) => pages.drawn.get(&index).cloned(),
             _ => None,
         }
     }
@@ -785,7 +1096,7 @@ impl ImageView {
     pub fn svg_text(&self) -> Option<Arc<str>> {
         match &self.source {
             Source::SvgText(svg) => Some(svg.latest.clone()),
-            Source::File(_) => None,
+            Source::File(_) | Source::Pdf(_) => None,
         }
     }
 

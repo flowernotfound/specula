@@ -1120,7 +1120,7 @@ fn pixels_of(view: &Entity<ImageView>, cx: &mut VisualTestContext) -> (i32, i32)
 fn svg_error(view: &Entity<ImageView>, cx: &mut VisualTestContext) -> Option<String> {
     view.read_with(cx, |view, _| match &view.source {
         Source::SvgText(svg) => svg.error.as_ref().map(ToString::to_string),
-        Source::File(_) => None,
+        Source::File(_) | Source::Pdf(_) => None,
     })
 }
 
@@ -1266,7 +1266,7 @@ fn a_scale_settled_during_a_drawing_is_drawn_after_it(cx: &mut TestAppContext) {
             panic!("the view is not of SVG text");
         };
         let was_drawing = svg.rendering;
-        svg.settled_scale = 4.0;
+        svg.redraw.settled_scale = 4.0;
         view.render_svg(cx);
         was_drawing
     });
@@ -1440,7 +1440,7 @@ fn set_shown(root: &Entity<Hideable>, cx: &mut VisualTestContext, shown: bool) {
 fn parsed_width(view: &Entity<ImageView>, cx: &mut VisualTestContext) -> Option<f32> {
     view.read_with(cx, |view, _| match &view.source {
         Source::SvgText(svg) => svg.last_parsed.as_ref().map(|tree| tree.size().width()),
-        Source::File(_) => None,
+        Source::File(_) | Source::Pdf(_) => None,
     })
 }
 
@@ -1632,7 +1632,7 @@ fn a_failed_drawing_still_draws_the_new_scale(cx: &mut TestAppContext) {
         let Source::SvgText(svg) = &mut view.source else {
             panic!("the view is not of SVG text");
         };
-        svg.settled_scale = 4.0;
+        svg.redraw.settled_scale = 4.0;
         view.set_svg_text(BROKEN_SVG.to_owned(), cx);
     });
     cx.run_until_parked();

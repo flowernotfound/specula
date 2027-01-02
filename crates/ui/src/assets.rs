@@ -133,7 +133,7 @@ pub fn file_icon(path: &Path) -> Icon {
         | "fish" | "lua" | "zig" | "css" | "scss" | "html" | "vue" | "svelte" | "sql" => {
             Icon::FileCode
         }
-        "md" | "markdown" | "txt" | "rst" | "adoc" => Icon::FileText,
+        "md" | "markdown" | "txt" | "rst" | "adoc" | "pdf" => Icon::FileText,
         "json" | "jsonc" | "json5" => Icon::FileBraces,
         "toml" | "yaml" | "yml" | "ini" | "conf" | "cfg" => Icon::FileCog,
         "lock" => Icon::Lock,
@@ -318,6 +318,7 @@ mod tests {
             ("ci.yml", Icon::FileCog),
             ("Cargo.lock", Icon::Lock),
             ("a.PNG", Icon::Image),
+            ("paper.PDF", Icon::FileText),
             ("logo.svg", Icon::Image),
             (".gitignore", Icon::File),
             ("Makefile", Icon::File),
