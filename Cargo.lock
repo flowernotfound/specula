@@ -3009,8 +3009,10 @@ dependencies = [
  "gpui",
  "image",
  "log",
+ "resvg",
  "tempfile",
  "ui",
+ "usvg",
 ]
 
 [[package]]

@@ -5,12 +5,11 @@ use std::path::{Path, PathBuf};
 
 use file_view::FileView;
 use gpui::{Context, Entity, FocusHandle, Window};
-use highlight::Language;
 use image_view::ImageView;
 use project::moved_path;
 
 use super::Workspace;
-use super::tabs::{Showing, TabContent, new_file_tab, new_markdown};
+use super::tabs::{RenderedKind, RenderedView, Showing, TabContent, new_file_tab, new_rendered};
 use super::watching::Watch;
 
 impl Workspace {
@@ -94,6 +93,9 @@ impl Workspace {
                 && let TabContent::SidePreview(side) = &mut pane.tabs[index].content
             {
                 side.name = name.clone();
+                if let RenderedView::Svg(view) = &side.view {
+                    view.update(cx, |view, cx| view.set_path(path.clone(), cx));
+                }
             }
         }
         let Some((pane, index)) = self.locate_tab(id) else {
@@ -101,14 +103,24 @@ impl Workspace {
         };
         let tab = &mut self.panes.get_mut(pane).expect("pane exists").tabs[index];
         tab._watch = watch;
-        let is_markdown = Language::from_path(&path) == Some(Language::Markdown);
-        if is_markdown && tab.markdown.is_none() {
-            tab.markdown = new_markdown(&file, window, cx).map(|mut markdown| {
-                markdown.showing = Showing::Source;
-                markdown
-            });
-        } else if !is_markdown && tab.markdown.is_some() {
+        let old_view = tab.rendered.as_ref().map(|rendered| rendered.view.clone());
+        if old_view.as_ref().map(RenderedView::kind) == RenderedKind::of(&path) {
+            if let Some(RenderedView::Svg(view)) = old_view {
+                view.update(cx, |view, cx| view.set_path(path, cx));
+            }
+            return;
+        }
+        if old_view.is_some() {
             self.drop_previews(id, window, cx);
+        }
+        let rendered = new_rendered(&file, window, cx).map(|mut rendered| {
+            rendered.showing = Showing::Source;
+            rendered
+        });
+        if let Some((pane, index)) = self.locate_tab(id)
+            && let Some(pane) = self.panes.get_mut(pane)
+        {
+            pane.tabs[index].rendered = rendered;
         }
     }
 
@@ -190,17 +202,17 @@ impl Workspace {
         for tab in self.panes.values().flat_map(|pane| &pane.tabs) {
             let view = match &tab.content {
                 TabContent::SidePreview(side) if sides.contains(&tab.id) => &side.view,
-                _ => match &tab.markdown {
-                    Some(markdown) if tab.id == id => &markdown.view,
+                _ => match &tab.rendered {
+                    Some(rendered) if tab.id == id => &rendered.view,
                     _ => continue,
                 },
             };
-            lost_focus |= view.read(cx).focus_handle().contains_focused(window, cx);
+            lost_focus |= view.focus_handle(cx).contains_focused(window, cx);
         }
         if let Some((pane, index)) = self.locate_tab(id)
             && let Some(pane) = self.panes.get_mut(pane)
         {
-            pane.tabs[index].markdown = None;
+            pane.tabs[index].rendered = None;
         }
         for side in sides {
             if let Some((pane, index)) = self.locate_tab(side) {
@@ -414,8 +426,8 @@ mod tests {
                 .values()
                 .flat_map(|pane| &pane.tabs)
                 .find(|tab| tab.file().is_some())
-                .and_then(|tab| tab.markdown.as_ref())
-                .map(|markdown| markdown.showing)
+                .and_then(|tab| tab.rendered.as_ref())
+                .map(|rendered| rendered.showing)
         })
     }
 
@@ -708,7 +720,7 @@ mod tests {
                 .values()
                 .flat_map(|pane| &pane.tabs)
                 .find_map(|tab| match &tab.content {
-                    TabContent::SidePreview(side) => Some(side.view.clone()),
+                    TabContent::SidePreview(side) => side.view.markdown().cloned(),
                     _ => None,
                 })
                 .unwrap()

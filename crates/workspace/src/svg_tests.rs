@@ -1,0 +1,237 @@
+//! Tests of the picture of SVG file tabs in the window.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use gpui::TestAppContext;
+use tempfile::TempDir;
+use ui::test_support::{assert_eventually, draw_frame, is_drawn_in_first_window};
+
+use super::tabs::Showing;
+use super::test_support::*;
+
+const ROWS: [&str; 4] = ["a.svg", "b.SVG", "note.md", "plain.txt"];
+
+fn svg(width: u32) -> String {
+    format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="20"/>"#)
+}
+
+fn open_svg_window(cx: &mut TestAppContext) -> (Fixture, TempDir, PathBuf) {
+    let fixture = setup(cx);
+    let (dir, root) = folder("proj");
+    fs::write(root.join("a.svg"), svg(40)).unwrap();
+    fs::write(root.join("b.SVG"), svg(50)).unwrap();
+    fs::write(root.join("note.md"), "# note\n").unwrap();
+    fs::write(root.join("plain.txt"), svg(70)).unwrap();
+    open_active_window(cx, Some(&root));
+    assert_tree_rows(cx, &ROWS);
+    (fixture, dir, root)
+}
+
+/// What each file tab shows, by its title: `None` for a tab without a picture.
+fn shown(cx: &mut TestAppContext) -> Vec<(String, Option<Showing>)> {
+    with_workspace(cx, |workspace, _, cx| {
+        workspace
+            .panes
+            .leaves()
+            .into_iter()
+            .flat_map(|pane| &workspace.panes[pane].tabs)
+            .filter(|tab| tab.file().is_some())
+            .map(|tab| {
+                let showing = tab.rendered.as_ref().map(|rendered| rendered.showing);
+                (tab.title(cx), showing)
+            })
+            .collect()
+    })
+}
+
+fn row(title: &str, showing: Option<Showing>) -> (String, Option<Showing>) {
+    (title.to_owned(), showing)
+}
+
+fn widths(cx: &mut TestAppContext) -> Vec<Option<f32>> {
+    let views = svg_views(cx);
+    cx.update(|cx| {
+        views
+            .iter()
+            .map(|view| view.read(cx).original_size().map(|size| size.width))
+            .collect()
+    })
+}
+
+fn assert_widths(cx: &mut TestAppContext, expected: &[f32]) {
+    let expected: Vec<Option<f32>> = expected.iter().copied().map(Some).collect();
+    assert_eventually(cx, "the pictures do not have the widths", |cx| {
+        widths(cx) == expected
+    });
+}
+
+fn active_content_has_focus(cx: &mut TestAppContext) -> bool {
+    with_workspace(cx, |workspace, window, cx| {
+        let pane = workspace.panes.focused_pane();
+        pane.tabs[pane.active]
+            .content_focus_handle(cx)
+            .is_some_and(|handle| handle.is_focused(window))
+    })
+}
+
+fn input(cx: &mut TestAppContext, typed: &str) {
+    let window = cx.windows()[0];
+    cx.simulate_input(window, typed);
+    cx.run_until_parked();
+}
+
+fn picture_is_drawn(cx: &mut TestAppContext) -> bool {
+    draw_frame(cx);
+    is_drawn_in_first_window(cx, "image-view-picture".to_string())
+}
+
+fn rename(cx: &mut TestAppContext, from: &Path, to: &Path) {
+    fs::rename(from, to).unwrap();
+    with_workspace(cx, |workspace, window, cx| {
+        workspace.follow_rename(from, to, window, cx)
+    });
+    cx.run_until_parked();
+    draw_frame(cx);
+}
+
+// Summary: SVG files, their extension in any case, open in the source and switch to the picture
+// and back, while Markdown opens in the preview.
+#[gpui::test]
+fn svg_files_open_in_source_and_switch_to_the_picture(cx: &mut TestAppContext) {
+    let _fixture = open_svg_window(cx);
+    let cases = [("a.svg", 40.0), ("b.SVG", 50.0)];
+    for (index, (name, width)) in cases.into_iter().enumerate() {
+        // Act: Open the file.
+        open_pinned_and_loaded(cx, name);
+
+        // Assert: The source is shown.
+        assert_eq!(shown(cx)[index], row(name, Some(Showing::Source)));
+        assert!(!picture_is_drawn(cx));
+
+        // Act: Switch.
+        type_keys(cx, "cmd-shift-v");
+
+        // Assert: The picture of the file is drawn and has focus.
+        assert_eq!(shown(cx)[index], row(name, Some(Showing::Preview)));
+        assert_eventually(cx, "the picture was not drawn", picture_is_drawn);
+        assert_eq!(widths(cx)[index], Some(width));
+        assert!(active_content_has_focus(cx));
+        assert!(!file_view_has_focus(cx));
+
+        // Act: Switch again.
+        type_keys(cx, "cmd-shift-v");
+
+        // Assert: The source is back with focus.
+        assert_eq!(shown(cx)[index], row(name, Some(Showing::Source)));
+        assert!(!picture_is_drawn(cx));
+        assert!(file_view_has_focus(cx));
+    }
+
+    // Act: Open a Markdown file.
+    open_pinned_and_loaded(cx, "note.md");
+
+    // Assert: It is in the preview.
+    assert_eq!(shown(cx)[2], row("note.md", Some(Showing::Preview)));
+}
+
+// Summary: Opening the preview to the side of an SVG adds one tab with its picture in a pane on the
+// right, and the next time moves to that tab.
+#[gpui::test]
+fn the_side_preview_of_an_svg_is_its_picture(cx: &mut TestAppContext) {
+    // Arrange: A loaded SVG tab.
+    let _fixture = open_svg_window(cx);
+    open_pinned_and_loaded(cx, "a.svg");
+    let (source_pane, _) = source_tab(cx);
+
+    // Act: Open the preview to the side.
+    type_keys(cx, "cmd-k v");
+
+    // Assert: A focused tab on the right draws the picture, and the file tab shows the source.
+    let sides = side_tabs(cx);
+    assert_eq!(sides.len(), 1);
+    assert_ne!(sides[0].0, source_pane);
+    assert_eq!(shown(cx), [row("a.svg", Some(Showing::Source))]);
+    assert_widths(cx, &[40.0, 40.0]);
+    assert!(picture_is_drawn(cx));
+    assert!(active_content_has_focus(cx));
+
+    // Act: Go back to the source and do it again.
+    focus_pane_now(cx, source_pane);
+    type_keys(cx, "cmd-k v");
+
+    // Assert: The same tab has focus and there is no second one.
+    assert_eq!(side_tabs(cx), sides);
+    let focused = with_workspace(cx, |workspace, _, _| workspace.panes.focused());
+    assert_eq!(focused, sides[0].0);
+}
+
+// Summary: Unsaved edits of an SVG reach both the picture of its tab and the one to the side.
+#[gpui::test]
+fn unsaved_edits_reach_both_pictures(cx: &mut TestAppContext) {
+    // Arrange: An SVG with a side preview, and the focus back on the source.
+    let (_fixture, _dir, root) = open_svg_window(cx);
+    open_pinned_and_loaded(cx, "a.svg");
+    let (source_pane, _) = source_tab(cx);
+    type_keys(cx, "cmd-k v");
+    focus_pane_now(cx, source_pane);
+
+    for width in [80, 90] {
+        // Act: Replace the text without saving.
+        type_keys(cx, "cmd-a");
+        input(cx, &svg(width));
+
+        // Assert: Both pictures have the new width, and the file is as it was.
+        assert_widths(cx, &[width as f32, width as f32]);
+        assert_eq!(disk(&root, "a.svg"), svg(40));
+    }
+}
+
+// Summary: A renamed file gets the picture that suits its new extension, starting in the source, and
+// loses its side preview when the kind changes.
+#[gpui::test]
+fn renaming_changes_the_kind_of_picture(cx: &mut TestAppContext) {
+    // Arrange: Two SVG tabs with a side preview each, and a text tab.
+    let (_fixture, _dir, root) = open_svg_window(cx);
+    open_pinned_and_loaded(cx, "a.svg");
+    type_keys(cx, "cmd-k v");
+    let (first_pane, _) = source_tab(cx);
+    focus_pane_now(cx, first_pane);
+    open_pinned_and_loaded(cx, "b.SVG");
+    type_keys(cx, "cmd-k v");
+    focus_pane_now(cx, first_pane);
+    open_pinned_and_loaded(cx, "plain.txt");
+    assert_eq!(side_tabs(cx).len(), 2);
+
+    // Act: Rename one SVG to another SVG name.
+    rename(cx, &root.join("a.svg"), &root.join("c.svg"));
+
+    // Assert: Both side previews stay, and the pictures of the renamed file have its new path.
+    assert_eq!(side_tabs(cx).len(), 2);
+    let views = svg_views(cx);
+    let renamed = cx.update(|cx| {
+        views
+            .iter()
+            .filter(|view| view.read(cx).path() == root.join("c.svg"))
+            .count()
+    });
+    assert_eq!(renamed, 2);
+
+    // Act: Rename that one to Markdown, the other to text, and the text to SVG.
+    rename(cx, &root.join("c.svg"), &root.join("c.md"));
+    rename(cx, &root.join("b.SVG"), &root.join("b.txt"));
+    rename(cx, &root.join("plain.txt"), &root.join("plain.svg"));
+
+    // Assert: Each tab has the kind of its new name, and no side preview is left.
+    assert_eq!(
+        shown(cx),
+        [
+            row("c.md", Some(Showing::Source)),
+            row("b.txt", None),
+            row("plain.svg", Some(Showing::Source)),
+        ]
+    );
+    assert!(side_tabs(cx).is_empty());
+    assert_eq!(file_tab_preview_views(cx).len(), 1);
+    assert_widths(cx, &[70.0]);
+}

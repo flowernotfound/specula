@@ -10,13 +10,12 @@ use gpui::{
     App, Bounds, Context, DisplayId, Pixels, PlatformDisplay, Window, WindowBounds, WindowOptions,
     point, px, size,
 };
-use highlight::Language;
 
 use crate::pane_tree::{Axis, Node, PaneId, PaneTree, Rect, Split};
 use crate::panes::{Pane, Panes, next_pane_id};
 use crate::tabs::{
-    Showing, Tab, TabContent, new_architecture_tab, new_file_tab, new_side_preview_tab,
-    start_tab_or_failure,
+    RenderedKind, Showing, Tab, TabContent, new_architecture_tab, new_file_tab,
+    new_side_preview_tab, start_tab_or_failure,
 };
 use crate::watching::{Watch, watched_by_folder};
 use crate::{DIVIDER_PX, Workspace, terminal_area};
@@ -55,7 +54,7 @@ enum TabPlan {
 
 impl Plan {
     /// Drops the tabs of files that are gone, the side previews of files that have no tab left or
-    /// are not Markdown, the diagrams of a window without a folder, and the panes without tabs, and
+    /// are neither Markdown nor SVG, the diagrams of a window without a folder, and the panes without tabs, and
     /// repairs values the saved session can get wrong. When no pane stays, the plan is one pane
     /// that starts one default terminal.
     pub(super) fn of(window: &restore::Window) -> Plan {
@@ -183,14 +182,15 @@ fn restored_file_tab(
         window,
         cx,
     );
-    if let Some(markdown) = tab.markdown.as_mut() {
-        if saved.showing == Some(restore::Showing::Source) {
-            markdown.showing = Showing::Source;
+    if let Some(rendered) = tab.rendered.as_mut() {
+        if let Some(showing) = saved.showing {
+            rendered.showing = match showing {
+                restore::Showing::Preview => Showing::Preview,
+                restore::Showing::Source => Showing::Source,
+            };
         }
-        if let Some(line) = saved.preview_top_line {
-            markdown
-                .view
-                .update(cx, |view, cx| view.sync_to_top_line(line, cx));
+        if let (Some(line), Some(view)) = (saved.preview_top_line, rendered.view.markdown()) {
+            view.update(cx, |view, cx| view.sync_to_top_line(line, cx));
         }
     }
     tab
@@ -217,7 +217,7 @@ fn stays(tab: &restore::Tab, folder: Option<&Path>, files: &HashSet<&Path>) -> b
         restore::Tab::Terminal { .. } => true,
         restore::Tab::File(file) => files.contains(file.path.as_path()),
         restore::Tab::SidePreview { path } => {
-            files.contains(path.as_path()) && Language::from_path(path) == Some(Language::Markdown)
+            files.contains(path.as_path()) && RenderedKind::of(path).is_some()
         }
         restore::Tab::Architecture { .. } => folder.is_some(),
     }
@@ -436,9 +436,9 @@ impl Workspace {
                     path: file.path().to_path_buf(),
                     preview: tab.preview,
                     showing: tab
-                        .markdown
+                        .rendered
                         .as_ref()
-                        .map(|markdown| match markdown.showing {
+                        .map(|rendered| match rendered.showing {
                             Showing::Preview => restore::Showing::Preview,
                             Showing::Source => restore::Showing::Source,
                         }),
@@ -448,9 +448,10 @@ impl Workspace {
                     },
                     top_line: position.top_line,
                     preview_top_line: tab
-                        .markdown
+                        .rendered
                         .as_ref()
-                        .and_then(|markdown| markdown.view.read(cx).line_to_save()),
+                        .and_then(|rendered| rendered.view.markdown())
+                        .and_then(|view| view.read(cx).line_to_save()),
                 }))
             }
             TabContent::Image(image) => Some(restore::Tab::File(restore::FileTab {

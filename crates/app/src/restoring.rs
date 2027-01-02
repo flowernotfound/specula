@@ -288,8 +288,10 @@ mod tests {
     use crate::test_support::*;
     use markdown_view::MarkdownView;
     use restore::{Axis, Cursor, FileTab, Node, Pane, Session, Showing, Tab, Window};
-    use ui::test_support::{assert_eventually, draw_frame};
-    use workspace::test_support::{OPENED_WINDOW_PLACEMENTS, OpeningFault, OpeningFaults};
+    use ui::test_support::{assert_eventually, draw_frame, is_drawn_in_first_window};
+    use workspace::test_support::{
+        OPENED_WINDOW_PLACEMENTS, OpeningFault, OpeningFaults, svg_views,
+    };
     use workspace::{NewTab, SelectTab, SplitRight};
 
     fn session_file_of(fixture: &Fixture) -> PathBuf {
@@ -1215,6 +1217,69 @@ mod tests {
         );
         let note_view = file_tab_preview_views(cx)[0].clone();
         assert_preview_reaches(cx, &note_view, 41.0);
+    }
+
+    // Summary: A launch brings back an SVG tab showing its picture, one showing its source, and the
+    // side preview with the picture.
+    #[gpui::test]
+    fn launch_restores_what_svg_tabs_show(cx: &mut TestAppContext) {
+        // Arrange: A saved session with an SVG in its picture and one in its source, and the side
+        // preview of the latter.
+        let fixture = setup_with_script(cx, ECHO_SCRIPT);
+        let (_dir, root) = folder("proj");
+        let svg = |width: u32| {
+            format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="20"/>"#)
+        };
+        let pictured = write_file(&root, "pictured.svg", &svg(40));
+        let source = write_file(&root, "source.SVG", &svg(60));
+        let svg_tab = |path: &Path, showing| {
+            file(FileTab {
+                showing: Some(showing),
+                ..file_tab(path)
+            })
+        };
+        let windows = vec![Window {
+            folder: Some(root.clone()),
+            bounds: None,
+            root: columns(
+                vec![0.5, 0.5],
+                vec![
+                    pane(
+                        vec![
+                            svg_tab(&source, Showing::Source),
+                            svg_tab(&pictured, Showing::Preview),
+                        ],
+                        1,
+                    ),
+                    pane(vec![side_preview(&source)], 0),
+                ],
+            ),
+            focused: 0,
+        }];
+        put(&fixture, windows.clone());
+
+        // Act: Launch, and wait for the files.
+        launch(cx, None, true);
+        activate_first_window(cx);
+        wait_for_files_loaded(cx);
+        draw_frame(cx);
+
+        // Assert: The tabs are recorded as saved, and all three pictures have their files.
+        assert_eq!(layout(cx), windows);
+        let views = svg_views(cx);
+        let widths: Vec<Option<f32>> = cx.update(|cx| {
+            views
+                .iter()
+                .map(|view| view.read(cx).original_size().map(|size| size.width))
+                .collect()
+        });
+        assert_eq!(widths, [Some(60.0), Some(40.0), Some(60.0)]);
+
+        // Assert: The picture is drawn for the tab that showed it.
+        assert!(is_drawn_in_first_window(
+            cx,
+            "image-view-picture".to_string()
+        ));
     }
 
     // Summary: A restored file outside the folder of its window is read again when it changes.
