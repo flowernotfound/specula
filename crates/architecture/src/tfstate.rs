@@ -58,10 +58,14 @@ pub(crate) enum Target<'a, 'p> {
     Missing,
 }
 
-/// Finds what `path` names, starting at the root module of `tree`. A data source gives `Missing`,
-/// and an address inside an external module gives the node of that module.
-pub(crate) fn find<'a, 'p>(tree: &Tree<'a>, mut path: &'p [Segment]) -> Target<'a, 'p> {
-    let mut instance = 0;
+/// Finds what `path` names, starting at the root module `root` of `tree`. A data source gives
+/// `Missing`, and an address inside an external module gives the node of that module.
+pub(crate) fn find<'a, 'p>(
+    tree: &Tree<'a>,
+    root: usize,
+    mut path: &'p [Segment],
+) -> Target<'a, 'p> {
+    let mut instance = root;
     while let [Segment::Attribute(keyword), name, rest @ ..] = path
         && keyword == "module"
     {

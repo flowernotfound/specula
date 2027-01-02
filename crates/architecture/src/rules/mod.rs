@@ -1,5 +1,6 @@
 //! Finds the components of one root and the dependencies between them.
 
+mod database;
 mod iam;
 mod reference;
 mod routing;
@@ -14,6 +15,7 @@ use hcl_edit::structure::Body;
 
 use crate::catalog::{self, Class, ModuleClass};
 use crate::ecs;
+use crate::eval::Budget;
 use crate::model::{Component, ComponentId, Dependency, Evidence, Kind, Location, Rule};
 use crate::resolve::{
     self, MAX_SITES, Resolver, Scope, Segment, Step, Term, each_attribute, object_key,
@@ -47,21 +49,22 @@ struct Graph<'t, 'a> {
     edges: BTreeMap<(NodeId, NodeId), BTreeSet<Evidence>>,
 }
 
-pub(crate) fn analyze(tree: &Tree<'_>) -> (Vec<Component>, Vec<Dependency>) {
-    let mut graph = Graph::new(tree);
+pub(crate) fn analyze(tree: &Tree<'_>, budget: &Budget) -> (Vec<Component>, Vec<Dependency>) {
+    let mut graph = Graph::new(tree, budget);
     reference::find(&mut graph);
     trigger::find(&mut graph);
     routing::find(&mut graph);
     security_group::find(&mut graph);
     iam::find(&mut graph);
+    database::find(&mut graph);
     graph.into_parts()
 }
 
 impl<'t, 'a> Graph<'t, 'a> {
-    fn new(tree: &'t Tree<'a>) -> Self {
+    fn new(tree: &'t Tree<'a>, budget: &'t Budget) -> Self {
         let mut graph = Self {
             tree,
-            resolver: Resolver::new(tree),
+            resolver: Resolver::new(tree, budget),
             services: HashMap::new(),
             absorbed: HashMap::new(),
             components: Vec::new(),
@@ -110,6 +113,14 @@ impl<'t, 'a> Graph<'t, 'a> {
         self.absorbed
             .get(&component)
             .is_some_and(|absorbed| absorbed.contains(&node))
+    }
+
+    fn refer_from(&self, component: NodeId) {
+        let absorbed = self.absorbed.get(&component).into_iter().flatten();
+        let nodes = std::iter::once(component)
+            .chain(absorbed.copied())
+            .collect();
+        self.resolver.evaluator.referrer.set(nodes);
     }
 
     fn resource_type(&self, node: NodeId) -> Option<&'a str> {
@@ -281,6 +292,7 @@ impl<'t, 'a> Graph<'t, 'a> {
     fn component(&self, node: NodeId) -> Option<Component> {
         let (kind, service) = self.component_class(node)?;
         let instance = &self.tree.instances[self.tree.nodes[node].instance];
+        let root = self.tree.root_directory(self.tree.nodes[node].instance);
         let (address, label) = match self.tree.nodes[node].source {
             NodeSource::Resource(resource) => (
                 format!(
@@ -294,7 +306,7 @@ impl<'t, 'a> Graph<'t, 'a> {
                 call.name,
             ),
             NodeSource::Definition(definition) => {
-                return Some(definition.component(&self.tree.root));
+                return Some(definition.component(root));
             }
         };
         let name = [Some(label), instance.name]
@@ -304,11 +316,11 @@ impl<'t, 'a> Graph<'t, 'a> {
             .unwrap_or(service);
         let Declared { block, file } = self.declared(node);
         Some(Component {
-            id: ComponentId::new(&self.tree.root, &address),
+            id: ComponentId::new(root, &address),
             name: name.to_string(),
             kind,
             service,
-            root: self.tree.root.clone(),
+            root: root.to_path_buf(),
             location: file.location(block.span()),
         })
     }

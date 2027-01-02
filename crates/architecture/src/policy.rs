@@ -2,17 +2,19 @@
 
 use std::collections::HashSet;
 
+use hcl_edit::Span;
 use hcl_edit::expr::{Expression, FuncCall};
 use hcl_edit::structure::Body;
 use hcl_edit::template::Element;
 use serde_json::Value as Json;
 
 use crate::model::Location;
-use crate::resolve::{self, Resolver, Scope, Segment, Step, Term, object_key};
+use crate::resolve::{
+    self, INTERPOLATION_PREFIX, Resolver, Scope, Segment, Step, Term, Written, object_key,
+};
 use crate::source::Declared;
 use crate::tree::{NodeId, NodeSource, Tree};
 
-const PLACEHOLDER: &str = "__reference_";
 const MAX_DEPTH: usize = 64;
 const MAX_READS: usize = 100_000;
 const MAX_ACTION_DEPTH: usize = 4;
@@ -82,7 +84,7 @@ impl<'r, 't, 'a> Reader<'r, 't, 'a> {
                 }
             }
             Expression::String(text) => {
-                self.json(text.value(), &[]);
+                self.json(term, text.value(), &[]);
             }
             Expression::StringTemplate(template) => {
                 self.template(term, &template.into_iter().collect::<Vec<_>>());
@@ -112,7 +114,11 @@ impl<'r, 't, 'a> Reader<'r, 't, 'a> {
 
     fn reference(&mut self, term: &Term<'a>) {
         for site in resolve::sites(term) {
-            let document = match (site.head, site.path.as_slice()) {
+            let (head, path) = match &site.written {
+                Written::Reference { head, path } => (*head, path.as_slice()),
+                _ => ("", [].as_slice()),
+            };
+            let document = match (head, path) {
                 ("data", [Segment::Attribute(data_type), Segment::Attribute(name), ..])
                     if data_type == "aws_iam_policy_document" =>
                 {
@@ -123,7 +129,7 @@ impl<'r, 't, 'a> Reader<'r, 't, 'a> {
             if let Some(name) = document {
                 let instance = term.scope.instance;
                 let module = self.tree.instances[instance].module;
-                if let Some(&declared) = module.policy_documents.get(name) {
+                if let Some(&declared) = module.data.get(&("aws_iam_policy_document", name)) {
                     self.document(instance, declared);
                 }
                 continue;
@@ -135,7 +141,7 @@ impl<'r, 't, 'a> Reader<'r, 't, 'a> {
                     }
                 }
                 Step::Node(node) => self.managed_policy(node),
-                Step::End => {}
+                Step::Found(_) | Step::End => {}
             }
         }
     }
@@ -168,43 +174,37 @@ impl<'r, 't, 'a> Reader<'r, 't, 'a> {
     }
 
     fn template(&mut self, term: &Term<'a>, elements: &[&'a Element]) {
-        let mut text = String::new();
-        let mut interpolations = Vec::new();
-        for element in elements {
-            match element {
-                Element::Literal(literal) => text.push_str(literal.value()),
-                Element::Interpolation(interpolation) => {
-                    text.push_str(&format!("{PLACEHOLDER}{}_", interpolations.len()));
-                    interpolations.push(term.child(&interpolation.expr));
-                }
-                Element::Directive(_) => return self.opaque(term),
-            }
-        }
+        let elements = elements.iter().copied();
+        let Some((text, interpolations)) =
+            resolve::json_template(elements, |expression| term.child(expression))
+        else {
+            return self.opaque(term);
+        };
         if let [only] = interpolations.as_slice()
-            && text.trim() == format!("{PLACEHOLDER}0_")
+            && text.trim() == format!("{INTERPOLATION_PREFIX}0_")
         {
             return self.policy(only);
         }
-        if !self.json(&text, &interpolations) {
+        if !self.json(term, &text, &interpolations) {
             self.opaque(term);
         }
     }
 
-    fn json(&mut self, text: &str, interpolations: &[Term<'a>]) -> bool {
+    fn json(&mut self, source: &Term<'a>, text: &str, interpolations: &[Term<'a>]) -> bool {
         match serde_json::from_str::<Json>(text.trim()) {
             Ok(value) => {
-                self.json_value(&value, interpolations);
+                self.json_value(source, &value, interpolations);
                 true
             }
             Err(_) => false,
         }
     }
 
-    fn json_value(&mut self, value: &Json, interpolations: &[Term<'a>]) {
+    fn json_value(&mut self, source: &Term<'a>, value: &Json, interpolations: &[Term<'a>]) {
         match value {
             Json::Array(values) => {
                 for value in values {
-                    self.json_value(value, interpolations);
+                    self.json_value(source, value, interpolations);
                 }
             }
             Json::Object(object) => {
@@ -216,23 +216,31 @@ impl<'r, 't, 'a> Reader<'r, 't, 'a> {
                 };
                 let Some(resource) = field("resource") else {
                     for value in object.values() {
-                        self.json_value(value, interpolations);
+                        self.json_value(source, value, interpolations);
                     }
                     return;
                 };
                 if field("effect").and_then(Json::as_str) == Some("Deny") {
                     return;
                 }
-                let resources = json_strings(resource)
-                    .into_iter()
+                let mut resources: Vec<(NodeId, Location)> = json_strings(resource)
+                    .iter()
                     .flat_map(|text| {
-                        text.split(PLACEHOLDER)
+                        text.split(INTERPOLATION_PREFIX)
                             .skip(1)
                             .filter_map(|rest| rest.split('_').next()?.parse::<usize>().ok())
                     })
                     .filter_map(|index| interpolations.get(index))
                     .flat_map(|term| self.resolver.references(term))
                     .collect();
+                let location = source.file.location(source.expression.span());
+                for text in json_strings(resource) {
+                    let instance = source.scope.instance;
+                    let named = self
+                        .resolver
+                        .named_by_json_arn(instance, text, interpolations);
+                    resources.extend(named.into_iter().map(|node| (node, location.clone())));
+                }
                 self.statements.push(AllowStatement {
                     actions: field("action")
                         .map(json_strings)

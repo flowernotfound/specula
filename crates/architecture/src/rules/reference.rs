@@ -1,5 +1,8 @@
+use hcl_edit::Span;
+
 use super::Graph;
 use crate::model::Rule;
+use crate::names;
 
 const IGNORED: [&str; 31] = [
     "access_log_settings",
@@ -76,18 +79,60 @@ fn is_ignored(resource_type: Option<&str>, name: &str) -> bool {
 }
 
 pub(super) fn find(graph: &mut Graph) {
+    find_scheduled_tasks(graph);
     for component in graph.components.clone() {
         let resource_type = graph.resource_type(component);
         let terms = graph.attributes(&graph.bodies(component), |names| {
             !names.iter().any(|name| is_ignored(resource_type, name))
                 && !is_label(resource_type, names)
         });
+        graph.refer_from(component);
         for term in terms {
             for (target, location) in graph.resolver.references(&term) {
                 if graph.absorbs(component, target) {
                     continue;
                 }
                 graph.connect(component, target, Rule::Reference, &location);
+            }
+        }
+    }
+    graph.resolver.evaluator.referrer.clear();
+}
+
+/// A schedule that calls `runTask` names the task definition in the JSON of its input.
+fn find_scheduled_tasks(graph: &mut Graph) {
+    for component in graph.components.clone() {
+        if graph.resource_type(component) != Some("aws_scheduler_schedule") {
+            continue;
+        }
+        let inputs = graph.attributes(&[graph.body(component)], |names| {
+            names == ["target", "input"]
+        });
+        for input in inputs {
+            let location = input.file.location(input.expression.span());
+            let evaluator = &graph.resolver.evaluator;
+            let mut found = Vec::new();
+            for task in evaluator.task_definitions(&input.scope, input.expression) {
+                let text = &task.text;
+                let instance = input.scope.instance;
+                let named = if !text.pattern.starts_with("arn:") {
+                    // A revision can follow the family.
+                    let family = text.pattern.split(&[':']).swap_remove(0);
+                    evaluator.find(names::TASK_DEFINITION, &family, instance)
+                } else if task.arn_is_followed_as_reference {
+                    continue;
+                } else {
+                    evaluator.find_arn(&text.pattern, instance)
+                };
+                found.extend(
+                    named
+                        .nodes
+                        .into_iter()
+                        .filter(|node| !text.references.contains(node)),
+                );
+            }
+            for task in found {
+                graph.connect(component, task, Rule::Reference, &location);
             }
         }
     }

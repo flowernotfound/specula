@@ -21,7 +21,7 @@ pub(crate) struct Placement<'d> {
 pub(crate) fn place<'d>(trees: &[Tree<'_>], definitions: &'d [Definition]) -> Placement<'d> {
     let environments: Vec<Environment> = trees
         .iter()
-        .map(|tree| root::environment(&tree.root))
+        .map(|tree| root::environment(tree.first_root_directory()))
         .collect();
     let mut placement = Placement::default();
     for (index, environment) in environments.iter().enumerate() {
@@ -43,7 +43,7 @@ pub(crate) fn place<'d>(trees: &[Tree<'_>], definitions: &'d [Definition]) -> Pl
                 .filter(|&index| wanted(&environments[index]))
                 .map(|index| (found(&trees[index], definition), index))
                 .filter(|&(count, _)| count > 0)
-                .max_by_key(|&(count, index)| (count, Reverse(&trees[index].root)))
+                .max_by_key(|&(count, index)| (count, Reverse(trees[index].first_root_directory())))
                 .map(|(_, index)| index)
         };
         let chosen: Vec<(Environment, usize)> = match &definition.environment {
@@ -56,7 +56,7 @@ pub(crate) fn place<'d>(trees: &[Tree<'_>], definitions: &'d [Definition]) -> Pl
                     None => {
                         let environment = (0..trees.len())
                             .filter(|&index| same(&environments[index]))
-                            .min_by_key(|&index| &trees[index].root)
+                            .min_by_key(|&index| trees[index].first_root_directory())
                             .map_or_else(
                                 || Some(words[root::canonical(own)].to_string()),
                                 |index| environments[index].clone(),
@@ -105,6 +105,6 @@ fn found(tree: &Tree<'_>, definition: &Definition) -> usize {
     definition
         .addresses
         .iter()
-        .filter(|address| !matches!(tfstate::find(tree, address), Target::Missing))
+        .filter(|address| !matches!(tfstate::find(tree, 0, address), Target::Missing))
         .count()
 }

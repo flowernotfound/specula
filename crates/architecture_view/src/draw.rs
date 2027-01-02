@@ -6,7 +6,7 @@ use gpui::{
     PathBuilder, Pixels, StatefulInteractiveElement, Styled, TextRun, TextStyle, Window, div,
     point, px,
 };
-use ui::theme::Theme;
+use ui::theme::{Color, Theme};
 use ui::tooltip::TextTooltip;
 
 use crate::graph::{Edge, Graph, Node};
@@ -154,7 +154,9 @@ fn stroke(
         } else {
             (EDGE_WIDTH * zoom).max(MIN_EDGE_WIDTH)
         },
-        dash: edge.iam_only.then(|| (DASH * zoom).max(MIN_DASH)),
+        dash: edge
+            .policy_or_name_only
+            .then(|| (DASH * zoom).max(MIN_DASH)),
         arrow: [end, corner(end.y - half), corner(end.y + half)],
     })
 }
@@ -238,6 +240,32 @@ pub(crate) fn prepaint(
     elements
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Look {
+    fill: Option<Color>,
+    border: Color,
+    dashed: bool,
+    name: Color,
+}
+
+fn look(theme: &Theme, outside: bool, selected: bool) -> Look {
+    let border = match (selected, outside) {
+        (true, _) => theme.accent.primary,
+        (false, true) => theme.text.faint,
+        (false, false) => theme.border.overlay,
+    };
+    Look {
+        fill: (!outside).then_some(theme.surface.raised),
+        border,
+        dashed: outside,
+        name: if outside {
+            theme.text.muted
+        } else {
+            theme.text.primary
+        },
+    }
+}
+
 fn component(scene: &Scene<'_>, index: usize, rect: Rect) -> AnyElement {
     let node = &scene.graph.nodes[index];
     let theme = scene.theme;
@@ -245,6 +273,7 @@ fn component(scene: &Scene<'_>, index: usize, rect: Rect) -> AnyElement {
     let selected = scene.selected == Some(index);
     let opacity = component_opacity(scene.graph, index, scene.selected);
     let dimmed = opacity < 1.0;
+    let look = look(&theme, node.outside, selected);
     let line = |text: String, size: f32, color: Hsla| {
         div()
             .w_full()
@@ -257,7 +286,7 @@ fn component(scene: &Scene<'_>, index: usize, rect: Rect) -> AnyElement {
     };
     let id = node.id.as_str();
     let name = font_size(NAME_FONT_SIZE, zoom).map(|size| {
-        line(single_line(&node.name), size, theme.text.primary.into())
+        line(single_line(&node.name), size, look.name.into())
             .debug_selector(|| format!("component-name:{id}"))
     });
     let detail = font_size(DETAIL_FONT_SIZE, zoom)
@@ -281,13 +310,10 @@ fn component(scene: &Scene<'_>, index: usize, rect: Rect) -> AnyElement {
         .overflow_hidden()
         .px(px(NODE_PADDING * zoom))
         .font(font())
-        .bg(theme.surface.raised)
+        .when_some(look.fill, |element, fill| element.bg(fill))
         .border_1()
-        .border_color(if selected {
-            theme.accent.primary
-        } else {
-            theme.border.overlay
-        })
+        .when(look.dashed, |element| element.border_dashed())
+        .border_color(look.border)
         .rounded(px(theme.radius.medium * zoom))
         .opacity(opacity)
         .when(scene.truncated[index], |element| {
@@ -310,7 +336,7 @@ pub(crate) fn paint_edges(scene: &Scene<'_>, area: Bounds<Pixels>, window: &mut 
         let Some(stroke) = stroke(edge, &points, scene.selected, zoom, size) else {
             continue;
         };
-        let mut color: Hsla = if edge.iam_only {
+        let mut color: Hsla = if edge.policy_or_name_only {
             scene.theme.text.faint.into()
         } else {
             scene.theme.text.muted.into()
@@ -364,11 +390,11 @@ mod tests {
         }
     }
 
-    fn edge(iam_only: bool) -> Edge {
+    fn edge(policy_or_name_only: bool) -> Edge {
         Edge {
             from: 0,
             to: 1,
-            iam_only,
+            policy_or_name_only,
         }
     }
 
@@ -411,7 +437,7 @@ mod tests {
                 },
             ),
             (
-                "IAM only",
+                "policy or name only",
                 true,
                 None,
                 right,
@@ -433,9 +459,9 @@ mod tests {
                 },
             ),
         ];
-        for (name, iam_only, selected, points, expected) in cases {
+        for (name, marked, selected, points, expected) in cases {
             // Act: Take the stroke.
-            let found = stroke(&edge(iam_only), &points, selected, 1.0, AREA);
+            let found = stroke(&edge(marked), &points, selected, 1.0, AREA);
 
             // Assert: It is that of the case.
             assert_eq!(found, Some(expected), "{name}");
@@ -461,6 +487,43 @@ mod tests {
 
             // Assert: There is one as the case says.
             assert_eq!(found.is_some(), expected, "{name}");
+        }
+    }
+
+    // Summary: In both themes, a component outside the directory has no fill, a dashed border and
+    // a muted name, and a selection colors the border of either kind with the accent.
+    #[test]
+    fn components_outside_the_directory_look_apart() {
+        for theme in [Theme::DUSK, Theme::DAWN] {
+            let inside = Look {
+                fill: Some(theme.surface.raised),
+                border: theme.border.overlay,
+                dashed: false,
+                name: theme.text.primary,
+            };
+            let outside = Look {
+                fill: None,
+                border: theme.text.faint,
+                dashed: true,
+                name: theme.text.muted,
+            };
+            let selected = |look: Look| Look {
+                border: theme.accent.primary,
+                ..look
+            };
+            let cases = [
+                (false, false, inside),
+                (false, true, selected(inside)),
+                (true, false, outside),
+                (true, true, selected(outside)),
+            ];
+            for (is_outside, is_selected, expected) in cases {
+                // Act: Take the look.
+                let found = look(&theme, is_outside, is_selected);
+
+                // Assert: It is that of the case.
+                assert_eq!(found, expected, "{is_outside} {is_selected}");
+            }
         }
     }
 

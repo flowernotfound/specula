@@ -480,3 +480,93 @@ resource "aws_lambda_function" "cleanup" {}"#,
         assert_eq!(dependencies(&result), expected, "{name}");
     }
 }
+
+// Summary: An ARN with interpolations in a JSON policy is matched by the name that they make.
+#[test]
+fn interpolated_arn_in_a_json_policy_is_matched() {
+    let data = r#"resource "aws_sqs_queue" "orders" {}
+resource "aws_ssm_parameter" "url" {
+  name  = "/shop/orders_url"
+  value = aws_sqs_queue.orders.url
+}
+resource "aws_dynamodb_table" "orders" {
+  name = "shop-orders"
+}
+"#;
+    let cases = [
+        (
+            "a name with a variable",
+            "arn:aws:dynamodb:*:*:table/${var.prefix}-orders",
+            "aws_dynamodb_table.orders | IamPolicy envs/dev/app/main.tf:10",
+        ),
+        (
+            "a parameter path with a variable",
+            "arn:aws:ssm:*:*:parameter/${var.prefix}/orders_url",
+            "aws_sqs_queue.orders | IamPolicy envs/dev/app/main.tf:10",
+        ),
+    ];
+    for (name, resource, expected) in cases {
+        // Arrange: A function whose heredoc policy writes the ARN with a variable.
+        let app = format!(
+            r#"variable "prefix" {{
+  default = "shop"
+}}
+resource "aws_lambda_function" "checkout" {{
+  role = aws_iam_role.checkout.arn
+}}
+resource "aws_iam_role" "checkout" {{}}
+resource "aws_iam_role_policy" "checkout" {{
+  role = aws_iam_role.checkout.id
+  policy = <<JSON
+{{"Statement": [{{"Effect": "Allow", "Action": "x:Get", "Resource": "{resource}"}}]}}
+JSON
+}}
+"#
+        );
+
+        // Act: Analyze both roots.
+        let result = analyze_files(&[
+            ("envs/dev/data/main.tf", data),
+            ("envs/dev/app/main.tf", &app),
+        ]);
+
+        // Assert: The function depends on what the name stands for.
+        assert_eq!(
+            dependencies(&result),
+            [format!(
+                "envs/dev/app:aws_lambda_function.checkout -> envs/dev/data:{expected}"
+            )],
+            "{name}"
+        );
+    }
+}
+
+// Summary: A resource that a JSON policy interpolates is a dependency on that line alone.
+#[test]
+fn interpolated_resource_in_a_json_policy_is_read_once() {
+    // Arrange: A heredoc policy that builds a bucket ARN from the bucket itself.
+    let main = r#"resource "aws_s3_bucket" "logs" {
+  bucket = "shop-logs"
+}
+resource "aws_lambda_function" "checkout" {
+  role = aws_iam_role.checkout.arn
+}
+resource "aws_iam_role" "checkout" {}
+resource "aws_iam_role_policy" "checkout" {
+  role   = aws_iam_role.checkout.id
+  policy = <<JSON
+{"Statement": [{"Effect": "Allow", "Action": "s3:PutObject",
+  "Resource": "arn:aws:s3:::${aws_s3_bucket.logs.bucket}/*"}]}
+JSON
+}
+"#;
+
+    // Act: Analyze the file.
+    let result = analyze_files(&[("main.tf", main)]);
+
+    // Assert: The only evidence is the line of the interpolation.
+    assert_eq!(
+        dependencies(&result),
+        ["aws_lambda_function.checkout -> aws_s3_bucket.logs | IamPolicy main.tf:12"]
+    );
+}

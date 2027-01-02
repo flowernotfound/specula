@@ -380,3 +380,56 @@ module "worker" {{
         ["module.worker -> aws_sqs_queue.orders | Reference main.tf:5"]
     );
 }
+
+// Summary: A second root of an environment keeps its module arguments, outputs and external modules.
+#[test]
+fn second_root_of_an_environment_keeps_its_modules() {
+    // Arrange: A root after another one, with a local module and an external module.
+    let first = r#"resource "aws_sqs_queue" "first" {}"#;
+    let second = r#"resource "aws_sqs_queue" "orders" {}
+module "workers" {
+  source = "../../../modules/workers"
+  target = aws_sqs_queue.orders.url
+}
+module "mail" {
+  source = "terraform-aws-modules/sqs/aws"
+}
+resource "aws_lambda_function" "reader" {
+  environment {
+    variables = {
+      INNER = module.workers.queue_url
+      MAIL  = module.mail.queue_url
+    }
+  }
+}
+"#;
+    let workers = r#"variable "target" {}
+resource "aws_lambda_function" "consumer" {
+  environment {
+    variables = { TARGET = var.target }
+  }
+}
+resource "aws_sqs_queue" "inner" {}
+output "queue_url" { value = aws_sqs_queue.inner.url }
+"#;
+
+    // Act: Analyze both roots and the module.
+    let result = super::analyze_files(&[
+        ("envs/dev/a/main.tf", first),
+        ("envs/dev/b/main.tf", second),
+        ("modules/workers/main.tf", workers),
+    ]);
+
+    // Assert: Each module is reached from the second root.
+    assert_eq!(
+        super::dependencies(&result),
+        [
+            "envs/dev/b:aws_lambda_function.reader -> envs/dev/b:module.mail \
+             | Reference envs/dev/b/main.tf:13",
+            "envs/dev/b:aws_lambda_function.reader -> \
+             envs/dev/b:module.workers.aws_sqs_queue.inner | Reference envs/dev/b/main.tf:12",
+            "envs/dev/b:module.workers.aws_lambda_function.consumer -> \
+             envs/dev/b:aws_sqs_queue.orders | Reference modules/workers/main.tf:4",
+        ]
+    );
+}

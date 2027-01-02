@@ -184,7 +184,8 @@ pub(crate) struct Call<'s> {
 #[derive(Default)]
 pub(crate) struct Module<'s> {
     pub(crate) resources: Vec<Resource<'s>>,
-    pub(crate) policy_documents: HashMap<&'s str, Declared<'s>>,
+    pub(crate) data: HashMap<(&'s str, &'s str), Declared<'s>>,
+    pub(crate) variable_defaults: HashMap<&'s str, Value<'s>>,
     pub(crate) locals: HashMap<&'s str, Value<'s>>,
     pub(crate) outputs: BTreeMap<&'s str, Value<'s>>,
     pub(crate) calls: Vec<Call<'s>>,
@@ -216,8 +217,18 @@ impl<'s> Module<'s> {
                 }
             }
             "data" => {
-                if let Some(("aws_iam_policy_document", name)) = resource_labels(block, "data") {
-                    self.policy_documents.insert(name, declared);
+                if let Some(labels) = resource_labels(block, "data") {
+                    self.data.insert(labels, declared);
+                }
+            }
+            "variable" => {
+                if let (Some(name), Some(attribute)) = (label, block.body.get_attribute("default"))
+                {
+                    let value = Value {
+                        expression: &attribute.value,
+                        file,
+                    };
+                    self.variable_defaults.insert(name, value);
                 }
             }
             "locals" => {

@@ -1,9 +1,11 @@
 use std::collections::{BTreeSet, HashMap};
+use std::rc::Rc;
 
 use super::{Graph, Search};
 use crate::catalog::ModuleClass;
 use crate::model::Rule;
 use crate::policy::{Action, AllowStatement, Reader};
+use crate::resolve::Term;
 use crate::tree::NodeId;
 
 const ROLE_KEYS: [&str; 15] = [
@@ -66,7 +68,8 @@ fn only_writes_logs(actions: &[Action]) -> bool {
 }
 
 pub(super) fn find(graph: &mut Graph) {
-    let policies = policies(graph);
+    let sources = policy_sources(graph);
+    let mut read: HashMap<NodeId, Rc<Policies>> = HashMap::new();
     let with_targets = graph.event_components_with_targets();
     for component in graph.components.clone() {
         if with_targets.contains(&component) {
@@ -76,15 +79,30 @@ pub(super) fn find(graph: &mut Graph) {
         if graph.module_class(component).is_some() {
             roles.insert(component);
         }
-        for statement in roles.iter().filter_map(|role| policies.get(role)).flatten() {
-            if only_writes_logs(&statement.actions) {
-                continue;
-            }
-            for (resource, location) in &statement.resources {
-                if only_receives(&statement.actions) {
-                    graph.connect(*resource, component, Rule::IamPolicy, location);
-                } else {
-                    graph.connect(component, *resource, Rule::IamPolicy, location);
+        graph.refer_from(component);
+        for role in roles {
+            let referrer = &graph.resolver.evaluator.referrer;
+            let policies = match read.get(&role) {
+                Some(found) if !referrer.is_any_of(&found.deciding) => found.clone(),
+                _ => {
+                    let sources = sources.get(&role).map(Vec::as_slice);
+                    let found = Rc::new(read_policies(graph, sources.unwrap_or_default()));
+                    if !referrer.is_any_of(&found.deciding) {
+                        read.insert(role, found.clone());
+                    }
+                    found
+                }
+            };
+            for statement in &policies.statements {
+                if only_writes_logs(&statement.actions) {
+                    continue;
+                }
+                for (resource, location) in &statement.resources {
+                    if only_receives(&statement.actions) {
+                        graph.connect(*resource, component, Rule::IamPolicy, location);
+                    } else {
+                        graph.connect(component, *resource, Rule::IamPolicy, location);
+                    }
                 }
             }
         }
@@ -123,8 +141,18 @@ fn resolve_role(graph: &Graph, node: NodeId) -> BTreeSet<NodeId> {
     }
 }
 
-fn policies(graph: &Graph) -> HashMap<NodeId, Vec<AllowStatement>> {
-    let mut found: HashMap<NodeId, Vec<AllowStatement>> = HashMap::new();
+enum Source<'a> {
+    Documents(Vec<Term<'a>>),
+    Module(NodeId),
+}
+
+struct Policies {
+    statements: Vec<AllowStatement>,
+    deciding: BTreeSet<NodeId>,
+}
+
+fn policy_sources<'a>(graph: &Graph<'_, 'a>) -> HashMap<NodeId, Vec<Source<'a>>> {
+    let mut found: HashMap<NodeId, Vec<Source<'a>>> = HashMap::new();
     for node in 0..graph.tree.nodes.len() {
         let body = [graph.body(node)];
         let attributes = |key: &str| graph.attributes(&body, |names| names == [key]);
@@ -147,24 +175,42 @@ fn policies(graph: &Graph) -> HashMap<NodeId, Vec<AllowStatement>> {
             }
             Some(_) => continue,
             None => {
-                if !matches!(graph.module_class(node), Some(ModuleClass::Component(..))) {
-                    continue;
+                if matches!(graph.module_class(node), Some(ModuleClass::Component(..))) {
+                    found.entry(node).or_default().push(Source::Module(node));
                 }
-                let mut reader = Reader::new(graph.tree, &graph.resolver);
-                module_policies(graph, node, &mut reader);
-                found.entry(node).or_default().extend(reader.finish());
                 continue;
             }
         };
         for holder in holders {
-            let mut reader = Reader::new(graph.tree, &graph.resolver);
-            for document in &documents {
-                reader.policy(document);
-            }
-            found.entry(holder).or_default().extend(reader.finish());
+            found
+                .entry(holder)
+                .or_default()
+                .push(Source::Documents(documents.clone()));
         }
     }
     found
+}
+
+fn read_policies<'a>(graph: &Graph<'_, 'a>, sources: &[Source<'a>]) -> Policies {
+    let referrer = &graph.resolver.evaluator.referrer;
+    referrer.take_deciding();
+    let mut statements = Vec::new();
+    for source in sources {
+        let mut reader = Reader::new(graph.tree, &graph.resolver);
+        match source {
+            Source::Documents(documents) => {
+                for document in documents {
+                    reader.policy(document);
+                }
+            }
+            Source::Module(node) => module_policies(graph, *node, &mut reader),
+        }
+        statements.extend(reader.finish());
+    }
+    Policies {
+        statements,
+        deciding: referrer.take_deciding(),
+    }
 }
 
 fn module_policies<'a>(graph: &Graph<'_, 'a>, node: NodeId, reader: &mut Reader<'_, '_, 'a>) {
