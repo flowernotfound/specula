@@ -1956,6 +1956,39 @@ mod tests {
         assert_eq!(cx.update(|cx| view.read(cx).zoom()), Some(1.2));
     }
 
+    // Summary: A saved PDF tab comes back as an image tab of a PDF, and is saved again as a file
+    // tab.
+    #[gpui::test]
+    fn launch_restores_a_pdf_tab(cx: &mut TestAppContext) {
+        // Arrange: A saved tab of a PDF.
+        let fixture = setup_with_script(cx, ECHO_SCRIPT);
+        let (_dir, root) = folder("proj");
+        let path = root.join("a.pdf");
+        let page = image_view::test_support::Page::new(200, 100);
+        fs::write(&path, image_view::test_support::pdf(&[page])).unwrap();
+        let windows = vec![Window {
+            folder: Some(root),
+            bounds: None,
+            root: pane(vec![file(file_tab(&path))], 0),
+            focused: 0,
+        }];
+        put(&fixture, windows.clone());
+
+        // Act: Launch.
+        launch(cx, None, true);
+        activate_first_window(cx);
+        wait_for_images(cx);
+
+        // Assert: A view of the PDF is back with its page, and the layout is as saved.
+        let view = image_views(cx).remove(0);
+        cx.update(|cx| {
+            assert!(view.read(cx).shows_pdf());
+            let size = view.read(cx).original_size().map(|size| size.width);
+            assert_eq!(size, Some(200.0));
+        });
+        assert_eq!(layout(cx), windows);
+    }
+
     // Summary: Diagram tabs count toward the limit of file tabs, not toward the limit of
     // terminals.
     #[test]

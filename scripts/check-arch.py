@@ -46,6 +46,7 @@ LAYERS = {
     "restore": LEAF,
     "architecture": LEAF,
     "test_wait": LEAF,
+    "pdf": LEAF,
     "ui": FOUNDATION,
     "terminal_view": VIEW,
     "file_view": VIEW,
@@ -59,7 +60,14 @@ LAYERS = {
 VIEW_EDGES = {("markdown_view", "file_view")}
 GPUI_PREFIX = "gpui"
 LEAF_GPUI_EDGES = {("specula-http", "gpui_http_client")}
-OS_DEPENDENT_CRATES = {"libc", "notify"}
+OS_DEPENDENT_CRATES = {
+    "libc",
+    "notify",
+    "objc2",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "objc2-foundation",
+}
 TEST_ONLY_CRATES = {"test_wait"}
 
 USAGE = "Usage: check-arch.py [<cargo metadata JSON file; - for standard input>]"

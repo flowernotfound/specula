@@ -6,15 +6,39 @@ pub(crate) const MIN_ZOOM: f32 = 0.1;
 pub(crate) const MAX_ZOOM: f32 = 20.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Fit {
+    Contain,
+    Width,
+}
+
+impl Fit {
+    fn zoom(self, content: Size<f32>, area: Size<f32>) -> f32 {
+        let of_width = area.width.max(1.0) / content.width;
+        match self {
+            Fit::Contain => of_width.min(area.height.max(1.0) / content.height),
+            Fit::Width => of_width,
+        }
+    }
+
+    fn initial_zoom(self, content: Size<f32>, area: Size<f32>) -> f32 {
+        let zoom = self.zoom(content, area);
+        match self {
+            Fit::Contain => zoom.min(1.0),
+            Fit::Width => zoom,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Viewport {
     pub(crate) zoom: f32,
     pub(crate) top_left_in_area: Point<f32>,
 }
 
 impl Viewport {
-    pub(crate) fn initial(image: Size<f32>, area: Size<f32>) -> Self {
+    pub(crate) fn initial(fit: Fit, image: Size<f32>, area: Size<f32>) -> Self {
         Viewport {
-            zoom: fitting_zoom(image, area).min(1.0),
+            zoom: fit.initial_zoom(image, area),
             top_left_in_area: point(0.0, 0.0),
         }
         .clamped(image, area)
@@ -24,10 +48,14 @@ impl Viewport {
         self,
         zoom: f32,
         anchor: Point<f32>,
+        fit: Fit,
         image: Size<f32>,
         area: Size<f32>,
     ) -> Self {
-        let zoom = zoom.clamp(lowest_zoom(self.zoom, image, area), MAX_ZOOM);
+        let zoom = zoom.clamp(
+            lowest_zoom(self.zoom, fit.zoom(image, area)),
+            highest_zoom(self.zoom, fit.initial_zoom(image, area)),
+        );
         let scale = zoom / self.zoom;
         Viewport {
             zoom,
@@ -72,12 +100,12 @@ impl Viewport {
     }
 }
 
-fn lowest_zoom(current: f32, image: Size<f32>, area: Size<f32>) -> f32 {
-    MIN_ZOOM.min(fitting_zoom(image, area)).min(current)
+fn lowest_zoom(current: f32, fitting: f32) -> f32 {
+    MIN_ZOOM.min(fitting).min(current)
 }
 
-fn fitting_zoom(image: Size<f32>, area: Size<f32>) -> f32 {
-    (area.width.max(1.0) / image.width).min(area.height.max(1.0) / image.height)
+fn highest_zoom(current: f32, initial: f32) -> f32 {
+    MAX_ZOOM.max(initial).max(current)
 }
 
 #[cfg(test)]
@@ -98,7 +126,7 @@ mod tests {
         ];
         for (name, image, zoom, top_left_in_area) in cases {
             // Act: Take the first view.
-            let viewport = Viewport::initial(image, area);
+            let viewport = Viewport::initial(Fit::Contain, image, area);
 
             // Assert: The zoom and position are those of the case.
             assert_eq!(
@@ -124,14 +152,24 @@ mod tests {
         };
 
         // Act: Zoom in about a point away from the center.
-        let zoomed = start.zoomed(2.0, point(300.0, 200.0), image, area);
+        let zoomed = start.zoomed(2.0, point(300.0, 200.0), Fit::Contain, image, area);
 
         // Assert: The image pixel (400, 250) stays at the anchor.
         assert_eq!(zoomed.top_left_in_area, point(-500.0, -300.0));
 
         // Act & Assert: The zoom stops at both ends of the range.
-        assert_eq!(start.zoomed(100.0, point(0.0, 0.0), image, area).zoom, 20.0);
-        assert_eq!(start.zoomed(0.001, point(0.0, 0.0), image, area).zoom, 0.1);
+        assert_eq!(
+            start
+                .zoomed(100.0, point(0.0, 0.0), Fit::Contain, image, area)
+                .zoom,
+            20.0
+        );
+        assert_eq!(
+            start
+                .zoomed(0.001, point(0.0, 0.0), Fit::Contain, image, area)
+                .zoom,
+            0.1
+        );
     }
 
     // Summary: An image more than ten times the area starts at its fitting zoom, which is then the
@@ -143,8 +181,8 @@ mod tests {
         let area = size(1000.0, 500.0);
 
         // Act: Take the first view and zoom far out.
-        let first = Viewport::initial(image, area);
-        let out = first.zoomed(0.001, point(0.0, 0.0), image, area);
+        let first = Viewport::initial(Fit::Contain, image, area);
+        let out = first.zoomed(0.001, point(0.0, 0.0), Fit::Contain, image, area);
 
         // Assert: Both are at the fitting zoom.
         assert_eq!(first.zoom, 0.05);
@@ -163,10 +201,28 @@ mod tests {
         };
 
         // Act: Zoom out.
-        let out = start.zoomed(0.04, point(0.0, 0.0), image, area);
+        let out = start.zoomed(0.04, point(0.0, 0.0), Fit::Contain, image, area);
 
         // Assert: The zoom stays.
         assert_eq!(out.zoom, 0.05);
+    }
+
+    // Summary: Zooming in from a zoom above the range, left by a wider area, does not shrink.
+    #[test]
+    fn zooming_in_above_the_range_never_shrinks() {
+        // Arrange: A zoom of 40 of content that the area now fits at 10.
+        let content = size(100.0, 100.0);
+        let area = size(1000.0, 500.0);
+        let start = Viewport {
+            zoom: 40.0,
+            top_left_in_area: point(0.0, 0.0),
+        };
+
+        // Act: Zoom in.
+        let zoomed = start.zoomed(48.0, point(0.0, 0.0), Fit::Width, content, area);
+
+        // Assert: The zoom stays.
+        assert_eq!(zoomed.zoom, 40.0);
     }
 
     // Summary: Panning stops at the edges of an image larger than the area, and a direction where

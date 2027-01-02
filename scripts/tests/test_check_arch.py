@@ -38,7 +38,8 @@ DEPENDENCIES = {
     "file_view": [("ui", None), ("project", None)],
     "markdown_view": [("file_view", None), ("file_view", "dev"), ("ui", None)],
     "architecture_view": [("architecture", None), ("project", None), ("ui", None)],
-    "image_view": [("ui", None)],
+    "image_view": [("ui", None), ("pdf", None)],
+    "pdf": [("objc2-core-graphics", None)],
     "sidebar": [("ui", None), ("project", None)],
     "workspace": [("terminal_view", None), ("sidebar", None), ("ui", None), ("restore", None)],
     "app": [("workspace", None), ("ui", None), ("ui", "dev"), ("restore", None)],
@@ -150,7 +151,15 @@ class CheckArchTest(unittest.TestCase):
 
     # Summary: A non-leaf crate depending on an external OS-dependent crate is rejected.
     def test_rejects_non_leaf_depending_on_os_crate(self):
-        for target in ["libc", "notify"]:
+        targets = [
+            "libc",
+            "notify",
+            "objc2",
+            "objc2-core-foundation",
+            "objc2-core-graphics",
+            "objc2-foundation",
+        ]
+        for target in targets:
             with self.subTest(target=target):
                 # Act: Add a dependency from ui to an OS-dependent crate and check.
                 code, stderr = run_json(with_edge("ui", target))

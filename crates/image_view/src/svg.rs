@@ -7,7 +7,7 @@ use std::thread;
 use gpui::{RenderImage, swap_rgba_pa_to_bgra};
 use image::{Frame, ImageBuffer};
 
-use crate::load::MAX_SIDE_PX;
+use crate::load::capped_pixel_size;
 
 const PANICKED: &str = "the conversion of the SVG into an image terminated abnormally";
 
@@ -57,30 +57,10 @@ pub(crate) fn parse(text: &str) -> Result<usvg::Tree, String> {
     })
 }
 
-const MAX_TOTAL_PX: u32 = 32_000_000;
-
-pub(crate) fn capped_pixel_size(tree: &usvg::Tree, scale: f32) -> (u32, u32) {
-    let size = tree.size();
-    let scale = scale.min(MAX_SIDE_PX as f32 / size.width().max(size.height()));
-    let side = |pixels: f32| (pixels as u32).clamp(1, MAX_SIDE_PX);
-    let rounded_up = (
-        side((size.width() * scale).ceil()),
-        side((size.height() * scale).ceil()),
-    );
-    if u64::from(rounded_up.0) * u64::from(rounded_up.1) <= u64::from(MAX_TOTAL_PX) {
-        return rounded_up;
-    }
-    let (width, height) = (f64::from(size.width()), f64::from(size.height()));
-    let capped = (f64::from(MAX_TOTAL_PX) / (width * height)).sqrt();
-    (
-        side((width * capped) as f32),
-        side((height * capped) as f32),
-    )
-}
-
 pub(crate) fn rasterize(tree: &usvg::Tree, scale: f32) -> Result<Arc<RenderImage>, String> {
     catching_panic(|| {
-        let (width, height) = capped_pixel_size(tree, scale);
+        let size = tree.size();
+        let (width, height) = capped_pixel_size(size.width(), size.height(), scale);
         let invalid_size = || usvg::Error::InvalidSize.to_string();
         let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height).ok_or_else(invalid_size)?;
         let transform = resvg::tiny_skia::Transform::from_scale(

@@ -1,11 +1,11 @@
-//! Tests of image tabs in the window.
+//! Tests of image and PDF tabs in the window.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::{RenderImage, TestAppContext};
-use image_view::test_support::png;
+use image_view::test_support::{Page, pdf, png};
 use tempfile::TempDir;
 use ui::assets::Icon;
 use ui::test_support::{assert_eventually, draw_frame, is_drawn_in_first_window};
@@ -503,4 +503,122 @@ fn an_image_tab_has_its_path_as_the_tooltip(cx: &mut TestAppContext) {
 
     // Assert: It is the path of the file.
     assert_eq!(tooltip, Some(root.join("a.png").display().to_string()));
+}
+
+fn pdf_views_shown(cx: &mut TestAppContext) -> Vec<bool> {
+    let views = image_views(cx);
+    cx.update(|cx| views.iter().map(|view| view.read(cx).shows_pdf()).collect())
+}
+
+fn drawn_pdf_page(cx: &mut TestAppContext) -> Arc<RenderImage> {
+    let view = image_views(cx).remove(0);
+    assert_eventually(cx, "the page was not drawn", |cx| {
+        draw_frame(cx);
+        cx.update(|cx| view.read(cx).page_picture(0).is_some())
+    });
+    draw_frame(cx);
+    cx.update(|cx| view.read(cx).page_picture(0)).unwrap()
+}
+
+// Summary: A file with the extension pdf in any case opens as an image tab that shows a PDF, with
+// the icon of a document.
+#[gpui::test]
+fn pdfs_open_as_image_tabs(cx: &mut TestAppContext) {
+    // Arrange: A folder with two PDFs.
+    let (_fixture, _dir, root) = open_image_window(cx);
+    let bytes = pdf(&[Page::new(200, 100)]);
+    fs::write(root.join("f.pdf"), &bytes).unwrap();
+    fs::write(root.join("g.PDF"), &bytes).unwrap();
+
+    // Act: Open both.
+    open_path(cx, &root.join("f.pdf"));
+    open_path(cx, &root.join("g.PDF"));
+    wait_for_images(cx);
+
+    // Assert: They are image tabs of PDFs.
+    assert_eq!(
+        file_tab_rows(cx),
+        [row("f.pdf", "image", false), row("g.PDF", "image", false)]
+    );
+    assert_eq!(pdf_views_shown(cx), [true, true]);
+
+    // Assert: The tab has the icon of a text document.
+    let id = with_workspace(cx, |workspace, _, _| {
+        workspace
+            .panes
+            .values()
+            .flat_map(|pane| &pane.tabs)
+            .find(|tab| tab.image().is_some())
+            .map(|tab| tab.id)
+            .unwrap()
+    });
+    assert!(is_drawn_in_first_window(
+        cx,
+        format!("tab-icon-{id}-{}", Icon::FileText.path())
+    ));
+}
+
+// Summary: Closing a PDF tab removes the pixels of its pages from the atlas.
+#[gpui::test]
+fn closing_a_pdf_tab_releases_its_pages(cx: &mut TestAppContext) {
+    // Arrange: A drawn PDF tab, keeping the pixels so that only an explicit release removes them.
+    let (_fixture, _dir, root) = open_image_window(cx);
+    fs::write(root.join("f.pdf"), pdf(&[Page::new(200, 100)])).unwrap();
+    open_path(cx, &root.join("f.pdf"));
+    let page = drawn_pdf_page(cx);
+    assert!(in_atlas(cx, &page));
+
+    // Act: Close the tab.
+    dispatch(cx, CloseTab);
+    draw_frame(cx);
+
+    // Assert: The page left the atlas.
+    assert!(image_views(cx).is_empty());
+    assert!(!in_atlas(cx, &page));
+}
+
+// Summary: A renamed PDF keeps its view, and a change of the extension to or from pdf reopens the
+// tab in the view for the new name.
+#[gpui::test]
+fn renaming_a_pdf_follows_the_extension(cx: &mut TestAppContext) {
+    // Arrange: A focused PDF tab.
+    let (_fixture, _dir, root) = open_image_window(cx);
+    fs::write(root.join("f.pdf"), pdf(&[Page::new(200, 100)])).unwrap();
+    open_path(cx, &root.join("f.pdf"));
+    wait_for_images(cx);
+    let first = image_views(cx).remove(0);
+
+    // Act: Rename it to another PDF name.
+    rename(cx, &root.join("f.pdf"), &root.join("z.pdf"));
+
+    // Assert: The same view has the new path.
+    assert_eq!(image_views(cx), [first]);
+    assert_eq!(image_paths(cx), [root.join("z.pdf")]);
+
+    // Act: Rename it to an image name.
+    rename(cx, &root.join("z.pdf"), &root.join("z.png"));
+
+    // Assert: The tab is a focused view of an image.
+    assert_eq!(file_tab_rows(cx), [row("z.png", "image", false)]);
+    assert_eq!(pdf_views_shown(cx), [false]);
+    assert!(active_content_has_focus(cx));
+
+    // Act: Rename it back to a PDF name.
+    rename(cx, &root.join("z.png"), &root.join("z.pdf"));
+
+    // Assert: The tab is a view of a PDF.
+    assert_eq!(pdf_views_shown(cx), [true]);
+
+    // Act: Rename it to a text name.
+    rename(cx, &root.join("z.pdf"), &root.join("z.txt"));
+
+    // Assert: The tab is a text tab.
+    assert_eq!(file_tab_rows(cx), [row("z.txt", "text", false)]);
+
+    // Act: Rename it to a PDF name.
+    rename(cx, &root.join("z.txt"), &root.join("y.pdf"));
+
+    // Assert: The tab is a view of a PDF again.
+    assert_eq!(file_tab_rows(cx), [row("y.pdf", "image", false)]);
+    assert_eq!(pdf_views_shown(cx), [true]);
 }

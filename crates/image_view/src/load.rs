@@ -24,6 +24,25 @@ const HEADER_BYTES: u64 = 32;
 /// `gpui_platform_apple` 0.3.0, which GPUI does not expose.
 pub(crate) const MAX_SIDE_PX: u32 = 16_384;
 
+const MAX_TOTAL_PX: u32 = 32_000_000;
+
+/// The pixels for `width` by `height` units at `scale` pixels per unit, within the largest side
+/// and the largest total.
+pub(crate) fn capped_pixel_size(width: f32, height: f32, scale: f32) -> (u32, u32) {
+    let scale = scale.min(MAX_SIDE_PX as f32 / width.max(height));
+    let side = |pixels: f32| (pixels as u32).clamp(1, MAX_SIDE_PX);
+    let rounded_up = (side((width * scale).ceil()), side((height * scale).ceil()));
+    if u64::from(rounded_up.0) * u64::from(rounded_up.1) <= u64::from(MAX_TOTAL_PX) {
+        return rounded_up;
+    }
+    let (width, height) = (f64::from(width), f64::from(height));
+    let capped = (f64::from(MAX_TOTAL_PX) / (width * height)).sqrt();
+    (
+        side((width * capped) as f32),
+        side((height * capped) as f32),
+    )
+}
+
 pub(crate) struct Picture {
     pub(crate) paintable_image: Arc<RenderImage>,
     /// The size before zoom: the pixels of a file after its orientation is applied, or the size
