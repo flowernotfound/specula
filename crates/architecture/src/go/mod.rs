@@ -1,7 +1,4 @@
 //! Finding the programs of Go code and what each of them uses.
-//!
-//! A program reaches the declarations that its `main` package refers to, directly or indirectly,
-//! and uses the libraries that those declarations refer to.
 
 mod header;
 mod package;
@@ -12,14 +9,74 @@ use std::rc::Rc;
 
 use tree_sitter::Parser;
 
+use self::header::Header;
 use self::package::{DirectoryId, Import, Package, Reference, Target};
 use crate::code::{Program, Uses};
-use crate::libraries;
+use crate::libraries::{self, is_within};
 use crate::model::{Language, Location, Role, SourceFile};
 
-/// Directories whose programs are not part of the application.
-const LEFT_OUT_DIRECTORIES: [&str; 10] = [
+const NOT_APPLICATION_DIRECTORIES: [&str; 10] = [
     "example", "examples", "sample", "samples", "test", "tests", "e2e", "hack", "tools", "scripts",
+];
+
+const CALLED_THROUGH_INTERFACES: [&str; 57] = [
+    "Accept",
+    "AfterCreate",
+    "AfterDelete",
+    "AfterFind",
+    "AfterSave",
+    "AfterUpdate",
+    "As",
+    "BeforeCreate",
+    "BeforeDelete",
+    "BeforeSave",
+    "BeforeUpdate",
+    "Cleanup",
+    "Close",
+    "ConsumeClaim",
+    "Enabled",
+    "Error",
+    "Format",
+    "Handle",
+    "HandleMessage",
+    "Is",
+    "Len",
+    "Less",
+    "LogValue",
+    "MarshalBinary",
+    "MarshalJSON",
+    "MarshalText",
+    "MarshalXML",
+    "MarshalYAML",
+    "Middleware",
+    "NextRetry",
+    "Open",
+    "Pop",
+    "ProcessTask",
+    "Push",
+    "Read",
+    "ReadFrom",
+    "Reconcile",
+    "RoundTrip",
+    "Run",
+    "Scan",
+    "Seek",
+    "ServeHTTP",
+    "Setup",
+    "String",
+    "Swap",
+    "Timeout",
+    "UnmarshalBinary",
+    "UnmarshalJSON",
+    "UnmarshalText",
+    "UnmarshalXML",
+    "UnmarshalYAML",
+    "Unwrap",
+    "Value",
+    "WithAttrs",
+    "WithGroup",
+    "Work",
+    "Write",
 ];
 
 const LAMBDA: &str = "github.com/aws/aws-lambda-go/lambda";
@@ -60,15 +117,39 @@ struct Module<'a> {
 
 struct Directory<'a> {
     path: &'a Path,
-    /// The package name of the first file in path order.
-    name: &'a str,
-    /// In path order.
+    package_name: &'a str,
     files: Vec<(&'a Path, &'a str)>,
+}
+
+impl<'a> Directory<'a> {
+    /// Of files with more than one package name, those of `main` are the package when one of
+    /// them declares `func main` without a build constraint.
+    fn new(path: &'a Path, files: &[(&'a Path, &'a str, Header<'a>)]) -> Self {
+        let other = files
+            .iter()
+            .map(|(_, _, header)| header.package_name)
+            .find(|&name| name != "main");
+        let has_unconstrained_main = files.iter().any(|(_, text, header)| {
+            header.package_name == "main"
+                && !header.is_constrained
+                && text.lines().any(|line| line.starts_with("func main()"))
+        });
+        let package_name = other.filter(|_| !has_unconstrained_main).unwrap_or("main");
+        let files = files
+            .iter()
+            .filter(|(_, _, header)| header.package_name == package_name)
+            .map(|&(path, text, _)| (path, text))
+            .collect();
+        Self {
+            path,
+            package_name,
+            files,
+        }
+    }
 }
 
 struct Repository<'a> {
     modules: Vec<Module<'a>>,
-    /// In path order.
     directories: Vec<Directory<'a>>,
     ids: BTreeMap<&'a Path, DirectoryId>,
     parsed: Vec<Option<Rc<Package>>>,
@@ -83,23 +164,18 @@ impl<'a> Repository<'a> {
             .map(|file| (file.path, file.text))
             .collect();
         let mut modules = Vec::new();
-        let mut found: BTreeMap<&Path, Directory<'_>> = BTreeMap::new();
+        let mut found: BTreeMap<&Path, Vec<(&Path, &str, Header<'_>)>> = BTreeMap::new();
         for (path, text) in ordered {
             let directory = path.parent().unwrap_or(Path::new(""));
             if is_module_file(path) {
                 if let Some(path) = header::module_path(text) {
                     modules.push(Module { directory, path });
                 }
-            } else if let Some(name) = header::package_name(text) {
+            } else if let Some(header) = header::header_unless_left_out(text) {
                 found
                     .entry(directory)
-                    .or_insert_with(|| Directory {
-                        path: directory,
-                        name,
-                        files: Vec::new(),
-                    })
-                    .files
-                    .push((path, text));
+                    .or_default()
+                    .push((path, text, header));
             }
         }
         if found.is_empty() {
@@ -107,7 +183,10 @@ impl<'a> Repository<'a> {
         }
         let mut parser = Parser::new();
         parser.set_language(&tree_sitter_go::LANGUAGE.into()).ok()?;
-        let directories: Vec<Directory<'_>> = found.into_values().collect();
+        let directories: Vec<Directory<'_>> = found
+            .into_iter()
+            .map(|(path, files)| Directory::new(path, &files))
+            .collect();
         let ids = directories
             .iter()
             .enumerate()
@@ -122,18 +201,17 @@ impl<'a> Repository<'a> {
         })
     }
 
-    /// The module of the nearest `go.mod` above the directory.
-    fn module_of(&self, directory: &Path) -> Option<&Module<'a>> {
+    fn nearest_module_of(&self, directory: &Path) -> Option<&Module<'a>> {
         self.modules
             .iter()
             .filter(|module| directory.starts_with(module.directory))
             .max_by_key(|module| module.directory.components().count())
     }
 
-    /// What `path` leads to when a file of `directory` imports it. Of the modules with the longest
-    /// matching path, that of the file comes first.
-    fn import(&self, directory: &Path, path: &str) -> Import {
-        let own = self.module_of(directory).map(|module| module.directory);
+    fn resolve_import(&self, importer: &Path, path: &str) -> Import {
+        let own = self
+            .nearest_module_of(importer)
+            .map(|module| module.directory);
         let local = self
             .modules
             .iter()
@@ -150,14 +228,14 @@ impl<'a> Repository<'a> {
             .max_by_key(|&(rank, _)| rank);
         match local {
             Some((_, id)) => Import {
-                name: self.directories[id].name.to_string(),
+                unaliased_name: self.directories[id].package_name.to_string(),
                 target: Target::Local(id),
             },
             None => Import {
-                name: default_name(path).to_string(),
+                unaliased_name: default_package_name(path).to_string(),
                 target: Target::External {
                     path: path.into(),
-                    library: libraries::go(path),
+                    library: libraries::go(path).map(Rc::new),
                 },
             },
         }
@@ -173,13 +251,13 @@ impl<'a> Repository<'a> {
         let mut package = Package::default();
         for (path, text) in files {
             package.add_file(&mut parser, path, text, |imported| {
-                self.import(directory, imported)
+                self.resolve_import(directory, imported)
             });
         }
         self.parser = parser;
-        package.prune(|target| match target {
+        package.finish(|target| match target {
             Target::Local(_) => true,
-            Target::External { path, library } => library.is_some() || affects_role(path),
+            Target::External { path, library } => library.is_some() || member_can_change_role(path),
         });
         let package = Rc::new(package);
         self.parsed[id] = Some(package.clone());
@@ -187,8 +265,7 @@ impl<'a> Repository<'a> {
     }
 }
 
-/// The name of an external package whose import gives none.
-fn default_name(path: &str) -> &str {
+fn default_package_name(path: &str) -> &str {
     match path {
         "github.com/anthropics/anthropic-sdk-go" => return "anthropic",
         "github.com/microsoft/go-mssqldb" => return "mssql",
@@ -196,8 +273,11 @@ fn default_name(path: &str) -> &str {
     }
     let mut parts = path.rsplit('/');
     let mut name = parts.next().unwrap_or(path);
-    if is_major_version(name) {
-        name = parts.next().unwrap_or(name);
+    while is_major_version(name) || is_api_version(name) {
+        let Some(parent) = parts.next() else {
+            break;
+        };
+        name = parent;
     }
     if let Some((stem, version)) = name.rsplit_once('.')
         && is_major_version(version)
@@ -216,15 +296,13 @@ fn is_major_version(part: &str) -> bool {
     })
 }
 
-/// Whether the path is that of the library or of one of its major versions and packages.
-fn is_of(path: &str, library: &str) -> bool {
-    path.strip_prefix(library)
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+fn is_api_version(part: &str) -> bool {
+    part.strip_prefix("apiv")
+        .is_some_and(|version| version.starts_with(|c: char| c.is_ascii_digit()))
 }
 
-/// Whether the role of a program can depend on a member of the package.
-fn affects_role(path: &str) -> bool {
-    [LAMBDA, NET_HTTP, GRPC, GIN].contains(&path) || is_of(path, ECHO) || is_of(path, FIBER)
+fn member_can_change_role(path: &str) -> bool {
+    [LAMBDA, NET_HTTP, GRPC, GIN].contains(&path) || is_within(path, ECHO) || is_within(path, FIBER)
 }
 
 #[derive(Default)]
@@ -248,8 +326,8 @@ impl Signals {
             }
             "NewServer" if path == GRPC => self.serves = true,
             "New" | "Default" if path == GIN => self.gin = true,
-            "New" if is_of(path, ECHO) => self.echo = true,
-            "New" if is_of(path, FIBER) => self.fiber = true,
+            "New" if is_within(path, ECHO) => self.echo = true,
+            "New" if is_within(path, FIBER) => self.fiber = true,
             _ => {}
         }
     }
@@ -267,18 +345,18 @@ impl Signals {
     }
 }
 
-/// The declarations that one program reaches.
 #[derive(Default)]
-struct Walk {
+struct ProgramWalk {
     entered: HashSet<DirectoryId>,
-    /// Which declarations of each package are reached.
-    reached: HashMap<DirectoryId, Vec<bool>>,
+    is_reached: HashMap<DirectoryId, Vec<bool>>,
     pending: Vec<(DirectoryId, usize)>,
+    selected: HashSet<Rc<str>>,
+    methods_awaiting_selection: HashMap<Rc<str>, Vec<(DirectoryId, usize)>>,
     uses: Uses,
     signals: Signals,
 }
 
-impl Walk {
+impl ProgramWalk {
     fn enter(&mut self, repository: &mut Repository<'_>, directory: DirectoryId) {
         let mut entering = vec![directory];
         while let Some(directory) = entering.pop() {
@@ -289,7 +367,7 @@ impl Walk {
             for &index in &package.inits {
                 self.reach(&package, directory, index);
             }
-            for blank in &package.blanks {
+            for blank in &package.blank_imports {
                 match &blank.target {
                     Target::Local(imported) => entering.push(*imported),
                     Target::External { library, .. } => {
@@ -302,27 +380,74 @@ impl Walk {
         }
     }
 
-    /// A type is reached with all of its methods.
     fn reach(&mut self, package: &Package, directory: DirectoryId, index: usize) {
-        let reached = self
-            .reached
+        let is_reached = self
+            .is_reached
             .entry(directory)
             .or_insert_with(|| vec![false; package.declarations.len()]);
-        if std::mem::replace(&mut reached[index], true) {
+        if std::mem::replace(&mut is_reached[index], true) {
             return;
         }
         self.pending.push((directory, index));
-        let type_name = &package.declarations[index].type_name;
-        let methods = type_name
+        let declaration = &package.declarations[index];
+        let methods = declaration
+            .declared_type
             .as_ref()
-            .and_then(|name| package.methods.get(name));
+            .and_then(|name| package.methods_by_receiver.get(name));
         for &method in methods.into_iter().flatten() {
-            self.reach(package, directory, method);
+            let Some(name) = &package.declarations[method].method_name else {
+                continue;
+            };
+            if declaration.is_grpc_server
+                || self.selected.contains(name)
+                || CALLED_THROUGH_INTERFACES.contains(&&**name)
+            {
+                self.reach(package, directory, method);
+            } else {
+                self.methods_awaiting_selection
+                    .entry(name.clone())
+                    .or_default()
+                    .push((directory, method));
+            }
+        }
+    }
+
+    fn select(&mut self, repository: &mut Repository<'_>, name: &Rc<str>) {
+        if !self.selected.insert(name.clone()) {
+            return;
+        }
+        for (directory, method) in self
+            .methods_awaiting_selection
+            .remove(name)
+            .into_iter()
+            .flatten()
+        {
+            let package = repository.package(directory);
+            self.reach(&package, directory, method);
+        }
+    }
+
+    fn reach_every_method(
+        &mut self,
+        repository: &mut Repository<'_>,
+        directory: DirectoryId,
+        type_name: &str,
+    ) {
+        self.enter(repository, directory);
+        let package = repository.package(directory);
+        self.reach_named(&package, directory, type_name);
+        for &method in package
+            .methods_by_receiver
+            .get(type_name)
+            .into_iter()
+            .flatten()
+        {
+            self.reach(&package, directory, method);
         }
     }
 
     fn reach_named(&mut self, package: &Package, directory: DirectoryId, name: &str) {
-        for &index in package.named.get(name).into_iter().flatten() {
+        for &index in package.package_level.get(name).into_iter().flatten() {
             self.reach(package, directory, index);
         }
     }
@@ -336,11 +461,18 @@ impl Walk {
             self.signals.run |= calls.run;
             self.signals.start |= calls.start;
             self.signals.listen |= calls.listen;
+            for (declared_in, name) in &declaration.passed_types {
+                let declared_in = declared_in.unwrap_or(directory);
+                self.reach_every_method(repository, declared_in, name);
+            }
+            for name in &declaration.selected {
+                self.select(repository, name);
+            }
             for reference in &declaration.references {
                 match reference {
-                    Reference::Name(name) => {
+                    Reference::Unqualified(name) => {
                         self.reach_named(&package, directory, name);
-                        if package.named.contains_key(name) {
+                        if package.package_level.contains_key(name) {
                             continue;
                         }
                         for &imported in declaration.dot_imports.iter() {
@@ -367,9 +499,12 @@ impl Walk {
                         name,
                         path,
                         line,
+                        is_use,
                     } => {
                         self.signals.member(imported, name);
-                        if let Some(library) = library {
+                        if let Some(library) = library
+                            && (*is_use || libraries::is_go_sql_driver(imported))
+                        {
                             self.uses.add(library, path, *line);
                         }
                     }
@@ -379,8 +514,6 @@ impl Walk {
     }
 }
 
-/// The directory name, or that of the parent of a directory named `cmd`. At the repository root it
-/// is the last part of the module path that is not a major version.
 fn program_name(directory: &Path, module: Option<&Module<'_>>) -> String {
     let named = match directory.file_name() {
         Some(name) if name == "cmd" => directory.parent().unwrap_or(directory),
@@ -399,7 +532,7 @@ fn program_name(directory: &Path, module: Option<&Module<'_>>) -> String {
 fn is_left_out_program(directory: &Path) -> bool {
     directory.components().any(|part| {
         let part = part.as_os_str().to_string_lossy();
-        LEFT_OUT_DIRECTORIES.contains(&&*part)
+        NOT_APPLICATION_DIRECTORIES.contains(&&*part)
     })
 }
 
@@ -410,23 +543,23 @@ pub(crate) fn programs(files: &[SourceFile<'_>]) -> Vec<Program> {
     let candidates: Vec<DirectoryId> = (0..repository.directories.len())
         .filter(|&id| {
             let directory = &repository.directories[id];
-            directory.name == "main" && !is_left_out_program(directory.path)
+            directory.package_name == "main" && !is_left_out_program(directory.path)
         })
         .collect();
     let mut programs = Vec::new();
     for id in candidates {
         let package = repository.package(id);
-        let Some((path, line)) = &package.main else {
+        let Some((path, line)) = &package.main_function else {
             continue;
         };
-        let mut walk = Walk::default();
+        let mut walk = ProgramWalk::default();
         walk.enter(&mut repository, id);
         for index in 0..package.declarations.len() {
             walk.reach(&package, id, index);
         }
         walk.follow(&mut repository);
         let directory = repository.directories[id].path;
-        let module = repository.module_of(directory);
+        let module = repository.nearest_module_of(directory);
         programs.push(Program {
             directory: directory.to_path_buf(),
             module: module.map_or_else(PathBuf::new, |module| module.directory.to_path_buf()),

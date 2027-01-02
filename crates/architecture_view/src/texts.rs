@@ -26,10 +26,8 @@ pub(crate) struct Texts {
     pub(crate) isolated: fn(usize) -> String,
     pub(crate) dashed_legend: &'static str,
 
-    /// The second line of a program.
-    pub(crate) program: fn(ProgramLanguage, Role) -> String,
-    /// The second line of what programs use.
-    pub(crate) kind: fn(Kind) -> &'static str,
+    pub(crate) program_detail: fn(ProgramLanguage, Role) -> String,
+    pub(crate) used_detail: fn(Kind) -> &'static str,
 }
 
 fn language_name(language: ProgramLanguage) -> &'static str {
@@ -71,7 +69,7 @@ const EN: Texts = Texts {
     isolated: |count| format!("Components with no dependencies found ({count})"),
     dashed_legend: "Dashed: the only evidence is an IAM policy or a name",
 
-    program: |language, role| {
+    program_detail: |language, role| {
         let role = match role {
             Role::LambdaFunction => "Lambda function",
             Role::Server => "Server",
@@ -79,7 +77,7 @@ const EN: Texts = Texts {
         };
         format!("{} · {role}", language_name(language))
     },
-    kind: |kind| match kind {
+    used_detail: |kind| match kind {
         Kind::Function => "Function",
         Kind::Container => "Container",
         Kind::Server => "Server",
@@ -125,7 +123,7 @@ const JA: Texts = Texts {
     isolated: |count| format!("依存関係が見つからなかったコンポーネント（{count}）"),
     dashed_legend: "破線: IAM ポリシーか名前だけが根拠",
 
-    program: |language, role| {
+    program_detail: |language, role| {
         let role = match role {
             Role::LambdaFunction => "関数（Lambda）",
             Role::Server => "サーバー",
@@ -133,7 +131,7 @@ const JA: Texts = Texts {
         };
         format!("{} · {role}", language_name(language))
     },
-    kind: |kind| match kind {
+    used_detail: |kind| match kind {
         Kind::Function => "関数",
         Kind::Container => "コンテナ",
         Kind::Server => "サーバー",

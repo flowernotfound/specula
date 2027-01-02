@@ -121,8 +121,7 @@ enum Stage {
 }
 
 struct Shown {
-    /// The language of the details of the components.
-    language: Language,
+    details_language: Language,
     graph: Rc<Graph>,
     arrangement: Rc<Arrangement>,
     truncated: Rc<[bool]>,
@@ -295,7 +294,7 @@ impl ArchitectureView {
             return;
         };
         let language = language(cx);
-        if matches!(&loaded.stage, Stage::Shown(shown) if shown.language != language) {
+        if matches!(&loaded.stage, Stage::Shown(shown) if shown.details_language != language) {
             loaded.stage = Stage::Unarranged;
         }
         if !matches!(loaded.stage, Stage::Unarranged) {
@@ -329,7 +328,7 @@ impl ArchitectureView {
                 };
                 loaded.stage = match arrangement {
                     Ok(Ok(arrangement)) => Stage::Shown(Box::new(Shown {
-                        language,
+                        details_language: language,
                         graph: Rc::new(graph),
                         arrangement: Rc::new(arrangement),
                         truncated: truncated.into(),

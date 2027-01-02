@@ -637,15 +637,21 @@ mod tests {
     // Summary: The code, the unnamed environment and a named one are each saved as themselves.
     #[test]
     fn each_scope_is_saved_as_itself() {
-        for scope in [
-            Scope::Code,
-            Scope::Environment(None),
-            Scope::Environment(Some("dev".to_string())),
+        let dev = || Some("dev".to_string());
+        for (scope, expected) in [
+            (Scope::Code, restore::Scope::Code),
+            (Scope::Environment(None), restore::Scope::Environment(None)),
+            (
+                Scope::Environment(dev()),
+                restore::Scope::Environment(dev()),
+            ),
         ] {
             // Act: Save the scope and read it back.
-            let found = shown_scope(saved_scope(scope.clone()));
+            let saved = saved_scope(scope.clone());
+            let found = shown_scope(saved.clone());
 
-            // Assert: It is the same scope.
+            // Assert: It is saved as its own kind, and read as the same scope.
+            assert_eq!(saved, expected);
             assert_eq!(found, scope);
         }
     }

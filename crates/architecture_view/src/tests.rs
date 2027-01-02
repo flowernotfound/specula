@@ -1196,7 +1196,7 @@ fn a_saved_selection_is_restored(cx: &mut TestAppContext) {
     }
 }
 
-// Summary: The diagram whose path names no environment is saved as its own.
+// Summary: A saved selection of the diagram that names no environment is restored.
 #[gpui::test]
 fn the_unnamed_environment_is_restored(cx: &mut TestAppContext) {
     // Arrange: A named environment with more components than the unnamed one.
@@ -1277,8 +1277,6 @@ fn a_folder_without_a_diagram_keeps_the_saved_selection(cx: &mut TestAppContext)
     assert_eq!(view.read_with(cx, |view, _| view.selection()), saved);
 }
 
-/// A program in `api` and one in `batch`, each with its own module, beside Terraform whose `prod`
-/// has more components than the code.
 fn code_and_environments() -> Vec<(&'static str, &'static str)> {
     vec![
         ("api/go.mod", "module example.com/api\n"),
@@ -1414,17 +1412,14 @@ fn used_components_have_no_directory(cx: &mut TestAppContext) {
     // Act: Open the directory picker.
     click_on(cx, "architecture-directory");
 
-    // Assert: The two modules are listed, and nothing else.
-    let listed = view.read_with(cx, |view, _| {
-        let State::Loaded(loaded) = &view.state else {
-            panic!("loaded");
-        };
-        graph::directories(&loaded.analyzed.diagrams[loaded.diagram])
-    });
-    assert_eq!(
-        listed,
-        [(PathBuf::from("api"), 1), (PathBuf::from("batch"), 2)]
-    );
+    // Assert: The list is the entry for all directories and the two modules, and nothing else.
+    let mut bounds_of = |selector: &str| drawn(cx, selector.to_string()).expect(selector);
+    let menu = bounds_of("architecture-directories");
+    let [all, api, batch] = ["All Directories", "api (1)", "batch (2)"]
+        .map(|label| bounds_of(&format!("architecture-directories-item:{label}")));
+    assert_eq!(api.top(), all.bottom());
+    assert_eq!(batch.top(), api.bottom());
+    assert_eq!(menu.bottom() - batch.bottom(), all.top() - menu.top());
 
     // Act: Choose `api`.
     click_on(cx, "architecture-directories-item:api (1)");

@@ -42,8 +42,8 @@ const GENERATED_DIRECTORIES: [&str; 3] = [".terraform", ".aws-sam", "cdk.out"];
 /// Terraform files, JSON and YAML files named like ECS definitions or ecspresso configurations,
 /// JSON and YAML files in a directory named like task definitions, `samconfig` files, and files
 /// named like templates or in a directory named like templates, `go.mod` files and Go files.
-/// Go test files are not sources, nor are Go files under `vendor`, `testdata` or a directory whose
-/// name starts with `.` or `_`.
+/// Go test files are not sources, nor are Go files and `go.mod` files under `vendor`, `testdata`
+/// or a directory whose name starts with `.` or `_`.
 /// Files in the directories that Terraform, `sam build` and the CDK write are not sources.
 pub fn is_source(path: &Path) -> bool {
     (source::is_terraform(path)

@@ -116,7 +116,6 @@ pub enum Tab {
     },
 }
 
-/// A diagram of the architecture.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Scope {

@@ -8,42 +8,35 @@ use tree_sitter::{Node, Parser, TreeCursor};
 
 use crate::libraries::Library;
 
-/// The index of a directory of the repository that has Go files.
 pub(super) type DirectoryId = usize;
 
-/// What an import path leads to.
 #[derive(Clone)]
 pub(super) enum Target {
-    /// A package of the repository.
     Local(DirectoryId),
     External {
         path: Rc<str>,
-        library: Option<&'static Library>,
+        library: Option<Rc<Library>>,
     },
 }
 
 pub(super) struct Import {
-    /// The name that refers to the package in a file that gives it no other name.
-    pub(super) name: String,
+    pub(super) unaliased_name: String,
     pub(super) target: Target,
 }
 
 pub(super) enum Reference {
-    /// A name of the package itself, or of a package imported with `.`.
-    Name(Rc<str>),
-    /// `name` of an imported package.
+    Unqualified(Rc<str>),
     Member {
         target: Target,
         name: Rc<str>,
         path: Rc<Path>,
         line: usize,
+        is_use: bool,
     },
 }
 
-/// The method calls that start a server, whatever their receivers are.
 #[derive(Default, Clone, Copy)]
-pub(super) struct Calls {
-    /// `ListenAndServe`, or `Serve` in a file that imports `net` or `net/http`.
+pub(super) struct StartingMethodCalls {
     pub(super) serve: bool,
     pub(super) run: bool,
     pub(super) start: bool,
@@ -52,16 +45,20 @@ pub(super) struct Calls {
 
 #[derive(Default)]
 pub(super) struct Declaration {
-    /// The name of the type that the declaration declares.
-    pub(super) type_name: Option<Rc<str>>,
+    pub(super) declared_type: Option<Rc<str>>,
+    pub(super) method_name: Option<Rc<str>>,
+    pub(super) selected: Vec<Rc<str>>,
+    /// Whether the type embeds the base of a gRPC server, whose methods gRPC calls.
+    pub(super) is_grpc_server: bool,
+    /// The types of the repository whose values are passed to calls that lead out of it, each with
+    /// its directory. `None` is the directory of the declaration.
+    pub(super) passed_types: Vec<(Option<DirectoryId>, Rc<str>)>,
     pub(super) references: Vec<Reference>,
-    pub(super) calls: Calls,
-    /// The packages that its file imports with `.`.
+    pub(super) calls: StartingMethodCalls,
     pub(super) dot_imports: Rc<[DirectoryId]>,
 }
 
-/// An `import _`.
-pub(super) struct Blank {
+pub(super) struct BlankImport {
     pub(super) target: Target,
     pub(super) path: Rc<Path>,
     pub(super) line: usize,
@@ -70,14 +67,20 @@ pub(super) struct Blank {
 #[derive(Default)]
 pub(super) struct Package {
     pub(super) declarations: Vec<Declaration>,
-    /// The functions, types, variables and constants by name.
-    pub(super) named: HashMap<Rc<str>, Vec<usize>>,
-    /// The methods by the name of the type of their receivers.
-    pub(super) methods: HashMap<Rc<str>, Vec<usize>>,
+    pub(super) package_level: HashMap<Rc<str>, Vec<usize>>,
+    pub(super) methods_by_receiver: HashMap<Rc<str>, Vec<usize>>,
+    /// The `init` functions and the blank variables that call a function.
     pub(super) inits: Vec<usize>,
-    pub(super) blanks: Vec<Blank>,
-    /// The path and the line of `func main`.
-    pub(super) main: Option<(Rc<Path>, usize)>,
+    pub(super) blank_imports: Vec<BlankImport>,
+    pub(super) main_function: Option<(Rc<Path>, usize)>,
+    types: HashSet<Rc<str>>,
+    blank_variables: Vec<(usize, Vec<Callee>)>,
+}
+
+enum Callee {
+    Function,
+    /// A conversion when the name is a type of the package.
+    Unqualified(Rc<str>),
 }
 
 #[derive(Default)]
@@ -88,15 +91,24 @@ struct Imports {
 }
 
 impl Package {
-    /// Drops the references that lead nowhere: names that the package does not declare, unless it
-    /// imports with `.`, and members of external packages that `matters` rejects.
-    pub(super) fn prune(&mut self, matters: impl Fn(&Target) -> bool) {
+    pub(super) fn finish(&mut self, matters: impl Fn(&Target) -> bool) {
         for declaration in &mut self.declarations {
             let has_dot_imports = !declaration.dot_imports.is_empty();
             declaration.references.retain(|reference| match reference {
-                Reference::Name(name) => has_dot_imports || self.named.contains_key(name),
+                Reference::Unqualified(name) => {
+                    has_dot_imports || self.package_level.contains_key(name)
+                }
                 Reference::Member { target, .. } => matters(target),
             });
+        }
+        for (index, callees) in std::mem::take(&mut self.blank_variables) {
+            let calls_a_function = callees.iter().any(|callee| match callee {
+                Callee::Function => true,
+                Callee::Unqualified(name) => !self.types.contains(name),
+            });
+            if calls_a_function {
+                self.inits.push(index);
+            }
         }
     }
 
@@ -128,7 +140,7 @@ impl Package {
                 let found = import(written);
                 let alias = spec.child_by_field_name("name");
                 match alias.map(|alias| text_of(alias, text)) {
-                    Some("_") => self.blanks.push(Blank {
+                    Some("_") => self.blank_imports.push(BlankImport {
                         target: found.target,
                         path: path.clone(),
                         line: line_of(spec),
@@ -142,32 +154,41 @@ impl Package {
                         imports.names.insert(alias.to_string(), found.target);
                     }
                     None => {
-                        imports.names.insert(found.name, found.target);
+                        imports.names.insert(found.unaliased_name, found.target);
                     }
                 }
             }
         }
         imports.dots = dots.into();
         for node in root.named_children(&mut cursor) {
+            let mut typed_or_valued = None;
             match node.kind() {
                 "function_declaration" => {
                     let Some(name) = name_of(node, text) else {
                         continue;
                     };
-                    let index = self.declare(node, text, &path, &imports, None);
+                    let index = self.declare(&[node], text, &path, &imports, None);
                     match &*name {
                         "init" => self.inits.push(index),
                         "main" => {
-                            self.main = Some((path.clone(), line_of(node)));
-                            self.named.entry(name).or_default().push(index);
+                            self.main_function = Some((path.clone(), line_of(node)));
+                            self.package_level.entry(name).or_default().push(index);
                         }
-                        _ => self.named.entry(name).or_default().push(index),
+                        "_" => {}
+                        _ => self.package_level.entry(name).or_default().push(index),
                     }
                 }
                 "method_declaration" => {
-                    let index = self.declare(node, text, &path, &imports, None);
-                    if let Some(receiver) = receiver_type(node, text) {
-                        self.methods.entry(receiver).or_default().push(index);
+                    let index = self.declare(&[node], text, &path, &imports, None);
+                    let name = name_of(node, text).filter(|name| &**name != "_");
+                    if let Some(receiver) = receiver_type(node, text)
+                        && name.is_some()
+                    {
+                        self.declarations[index].method_name = name;
+                        self.methods_by_receiver
+                            .entry(receiver)
+                            .or_default()
+                            .push(index);
                     }
                 }
                 "type_declaration" | "var_declaration" | "const_declaration" => {
@@ -179,10 +200,37 @@ impl Package {
                             .filter(Node::is_named)
                             .map(|name| text_of(name, text).into())
                             .collect();
-                        let type_name = names.first().filter(|_| is_type).cloned();
-                        let index = self.declare(spec, text, &path, &imports, type_name);
+                        let declared_type = names
+                            .first()
+                            .filter(|name| is_type && &***name != "_")
+                            .cloned();
+                        let mut nodes = vec![spec];
+                        if node.kind() == "const_declaration" {
+                            let is_repeated = spec.child_by_field_name("type").is_none()
+                                && spec.child_by_field_name("value").is_none();
+                            if is_repeated {
+                                nodes.extend(typed_or_valued);
+                            } else {
+                                typed_or_valued = Some(spec);
+                            }
+                        }
+                        let index =
+                            self.declare(&nodes, text, &path, &imports, declared_type.clone());
+                        self.types.extend(declared_type);
+                        if is_type {
+                            self.declarations[index].is_grpc_server =
+                                embeds_grpc_server(spec, text);
+                        }
+                        let is_blank_variable = node.kind() == "var_declaration"
+                            && names.iter().all(|name| &**name == "_");
+                        if is_blank_variable && let Some(value) = spec.child_by_field_name("value")
+                        {
+                            self.blank_variables.push((index, callees(value, text)));
+                        }
                         for name in names {
-                            self.named.entry(name).or_default().push(index);
+                            if &*name != "_" {
+                                self.package_level.entry(name).or_default().push(index);
+                            }
                         }
                     }
                 }
@@ -193,31 +241,121 @@ impl Package {
 
     fn declare(
         &mut self,
-        node: Node<'_>,
+        nodes: &[Node<'_>],
         text: &str,
         path: &Rc<Path>,
         imports: &Imports,
-        type_name: Option<Rc<str>>,
+        declared_type: Option<Rc<str>>,
     ) -> usize {
         let mut declaration = Declaration {
-            type_name,
+            declared_type,
             dot_imports: imports.dots.clone(),
             ..Declaration::default()
         };
-        References {
+        let mut collector = ReferenceCollector {
             text,
             path,
             imports,
             declaration: &mut declaration,
             names: HashSet::new(),
             definitions: HashSet::new(),
+            selected: HashSet::new(),
+            local_types: HashMap::new(),
+            map_and_array_keys: HashSet::new(),
+            created_types: HashSet::new(),
             locals: HashMap::new(),
             open: Vec::new(),
+        };
+        for &node in nodes {
+            collector.read(node);
         }
-        .read(node);
         self.declarations.push(declaration);
         self.declarations.len() - 1
     }
+}
+
+const BUILTIN_CALLS: [&str; 38] = [
+    "any",
+    "append",
+    "bool",
+    "byte",
+    "cap",
+    "clear",
+    "comparable",
+    "complex",
+    "complex64",
+    "complex128",
+    "copy",
+    "delete",
+    "error",
+    "float32",
+    "float64",
+    "imag",
+    "int",
+    "int8",
+    "int16",
+    "int32",
+    "int64",
+    "len",
+    "make",
+    "max",
+    "min",
+    "new",
+    "panic",
+    "print",
+    "println",
+    "real",
+    "recover",
+    "rune",
+    "string",
+    "uint",
+    "uint8",
+    "uint16",
+    "uint32",
+    "uint64",
+];
+
+/// The functions that evaluating the expression may call. Calls in a function literal that is not
+/// called are left out.
+fn callees(value: Node<'_>, text: &str) -> Vec<Callee> {
+    let mut found = Vec::new();
+    let mut pending = vec![value];
+    while let Some(node) = pending.pop() {
+        if node.kind() == "func_literal" {
+            continue;
+        }
+        if node.kind() == "call_expression"
+            && let Some(mut function) = node.child_by_field_name("function")
+        {
+            while matches!(
+                function.kind(),
+                "parenthesized_expression" | "index_expression"
+            ) {
+                let inner = function
+                    .child_by_field_name("operand")
+                    .or_else(|| function.named_child(0));
+                let Some(inner) = inner else {
+                    break;
+                };
+                function = inner;
+            }
+            match function.kind() {
+                "identifier" => {
+                    let name = text_of(function, text);
+                    if !BUILTIN_CALLS.contains(&name) {
+                        found.push(Callee::Unqualified(name.into()));
+                    }
+                }
+                "selector_expression" | "func_literal" | "call_expression" => {
+                    found.push(Callee::Function);
+                }
+                _ => {}
+            }
+        }
+        let mut cursor = node.walk();
+        pending.extend(node.named_children(&mut cursor));
+    }
+    found
 }
 
 fn import_specs(declaration: Node<'_>) -> Vec<Node<'_>> {
@@ -260,6 +398,38 @@ fn specs(declaration: Node<'_>) -> Vec<Node<'_>> {
     found
 }
 
+fn embeds_grpc_server(spec: Node<'_>, text: &str) -> bool {
+    let Some(fields) = spec
+        .child_by_field_name("type")
+        .filter(|written| written.kind() == "struct_type")
+        .and_then(|written| written.named_child(0))
+    else {
+        return false;
+    };
+    let mut cursor = fields.walk();
+    fields.named_children(&mut cursor).any(|field| {
+        field.child_by_field_name("name").is_none()
+            && field.child_by_field_name("type").is_some_and(|embedded| {
+                let name = embedded.child_by_field_name("name").unwrap_or(embedded);
+                let name = text_of(name, text);
+                name.starts_with("Unimplemented") && name.ends_with("Server")
+            })
+    })
+}
+
+fn has_elided_literal(body: Node<'_>) -> bool {
+    let mut cursor = body.walk();
+    body.named_children(&mut cursor).any(|element| {
+        let value = match element.kind() {
+            "keyed_element" => element.child_by_field_name("value"),
+            _ => Some(element),
+        };
+        value
+            .and_then(|value| value.named_child(0))
+            .is_some_and(|value| value.kind() == "literal_value")
+    })
+}
+
 fn text_of<'a>(node: Node<'_>, text: &'a str) -> &'a str {
     text.get(node.byte_range()).unwrap_or_default()
 }
@@ -291,25 +461,30 @@ struct Open<'a> {
     end: usize,
 }
 
-/// Walks a declaration without recursion and collects its references.
-struct References<'a> {
+/// The walk does not recurse, so deeply nested code cannot overflow the stack.
+struct ReferenceCollector<'a, 'b> {
     text: &'a str,
-    path: &'a Rc<Path>,
-    imports: &'a Imports,
-    declaration: &'a mut Declaration,
+    path: &'b Rc<Path>,
+    imports: &'b Imports,
+    declaration: &'b mut Declaration,
     names: HashSet<&'a str>,
     /// The identifiers that define a local name.
     definitions: HashSet<usize>,
+    selected: HashSet<&'a str>,
+    /// The types of the local names that are bound to a literal or `new`.
+    local_types: HashMap<&'a str, Node<'a>>,
+    map_and_array_keys: HashSet<usize>,
+    created_types: HashSet<usize>,
     /// The ranges of bytes in which a local name hides the same name outside.
     locals: HashMap<&'a str, Vec<(usize, usize)>>,
     open: Vec<Open<'a>>,
 }
 
-impl<'a> References<'a> {
-    fn read(mut self, root: Node<'a>) {
+impl<'a> ReferenceCollector<'a, '_> {
+    fn read(&mut self, root: Node<'a>) {
         let mut cursor = root.walk();
         loop {
-            if self.visit(&cursor) {
+            if self.visit_and_should_descend(&cursor) {
                 let open = Open {
                     kind: cursor.node().kind(),
                     field: cursor.field_name(),
@@ -333,8 +508,7 @@ impl<'a> References<'a> {
         }
     }
 
-    /// Returns whether the children of the node have to be visited.
-    fn visit(&mut self, cursor: &TreeCursor<'a>) -> bool {
+    fn visit_and_should_descend(&mut self, cursor: &TreeCursor<'a>) -> bool {
         let node = cursor.node();
         match node.kind() {
             "identifier" => {
@@ -342,7 +516,8 @@ impl<'a> References<'a> {
                     && self.open.last().is_some_and(|parent| {
                         parent.kind == "literal_element" && parent.field == Some("key")
                     });
-                if !is_key && !self.definitions.contains(&node.id()) {
+                let is_field_name = is_key && !self.map_and_array_keys.contains(&node.id());
+                if !is_field_name && !self.definitions.contains(&node.id()) {
                     let name = text_of(node, self.text);
                     if !self.is_local(name, node.start_byte()) {
                         self.refer(name);
@@ -350,6 +525,14 @@ impl<'a> References<'a> {
                 }
             }
             "type_identifier" => self.refer(text_of(node, self.text)),
+            "composite_literal" => {
+                self.collect_value_keys(node);
+                self.collect_created_types(node);
+            }
+            "call_expression" => {
+                self.collect_type_given_to_new(node);
+                self.collect_passed_types(node);
+            }
             "selector_expression" => {
                 if let (Some(operand), Some(field)) = (
                     node.child_by_field_name("operand"),
@@ -360,8 +543,11 @@ impl<'a> References<'a> {
                         && !self.is_local(name, operand.start_byte())
                         && let Some(target) = self.imports.names.get(name)
                     {
-                        self.member(target.clone(), field, node);
+                        self.member(target.clone(), field, node, true);
                         return false;
+                    }
+                    if !self.is_read_as_field(cursor) {
+                        self.select(text_of(field, self.text));
                     }
                     let is_called = self
                         .open
@@ -379,7 +565,8 @@ impl<'a> References<'a> {
                     node.child_by_field_name("name"),
                 ) && let Some(target) = self.imports.names.get(text_of(package, self.text))
                 {
-                    self.member(target.clone(), name, node);
+                    let is_use = self.created_types.contains(&node.id());
+                    self.member(target.clone(), name, node, is_use);
                 }
                 return false;
             }
@@ -394,7 +581,7 @@ impl<'a> References<'a> {
                 self.bind_field(node, "name", end);
             }
             "var_spec" | "const_spec" => {
-                let end = self.scope_in_function();
+                let end = self.scope_end_in_function();
                 self.bind_field(node, "name", end);
             }
             "short_var_declaration" | "range_clause" | "receive_statement" => {
@@ -403,18 +590,20 @@ impl<'a> References<'a> {
                     node.children(&mut cursor).any(|child| child.kind() == ":=")
                 };
                 if declares && let Some(left) = node.child_by_field_name("left") {
-                    let end = self.scope_in_function();
+                    let end = self.scope_end_in_function();
                     let mut cursor = left.walk();
                     for name in left.named_children(&mut cursor) {
                         self.bind(name, node.end_byte(), end);
                     }
+                    self.remember_types(node, left);
                 }
             }
             "type_switch_statement" => {
                 if let Some(alias) = node.child_by_field_name("alias") {
+                    let value = node.child_by_field_name("value").unwrap_or(alias);
                     let mut cursor = alias.walk();
                     for name in alias.named_children(&mut cursor) {
-                        self.bind(name, alias.end_byte(), Some(node.end_byte()));
+                        self.bind(name, value.end_byte(), Some(node.end_byte()));
                     }
                 }
             }
@@ -429,8 +618,162 @@ impl<'a> References<'a> {
             .is_some_and(|ranges| ranges.iter().any(|&(from, to)| (from..to).contains(&at)))
     }
 
-    /// The end of the innermost scope, unless the node is outside of every function.
-    fn scope_in_function(&self) -> Option<usize> {
+    fn collect_value_keys(&mut self, literal: Node<'a>) {
+        let is_indexed = literal.child_by_field_name("type").is_some_and(|written| {
+            matches!(
+                written.kind(),
+                "map_type" | "array_type" | "slice_type" | "implicit_length_array_type"
+            )
+        });
+        let Some(body) = literal.child_by_field_name("body") else {
+            return;
+        };
+        if !is_indexed {
+            return;
+        }
+        let mut cursor = body.walk();
+        for element in body.named_children(&mut cursor) {
+            let key = element
+                .child_by_field_name("key")
+                .and_then(|key| key.named_child(0));
+            self.map_and_array_keys.extend(key.map(|key| key.id()));
+        }
+    }
+
+    /// A literal of a slice, an array or a map creates values of its element type only where an
+    /// element is written without its type.
+    fn collect_created_types(&mut self, literal: Node<'a>) {
+        let Some(mut written) = literal.child_by_field_name("type") else {
+            return;
+        };
+        let element_field = match written.kind() {
+            "slice_type" | "array_type" | "implicit_length_array_type" => Some("element"),
+            "map_type" => Some("value"),
+            _ => None,
+        };
+        if let Some(field) = element_field {
+            let body = literal.child_by_field_name("body");
+            if !body.is_some_and(has_elided_literal) {
+                return;
+            }
+            let Some(element) = written.child_by_field_name(field) else {
+                return;
+            };
+            written = element;
+        }
+        self.create(written);
+    }
+
+    fn remember_types(&mut self, declaration: Node<'a>, left: Node<'a>) {
+        let Some(right) = declaration.child_by_field_name("right") else {
+            return;
+        };
+        let mut names = left.walk();
+        let mut values = right.walk();
+        let pairs = left
+            .named_children(&mut names)
+            .zip(right.named_children(&mut values));
+        for (name, value) in pairs {
+            if let Some(written) = self.written_type_of(value) {
+                self.local_types.insert(text_of(name, self.text), written);
+            }
+        }
+    }
+
+    fn written_type_of(&self, mut value: Node<'a>) -> Option<Node<'a>> {
+        if value.kind() == "unary_expression" {
+            value = value.child_by_field_name("operand")?;
+        }
+        match value.kind() {
+            "composite_literal" => value.child_by_field_name("type"),
+            "call_expression" => {
+                let function = value.child_by_field_name("function")?;
+                let arguments = value.child_by_field_name("arguments")?;
+                (text_of(function, self.text) == "new").then(|| arguments.named_child(0))?
+            }
+            _ => None,
+        }
+    }
+
+    fn collect_passed_types(&mut self, call: Node<'a>) {
+        let Some(function) = call
+            .child_by_field_name("function")
+            .filter(|function| function.kind() == "selector_expression")
+        else {
+            return;
+        };
+        let package = function
+            .child_by_field_name("operand")
+            .and_then(|operand| self.imports.names.get(text_of(operand, self.text)));
+        if matches!(package, Some(Target::Local(_))) {
+            return;
+        }
+        let Some(arguments) = call.child_by_field_name("arguments") else {
+            return;
+        };
+        let mut cursor = arguments.walk();
+        for argument in arguments.named_children(&mut cursor) {
+            let named = match argument.kind() {
+                "unary_expression" => argument.child_by_field_name("operand"),
+                _ => Some(argument),
+            };
+            let written = self.written_type_of(argument).or_else(|| {
+                let name = named.filter(|named| named.kind() == "identifier")?;
+                self.local_types.get(text_of(name, self.text)).copied()
+            });
+            if let Some(written) = written {
+                self.pass(written);
+            }
+        }
+    }
+
+    fn pass(&mut self, written: Node<'a>) {
+        match written.kind() {
+            "type_identifier" | "identifier" => {
+                let name = text_of(written, self.text).into();
+                self.declaration.passed_types.push((None, name));
+            }
+            "qualified_type" | "selector_expression" => {
+                let package = written.named_child(0);
+                let name = written.named_child(1);
+                if let (Some(package), Some(name)) = (package, name)
+                    && let Some(&Target::Local(directory)) =
+                        self.imports.names.get(text_of(package, self.text))
+                {
+                    let name = text_of(name, self.text).into();
+                    self.declaration.passed_types.push((Some(directory), name));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_type_given_to_new(&mut self, call: Node<'a>) {
+        let is_new = call
+            .child_by_field_name("function")
+            .is_some_and(|function| text_of(function, self.text) == "new");
+        let argument = call
+            .child_by_field_name("arguments")
+            .and_then(|arguments| arguments.named_child(0));
+        if is_new && let Some(argument) = argument {
+            self.create(argument);
+        }
+    }
+
+    fn create(&mut self, mut written: Node<'a>) {
+        while matches!(written.kind(), "pointer_type" | "generic_type") {
+            let inner = written
+                .child_by_field_name("type")
+                .or_else(|| written.named_child(0));
+            let Some(inner) = inner else {
+                return;
+            };
+            written = inner;
+        }
+        self.created_types.insert(written.id());
+    }
+
+    fn scope_end_in_function(&self) -> Option<usize> {
         let scope = self.open.iter().rev().find(|open| {
             matches!(
                 open.kind,
@@ -458,32 +801,59 @@ impl<'a> References<'a> {
     }
 
     fn bind(&mut self, name: Node<'a>, from: usize, to: Option<usize>) {
-        let Some(to) = to else {
-            return;
-        };
         if name.kind() != "identifier" {
             return;
         }
         self.definitions.insert(name.id());
-        if let Some(name) = self.text.get(name.byte_range()) {
+        if let Some(to) = to
+            && let Some(name) = self.text.get(name.byte_range())
+        {
             self.locals.entry(name).or_default().push((from, to));
         }
     }
 
     fn refer(&mut self, name: &'a str) {
-        if self.names.insert(name) {
+        if name != "_" && self.names.insert(name) {
             self.declaration
                 .references
-                .push(Reference::Name(name.into()));
+                .push(Reference::Unqualified(name.into()));
         }
     }
 
-    fn member(&mut self, target: Target, name: Node<'_>, at: Node<'_>) {
+    /// Whether the selector stands where Go allows a field and not a method value.
+    fn is_read_as_field(&self, cursor: &TreeCursor<'a>) -> bool {
+        let mut open = self.open.iter().rev();
+        let Some(parent) = open.next() else {
+            return false;
+        };
+        match parent.kind {
+            "selector_expression" | "index_expression" | "slice_expression" => {
+                cursor.field_name() == Some("operand")
+            }
+            "unary_expression" | "binary_expression" | "inc_statement" | "dec_statement" => true,
+            "expression_list" => {
+                parent.field == Some("left")
+                    && open
+                        .next()
+                        .is_some_and(|statement| statement.kind == "assignment_statement")
+            }
+            _ => false,
+        }
+    }
+
+    fn select(&mut self, name: &'a str) {
+        if self.selected.insert(name) {
+            self.declaration.selected.push(name.into());
+        }
+    }
+
+    fn member(&mut self, target: Target, name: Node<'_>, at: Node<'_>, is_use: bool) {
         self.declaration.references.push(Reference::Member {
             target,
             name: text_of(name, self.text).into(),
             path: self.path.clone(),
             line: line_of(at),
+            is_use,
         });
     }
 
@@ -492,9 +862,16 @@ impl<'a> References<'a> {
         match method {
             "ListenAndServe" | "ListenAndServeTLS" => calls.serve = true,
             "Serve" | "ServeTLS" => calls.serve |= self.imports.net,
-            "Run" | "RunTLS" => calls.run = true,
-            "Start" | "StartTLS" | "StartAutoTLS" | "StartServer" => calls.start = true,
-            "Listen" | "ListenTLS" => calls.listen = true,
+            "Run" | "RunTLS" | "RunUnix" | "RunListener" | "RunFd" | "RunQUIC" => calls.run = true,
+            "Start" | "StartTLS" | "StartAutoTLS" | "StartServer" | "StartH2CServer" => {
+                calls.start = true;
+            }
+            "Listen"
+            | "ListenTLS"
+            | "ListenTLSWithCertificate"
+            | "ListenMutualTLS"
+            | "ListenMutualTLSWithCertificate"
+            | "Listener" => calls.listen = true,
             _ => {}
         }
     }

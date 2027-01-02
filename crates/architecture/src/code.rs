@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use crate::libraries::Library;
 use crate::model::{
@@ -22,14 +23,14 @@ pub(crate) struct Program {
 
 /// What a program uses, by identifier, with the lines that refer to it.
 #[derive(Default)]
-pub(crate) struct Uses(BTreeMap<&'static str, (&'static Library, BTreeSet<Location>)>);
+pub(crate) struct Uses(BTreeMap<String, (Rc<Library>, BTreeSet<Location>)>);
 
 impl Uses {
-    pub(crate) fn add(&mut self, library: &'static Library, path: &Path, line: usize) {
+    pub(crate) fn add(&mut self, library: &Rc<Library>, path: &Path, line: usize) {
         let (_, locations) = self
             .0
-            .entry(library.id)
-            .or_insert_with(|| (library, BTreeSet::new()));
+            .entry(library.used_id.to_string())
+            .or_insert_with(|| (library.clone(), BTreeSet::new()));
         locations.insert(Location {
             path: path.to_path_buf(),
             line,
@@ -62,12 +63,12 @@ pub(crate) fn diagram(programs: Vec<Program>) -> Option<Diagram> {
             root: Some(program.module.clone()),
             location: program.location.clone(),
         });
-        for (&identifier, (library, locations)) in &program.uses.0 {
+        for (identifier, (library, locations)) in &program.uses.0 {
             let Some(first) = locations.first() else {
                 continue;
             };
             let (_, location) = used
-                .entry(identifier)
+                .entry(identifier.as_str())
                 .or_insert_with(|| (library, first.clone()));
             if first < location {
                 *location = first.clone();

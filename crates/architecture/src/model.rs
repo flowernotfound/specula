@@ -77,8 +77,8 @@ pub struct Component {
     pub detail: Detail,
     /// The directory in which Terraform runs, empty for the repository root. For a task definition
     /// that is analyzed with no Terraform root, the directory of its ID. For a resource of a
-    /// template, the directory of the template. For a program, the directory of its module. `None`
-    /// for what programs use.
+    /// template, the directory of the template. For a program, the directory of its module, empty
+    /// when no `go.mod` is at or above it. `None` for what programs use.
     pub root: Option<PathBuf>,
     /// For a program, its `func main`. For what programs use, the first line that refers to it.
     pub location: Location,
@@ -105,7 +105,6 @@ pub enum Language {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     LambdaFunction,
-    /// Listens for HTTP or gRPC.
     Server,
     Program,
 }

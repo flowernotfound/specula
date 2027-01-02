@@ -15,7 +15,6 @@ pub(crate) struct Node {
     pub(crate) id: ComponentId,
     pub(crate) name: String,
     pub(crate) detail: String,
-    /// Not in the directory that the diagram shows, or in none.
     pub(crate) outside: bool,
 }
 
@@ -67,8 +66,8 @@ pub(crate) fn directories(diagram: &Diagram) -> Vec<(PathBuf, usize)> {
 fn second_line(component: &Component, texts: &Texts) -> String {
     match component.detail {
         Detail::Service(service) => service.to_string(),
-        Detail::Program { language, role } => (texts.program)(language, role),
-        Detail::Used => (texts.kind)(component.kind).to_string(),
+        Detail::Program { language, role } => (texts.program_detail)(language, role),
+        Detail::Used => (texts.used_detail)(component.kind).to_string(),
     }
 }
 
