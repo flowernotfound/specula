@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use super::{analyze_files, components, dependencies};
-use crate::{Kind, Location, Problem, is_source};
+use crate::{Detail, Kind, Location, Problem, is_source};
 
 fn location(path: &str, line: usize) -> Location {
     Location {
@@ -96,8 +96,8 @@ fn a_component_points_at_the_task_definition() {
 
     // Assert: The component is a container of Amazon ECS whose root is the directory.
     assert_eq!(component.kind, Kind::Container);
-    assert_eq!(component.root, PathBuf::from("api"));
-    assert_eq!(component.service, "Amazon ECS");
+    assert_eq!(component.root, Some(PathBuf::from("api")));
+    assert_eq!(component.detail, Detail::Service("Amazon ECS"));
 }
 
 // Summary: The name is the service, the family or the directory, without templates.

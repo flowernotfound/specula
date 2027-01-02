@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
+pub use architecture::Scope;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     App, AppContext as _, Bounds, Context, DispatchPhase, Entity, FocusHandle, InteractiveElement,
@@ -24,6 +25,7 @@ use gpui::{
 };
 use ui::assets::{Icon, icon};
 use ui::context_menu::{ContextMenu, ContextMenuEvent, MenuEntry};
+use ui::settings::{Language, language};
 use ui::theme::Theme;
 use ui::tooltip::TextTooltip;
 
@@ -71,11 +73,11 @@ pub fn bind_keys(cx: &mut App) {
 /// Which diagram and which part of it a view shows.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Selection {
-    /// `None` shows the diagram with the most components. The diagram whose path names no
-    /// environment is the empty string.
-    pub environment: Option<String>,
+    /// `None` shows the first diagram.
+    pub scope: Option<Scope>,
     /// The directory to show, relative to the folder and empty for the folder itself: where
-    /// Terraform runs, that of a template, or that of a task definition without a Terraform root.
+    /// Terraform runs, that of a template, that of a task definition without a Terraform root, or
+    /// that of the module of a program.
     /// What is directly connected to it is shown too. `None` shows every directory.
     pub directory: Option<PathBuf>,
 }
@@ -119,6 +121,7 @@ enum Stage {
 }
 
 struct Shown {
+    details_language: Language,
     graph: Rc<Graph>,
     arrangement: Rc<Arrangement>,
     truncated: Rc<[bool]>,
@@ -160,8 +163,13 @@ fn directory_label(directory: &Path) -> String {
     }
 }
 
-fn environment_label(environment: Option<&str>, texts: &Texts) -> String {
-    environment.unwrap_or(texts.no_environment).to_string()
+fn scope_label(scope: &Scope, texts: &Texts) -> String {
+    match scope {
+        Scope::Code => texts.code.to_string(),
+        Scope::Environment(environment) => environment
+            .clone()
+            .unwrap_or_else(|| texts.no_environment.to_string()),
+    }
 }
 
 fn unreadable_list(paths: &[PathBuf], texts: &Texts) -> String {
@@ -220,7 +228,7 @@ impl ArchitectureView {
         };
         match loaded.analyzed.diagrams.get(loaded.diagram) {
             Some(diagram) => Selection {
-                environment: Some(diagram.environment.clone().unwrap_or_default()),
+                scope: Some(diagram.scope.clone()),
                 directory: loaded.directory.clone(),
             },
             None => self.wanted.clone(),
@@ -256,13 +264,13 @@ impl ArchitectureView {
     }
 
     fn show_analyzed(&mut self, analyzed: Analyzed) {
-        let found = self.wanted.environment.as_deref().and_then(|wanted| {
+        let found = self.wanted.scope.as_ref().and_then(|wanted| {
             analyzed
                 .diagrams
                 .iter()
-                .position(|diagram| diagram.environment.as_deref().unwrap_or_default() == wanted)
+                .position(|diagram| &diagram.scope == wanted)
         });
-        let gone = self.wanted.environment.is_some() && found.is_none();
+        let gone = self.wanted.scope.is_some() && found.is_none();
         let diagram = found.unwrap_or(0);
         let directory = self.wanted.directory.clone().filter(|wanted| {
             !gone
@@ -270,7 +278,7 @@ impl ArchitectureView {
                     diagram
                         .components
                         .iter()
-                        .any(|component| &component.root == wanted)
+                        .any(|component| component.root.as_ref() == Some(wanted))
                 })
         });
         self.state = State::Loaded(Box::new(Loaded {
@@ -285,13 +293,18 @@ impl ArchitectureView {
         let State::Loaded(loaded) = &mut self.state else {
             return;
         };
+        let language = language(cx);
+        if matches!(&loaded.stage, Stage::Shown(shown) if shown.details_language != language) {
+            loaded.stage = Stage::Unarranged;
+        }
         if !matches!(loaded.stage, Stage::Unarranged) {
             return;
         }
         let Some(diagram) = loaded.analyzed.diagrams.get(loaded.diagram) else {
             return;
         };
-        let graph = graph::build(diagram, loaded.directory.as_deref());
+        let texts = texts::texts_for(language);
+        let graph = graph::build(diagram, loaded.directory.as_deref(), texts);
         let (sizes, truncated): (Vec<Size>, Vec<bool>) = graph
             .nodes
             .iter()
@@ -315,6 +328,7 @@ impl ArchitectureView {
                 };
                 loaded.stage = match arrangement {
                     Ok(Ok(arrangement)) => Stage::Shown(Box::new(Shown {
+                        details_language: language,
                         graph: Rc::new(graph),
                         arrangement: Rc::new(arrangement),
                         truncated: truncated.into(),
@@ -539,7 +553,7 @@ impl ArchitectureView {
             .iter()
             .enumerate()
             .map(|(index, diagram)| MenuEntry::Named {
-                label: environment_label(diagram.environment.as_deref(), texts).into(),
+                label: scope_label(&diagram.scope, texts).into(),
                 value: Choice::Environment(index),
             })
             .collect();
@@ -666,7 +680,7 @@ impl ArchitectureView {
         let diagrams = &loaded.analyzed.diagrams;
         let diagram = diagrams.get(loaded.diagram);
         let environment = diagram.filter(|_| diagrams.len() > 1).map(|diagram| {
-            let label = environment_label(diagram.environment.as_deref(), texts);
+            let label = scope_label(&diagram.scope, texts);
             let placed = self.environment_button.clone();
             Self::picker("architecture-environment", label, placed, theme)
                 .on_click(cx.listener(|this, _, window, cx| this.open_environments(window, cx)))

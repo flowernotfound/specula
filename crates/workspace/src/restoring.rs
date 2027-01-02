@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use architecture_view::Selection;
+use architecture_view::{Scope, Selection};
 use file_view::SavedPosition;
 use gpui::{
     App, Bounds, Context, DisplayId, Pixels, PlatformDisplay, Window, WindowBounds, WindowOptions,
@@ -22,6 +22,20 @@ use crate::{DIVIDER_PX, Workspace, terminal_area};
 
 const SUM_TOLERANCE: f32 = 1e-4;
 const MIN_SHARE: f32 = 0.01;
+
+fn saved_scope(scope: Scope) -> restore::Scope {
+    match scope {
+        Scope::Code => restore::Scope::Code,
+        Scope::Environment(environment) => restore::Scope::Environment(environment),
+    }
+}
+
+fn shown_scope(scope: restore::Scope) -> Scope {
+    match scope {
+        restore::Scope::Code => Scope::Code,
+        restore::Scope::Environment(environment) => Scope::Environment(environment),
+    }
+}
 
 /// What a restored window holds, before any terminal is started.
 pub(super) struct Plan {
@@ -225,13 +239,10 @@ fn planned_tab(tab: restore::Tab, folder: Option<&Path>) -> Option<TabPlan> {
         restore::Tab::Terminal { cwd } => TabPlan::Terminal { cwd },
         restore::Tab::File(file) => TabPlan::File(file),
         restore::Tab::SidePreview { path } => TabPlan::SidePreview { path },
-        restore::Tab::Architecture {
-            environment,
-            directory,
-        } => TabPlan::Architecture {
+        restore::Tab::Architecture { scope, directory } => TabPlan::Architecture {
             folder: folder?.to_path_buf(),
             selection: Selection {
-                environment,
+                scope: scope.map(shown_scope),
                 directory,
             },
         },
@@ -468,7 +479,7 @@ impl Workspace {
             TabContent::Architecture(view) => {
                 let selection = view.read(cx).selection();
                 Some(restore::Tab::Architecture {
-                    environment: selection.environment,
+                    scope: selection.scope.map(saved_scope),
                     directory: selection.directory,
                 })
             }
@@ -623,13 +634,35 @@ mod tests {
         assert_eq!(plan.focused, plan.leaves[1].id);
     }
 
+    // Summary: The code, the unnamed environment and a named one are each saved as themselves.
+    #[test]
+    fn each_scope_is_saved_as_itself() {
+        let dev = || Some("dev".to_string());
+        for (scope, expected) in [
+            (Scope::Code, restore::Scope::Code),
+            (Scope::Environment(None), restore::Scope::Environment(None)),
+            (
+                Scope::Environment(dev()),
+                restore::Scope::Environment(dev()),
+            ),
+        ] {
+            // Act: Save the scope and read it back.
+            let saved = saved_scope(scope.clone());
+            let found = shown_scope(saved.clone());
+
+            // Assert: It is saved as its own kind, and read as the same scope.
+            assert_eq!(saved, expected);
+            assert_eq!(found, scope);
+        }
+    }
+
     // Summary: The diagram is planned in a window with a folder and left out of a window without,
     // which starts one terminal when nothing else stays and keeps its selected tab otherwise.
     #[test]
     fn plan_keeps_the_diagram_only_in_a_window_with_a_folder() {
         // Arrange: A pane with only a diagram, in a window with and without a folder.
         let diagram = restore::Tab::Architecture {
-            environment: Some("dev".to_string()),
+            scope: Some(restore::Scope::Environment(Some("dev".to_string()))),
             directory: Some("infra".into()),
         };
         let mut saved = window(tabs(vec![diagram], 0), 0);
@@ -645,7 +678,7 @@ mod tests {
             vec![TabPlan::Architecture {
                 folder: "/proj".into(),
                 selection: Selection {
-                    environment: Some("dev".to_string()),
+                    scope: Some(Scope::Environment(Some("dev".to_string()))),
                     directory: Some("infra".into()),
                 },
             }]
@@ -656,7 +689,7 @@ mod tests {
         // Act: Plan a window without a folder whose selected tab follows the diagram.
         let terminal = |cwd: &str| restore::Tab::Terminal { cwd: cwd.into() };
         let diagram = restore::Tab::Architecture {
-            environment: None,
+            scope: None,
             directory: None,
         };
         let saved = window(tabs(vec![diagram, terminal("/a"), terminal("/b")], 1), 0);

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use crate::document::{self, Node, Value};
 use crate::generated::{Lines, MAX_WRITTEN_DEPTH, is_identifier, quoted};
-use crate::model::{Component, ComponentId, Kind, Location, Problem, SourceFile};
+use crate::model::{Component, ComponentId, Detail, Kind, Location, Problem, SourceFile};
 use crate::resolve::{PARAMETER_PATH, Segment};
 use crate::root;
 use crate::source::File;
@@ -43,8 +43,8 @@ impl Definition {
             id: self.id.clone(),
             name: self.name.clone(),
             kind: KIND,
-            service: SERVICE,
-            root: root.to_path_buf(),
+            detail: Detail::Service(SERVICE),
+            root: Some(root.to_path_buf()),
             location: self.location.clone(),
         }
     }

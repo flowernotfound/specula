@@ -16,7 +16,7 @@ use hcl_edit::structure::Body;
 use crate::catalog::{self, Class, ModuleClass};
 use crate::ecs;
 use crate::eval::Budget;
-use crate::model::{Component, ComponentId, Dependency, Evidence, Kind, Location, Rule};
+use crate::model::{Component, ComponentId, Dependency, Detail, Evidence, Kind, Location, Rule};
 use crate::resolve::{
     self, MAX_SITES, Resolver, Scope, Segment, Step, Term, each_attribute, object_key,
 };
@@ -300,8 +300,8 @@ impl<'t, 'a> Graph<'t, 'a> {
                 id: ComponentId::new(root, &format!("{}/{id}", template.file_name)),
                 name: name.to_string(),
                 kind,
-                service,
-                root: root.to_path_buf(),
+                detail: Detail::Service(service),
+                root: Some(root.to_path_buf()),
                 location: file.location(block.span()),
             });
         }
@@ -331,8 +331,8 @@ impl<'t, 'a> Graph<'t, 'a> {
             id: ComponentId::new(root, &address),
             name: name.to_string(),
             kind,
-            service,
-            root: root.to_path_buf(),
+            detail: Detail::Service(service),
+            root: Some(root.to_path_buf()),
             location: file.location(block.span()),
         })
     }

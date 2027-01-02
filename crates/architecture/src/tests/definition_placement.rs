@@ -13,7 +13,7 @@ fn diagrams(files: &[(&str, &str)]) -> Diagrams {
                 .map(|component| component.id.to_string())
                 .collect();
             (
-                diagram.environment.clone(),
+                crate::environment_of(diagram).map(String::from),
                 ids,
                 diagram_dependencies(diagram),
             )
@@ -75,7 +75,7 @@ fn the_root_with_most_addresses_is_chosen() {
         .iter()
         .flat_map(|diagram| &diagram.components)
         .filter(|component| component.id.as_str() == "ecs:task-def-stg.json")
-        .map(|component| component.root.display().to_string())
+        .map(|component| component.root.as_ref().unwrap().display().to_string())
         .collect();
     assert_eq!(roots, ["b/stg"]);
 }
@@ -307,7 +307,7 @@ fn a_definition_that_no_root_has_stands_alone() {
         .diagrams
         .iter()
         .flat_map(|diagram| &diagram.components)
-        .map(|component| component.root.display().to_string())
+        .map(|component| component.root.as_ref().unwrap().display().to_string())
         .collect();
     assert_eq!(roots, ["", "job", "ecs/qa"]);
 }

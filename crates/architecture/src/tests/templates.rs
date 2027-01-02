@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::{analyze_files, components, dependencies};
 use crate::{Architecture, Location, Problem, is_source};
@@ -971,7 +971,7 @@ fn a_component_is_named_by_its_logical_id() {
     // Assert: The name, the root and the line are those of the logical ID.
     let component = &result.diagrams[0].components[1];
     assert_eq!(component.name, "Worker");
-    assert_eq!(component.root, Path::new("app"));
+    assert_eq!(component.root, Some(PathBuf::from("app")));
     assert_eq!(component.location.line, 2);
 }
 
