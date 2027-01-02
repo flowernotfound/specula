@@ -1,0 +1,459 @@
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+
+use gpui::{
+    Bounds, Entity, Modifiers, MouseButton, PinchEvent, Pixels, RenderImage, ScrollDelta,
+    ScrollEvent, TestAppContext, VisualTestContext, point, px, size,
+};
+use tempfile::TempDir;
+use ui::test_support::{assert_eventually_in, draw, is_drawn};
+
+use super::*;
+use crate::test_support::png;
+
+const WIDTH: f32 = 800.0;
+const HEIGHT: f32 = 628.0;
+
+fn file(name: &str, bytes: &[u8]) -> (TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(name);
+    fs::write(&path, bytes).unwrap();
+    (dir, path)
+}
+
+fn show(
+    cx: &mut TestAppContext,
+    make: impl FnOnce(&mut Context<ImageView>) -> ImageView + 'static,
+) -> (Entity<ImageView>, &mut VisualTestContext) {
+    cx.update(|cx| {
+        ui::test_support::install_defaults(cx);
+        bind_keys(cx);
+    });
+    let window = cx.open_window(size(px(WIDTH), px(HEIGHT)), |_, cx| make(cx));
+    let view = window.root(cx).unwrap();
+    let cx = VisualTestContext::from_window(*window, cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let handle = view.read(cx).focus_handle().clone();
+        window.focus(&handle, cx);
+        window.activate_window();
+    });
+    (view, cx)
+}
+
+fn open<'a>(
+    cx: &'a mut TestAppContext,
+    path: &Path,
+) -> (Entity<ImageView>, &'a mut VisualTestContext) {
+    let path = path.to_path_buf();
+    let (view, cx) = show(cx, move |cx| ImageView::new(path, cx));
+    assert_eventually_in(&view, cx, "the image was not loaded", |view| {
+        !view.is_loading()
+    });
+    draw(cx);
+    (view, cx)
+}
+
+fn bounds(cx: &mut VisualTestContext, selector: &'static str) -> Bounds<Pixels> {
+    cx.debug_bounds(selector).expect(selector)
+}
+
+fn zoom(view: &Entity<ImageView>, cx: &mut VisualTestContext) -> f32 {
+    view.read_with(cx, |view, _| view.zoom()).expect("a zoom")
+}
+
+fn image_of(view: &Entity<ImageView>, cx: &mut VisualTestContext) -> Arc<RenderImage> {
+    view.read_with(cx, |view, _| view.loaded_image())
+        .expect("an image")
+}
+
+fn width_of(view: &Entity<ImageView>, cx: &mut VisualTestContext) -> Option<i32> {
+    view.read_with(cx, |view, _| {
+        view.loaded_image().map(|image| image.size(0).width.0)
+    })
+}
+
+fn in_atlas(cx: &mut VisualTestContext, image: &RenderImage) -> bool {
+    cx.update(|window, _| window.has_image_frame_atlas_entry(image.id, 0))
+}
+
+fn keys(cx: &mut VisualTestContext, keystroke: &str, times: usize) {
+    for _ in 0..times {
+        cx.simulate_keystrokes(keystroke);
+    }
+    draw(cx);
+}
+
+/// The image pixel drawn at `position`.
+fn pixel_at(
+    view: &Entity<ImageView>,
+    cx: &mut VisualTestContext,
+    position: Point<Pixels>,
+) -> (f32, f32) {
+    let relative = position - bounds(cx, "image-view-picture").origin;
+    let zoom = zoom(view, cx);
+    (f32::from(relative.x) / zoom, f32::from(relative.y) / zoom)
+}
+
+fn assert_close(actual: (f32, f32), expected: (f32, f32)) {
+    assert!(
+        (actual.0 - expected.0).abs() < 1.0 && (actual.1 - expected.1).abs() < 1.0,
+        "{actual:?} is not {expected:?}"
+    );
+}
+
+// Summary: The listed extensions in any case are images, and other names, SVG included, are not.
+#[test]
+fn images_are_judged_by_the_extension() {
+    let cases = [
+        ("a.png", true),
+        ("a.jpg", true),
+        ("a.jpeg", true),
+        ("a.gif", true),
+        ("a.webp", true),
+        ("a.bmp", true),
+        ("a.tif", true),
+        ("a.tiff", true),
+        ("a.ico", true),
+        ("a.PNG", true),
+        ("photo.JpEg", true),
+        ("a.svg", false),
+        ("a.txt", false),
+        ("a.pdf", false),
+        ("png", false),
+        (".png", false),
+        ("a", false),
+        ("a.png.txt", false),
+    ];
+    for (name, expected) in cases {
+        // Act & Assert: The judgment is that of the case.
+        assert_eq!(is_image(Path::new(name)), expected, "{name}");
+    }
+}
+
+// Summary: A small image is drawn at its own size and a large one is shrunk to fit, both in the
+// middle of the area.
+#[gpui::test]
+fn the_first_view_is_centered_and_never_enlarged(cx: &mut TestAppContext) {
+    // Arrange: A small image and a large one, with an area of 800 by 600.
+    let (_small_dir, small) = file("small.png", &png(40, 20));
+    let (_large_dir, large) = file("large.png", &png(1600, 400));
+    let cases = [
+        (small, 1.0, 380.0, 290.0, 40.0, 20.0),
+        (large, 0.5, 0.0, 200.0, 800.0, 200.0),
+    ];
+    for (path, expected, x, y, width, height) in cases {
+        // Act: Open the image.
+        let (view, cx) = open(cx, &path);
+
+        // Assert: The zoom and the drawn rectangle are those of the case.
+        assert_eq!(
+            bounds(cx, "image-view-area").size,
+            size(px(800.0), px(600.0))
+        );
+        assert_eq!(zoom(&view, cx), expected);
+        assert_eq!(
+            bounds(cx, "image-view-picture"),
+            Bounds::new(point(px(x), px(y)), size(px(width), px(height)))
+        );
+    }
+}
+
+// Summary: The keys zoom in and out within 10% and 2000%, and reset to the zoom of the first view.
+#[gpui::test]
+fn keys_zoom_within_the_range_and_reset(cx: &mut TestAppContext) {
+    // Arrange: Open an image that is shrunk to half.
+    let (_dir, path) = file("a.png", &png(1600, 400));
+    let (view, cx) = open(cx, &path);
+
+    // Act: Zoom in once.
+    keys(cx, "cmd-=", 1);
+
+    // Assert: The zoom grew.
+    assert!((zoom(&view, cx) - 0.6).abs() < 1e-4);
+
+    // Act: Zoom out once.
+    keys(cx, "cmd--", 1);
+
+    // Assert: The zoom shrank back.
+    assert!((zoom(&view, cx) - 0.5).abs() < 1e-4);
+
+    // Act: Zoom in far past the end.
+    keys(cx, "cmd-=", 40);
+
+    // Assert: It stops at 2000%.
+    assert_eq!(zoom(&view, cx), 20.0);
+
+    // Act: Zoom out far past the end.
+    keys(cx, "cmd--", 60);
+
+    // Assert: It stops at 10%.
+    assert_eq!(zoom(&view, cx), 0.1);
+
+    // Act: Reset.
+    keys(cx, "cmd-0", 1);
+
+    // Assert: The zoom is the first one, not 100%.
+    assert_eq!(zoom(&view, cx), 0.5);
+}
+
+// Summary: Pinching and scrolling with the command key keep the pixel under the pointer.
+#[gpui::test]
+fn pinch_and_command_scroll_keep_the_pointed_pixel(cx: &mut TestAppContext) {
+    // Arrange: Open an image that fills the area exactly, and point away from the center.
+    let (_dir, path) = file("a.png", &png(800, 600));
+    let (view, cx) = open(cx, &path);
+    let pointer = point(px(200.0), px(150.0));
+    cx.simulate_mouse_move(pointer, None, Modifiers::default());
+
+    // Act: Pinch to twice the size.
+    cx.simulate_event(PinchEvent {
+        position: pointer,
+        delta: 1.0,
+        ..Default::default()
+    });
+    draw(cx);
+
+    // Assert: The same pixel is under the pointer.
+    assert_eq!(zoom(&view, cx), 2.0);
+    assert_close(pixel_at(&view, cx, pointer), (200.0, 150.0));
+
+    // Act: Scroll up by one doubling with the command key.
+    cx.simulate_event(ScrollEvent {
+        position: pointer,
+        delta: ScrollDelta::Pixels(point(px(0.0), px(200.0))),
+        modifiers: Modifiers::command(),
+        ..Default::default()
+    });
+    draw(cx);
+
+    // Assert: The same pixel is still under the pointer.
+    assert_eq!(zoom(&view, cx), 4.0);
+    assert_close(pixel_at(&view, cx, pointer), (200.0, 150.0));
+}
+
+// Summary: Scrolling and dragging move an image larger than the area, and stop at its edges.
+#[gpui::test]
+fn scroll_and_drag_pan_up_to_the_edges(cx: &mut TestAppContext) {
+    // Arrange: Open an image that fills the area and enlarge it to 1600 by 1200 about the center.
+    let (_dir, path) = file("a.png", &png(800, 600));
+    let (view, cx) = open(cx, &path);
+    let pointer = point(px(400.0), px(300.0));
+    cx.simulate_mouse_move(pointer, None, Modifiers::default());
+    cx.simulate_event(PinchEvent {
+        position: pointer,
+        delta: 1.0,
+        ..Default::default()
+    });
+    draw(cx);
+    assert_eq!(zoom(&view, cx), 2.0);
+    let origin = |cx: &mut VisualTestContext| bounds(cx, "image-view-picture").origin;
+    assert_eq!(origin(cx), point(px(-400.0), px(-300.0)));
+
+    // Act: Scroll.
+    cx.simulate_event(ScrollEvent {
+        position: pointer,
+        delta: ScrollDelta::Pixels(point(px(-30.0), px(-20.0))),
+        ..Default::default()
+    });
+    draw(cx);
+
+    // Assert: The image moved by as much.
+    assert_eq!(origin(cx), point(px(-430.0), px(-320.0)));
+
+    // Act: Drag.
+    cx.simulate_mouse_down(pointer, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(
+        pointer + point(px(50.0), px(40.0)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    cx.simulate_mouse_up(pointer, MouseButton::Left, Modifiers::default());
+    draw(cx);
+
+    // Assert: The image followed the pointer.
+    assert_eq!(origin(cx), point(px(-380.0), px(-280.0)));
+
+    // Act: Scroll far past the end.
+    cx.simulate_event(ScrollEvent {
+        position: pointer,
+        delta: ScrollDelta::Pixels(point(px(-9000.0), px(-9000.0))),
+        ..Default::default()
+    });
+    draw(cx);
+
+    // Assert: The far corner of the image stays at the corner of the area.
+    assert_eq!(origin(cx), point(px(-800.0), px(-600.0)));
+}
+
+// Summary: Reloading a rewritten file draws the new image and releases the old one.
+#[gpui::test]
+fn reload_draws_the_new_image_and_releases_the_old(cx: &mut TestAppContext) {
+    // Arrange: Open an image, and keep it so that only an explicit release removes it.
+    let (_dir, path) = file("a.png", &png(40, 20));
+    let (view, cx) = open(cx, &path);
+    let old = image_of(&view, cx);
+    assert!(in_atlas(cx, &old));
+
+    // Act: Rewrite the file and reload.
+    fs::write(&path, png(60, 30)).unwrap();
+    view.update(cx, |view, cx| view.reload(cx));
+    assert_eventually_in(&view, cx, "the new image was not loaded", |view| {
+        view.loaded_image()
+            .is_some_and(|image| image.size(0).width.0 == 60)
+    });
+    draw(cx);
+
+    // Assert: The new image is drawn at its size and the old one left the atlas.
+    let new = image_of(&view, cx);
+    assert!(in_atlas(cx, &new));
+    assert!(!in_atlas(cx, &old));
+    assert_eq!(
+        bounds(cx, "image-view-picture").size,
+        size(px(60.0), px(30.0))
+    );
+}
+
+// Summary: The zoom survives a reload of the same size, and starts over for another size.
+#[gpui::test]
+fn reload_keeps_the_zoom_only_for_the_same_size(cx: &mut TestAppContext) {
+    // Arrange: Open an image and zoom in.
+    let (_dir, path) = file("a.png", &png(40, 20));
+    let (view, cx) = open(cx, &path);
+    keys(cx, "cmd-=", 1);
+    let zoomed = zoom(&view, cx);
+    let old = image_of(&view, cx);
+
+    // Act: Reload an image of the same size.
+    view.update(cx, |view, cx| view.reload(cx));
+    assert_eventually_in(&view, cx, "the image was not reloaded", |view| {
+        view.loaded_image().is_some_and(|image| image.id != old.id)
+    });
+    draw(cx);
+
+    // Assert: The zoom is kept.
+    assert_eq!(zoom(&view, cx), zoomed);
+
+    // Act: Rewrite the file with another size and reload.
+    fs::write(&path, png(60, 30)).unwrap();
+    view.update(cx, |view, cx| view.reload(cx));
+    assert_eventually_in(&view, cx, "the new image was not loaded", |view| {
+        view.loaded_image()
+            .is_some_and(|image| image.size(0).width.0 == 60)
+    });
+    draw(cx);
+
+    // Assert: The zoom is the first one.
+    assert_eq!(zoom(&view, cx), 1.0);
+}
+
+// Summary: When reloads overlap, the result of an earlier one that finishes late is not shown.
+#[gpui::test]
+fn only_the_latest_load_is_shown(cx: &mut TestAppContext) {
+    // Arrange: A loader whose loads finish when the test says.
+    let gates = Rc::new(RefCell::new(VecDeque::new()));
+    let loader: Loader = Rc::new({
+        let gates = gates.clone();
+        move |path, cx| {
+            let loading = load_file(path, cx);
+            let (gate, wait) = async_channel::bounded::<()>(1);
+            gates.borrow_mut().push_back(gate);
+            Box::pin(async move {
+                let loaded = loading.await;
+                wait.recv().await.ok();
+                loaded
+            })
+        }
+    });
+    let (_dir, first) = file("first.png", &png(40, 20));
+    let (_other_dir, second) = file("second.png", &png(60, 30));
+    let (view, cx) = show(cx, move |cx| ImageView::with_loader(first, loader, cx));
+    cx.run_until_parked();
+
+    // Act: Start a second load, finish it, then finish the first.
+    view.update(cx, |view, cx| view.set_path(second, cx));
+    cx.run_until_parked();
+    let earlier = gates.borrow_mut().pop_front().unwrap();
+    let later = gates.borrow_mut().pop_front().unwrap();
+    later.try_send(()).ok();
+    cx.run_until_parked();
+    earlier.try_send(()).ok();
+    cx.run_until_parked();
+
+    // Assert: The image of the second load stays.
+    assert_eq!(width_of(&view, cx), Some(60));
+}
+
+// Summary: A file that is not an image shows the failure and its reason, also when a reload finds
+// it so, and the next reload recovers.
+#[gpui::test]
+fn a_broken_file_shows_why_and_recovers(cx: &mut TestAppContext) {
+    // Arrange: A file with the extension of an image that holds text.
+    let (_dir, path) = file("a.png", b"not an image\n");
+
+    // Act: Open it.
+    let (view, cx) = open(cx, &path);
+
+    // Assert: The failure and a reason are drawn.
+    assert!(is_drawn(
+        cx,
+        "image-view-failed:Couldn't load the image".to_string()
+    ));
+    let reason = view.read_with(cx, |view, _| match &view.state {
+        State::Failed(reason) => reason.to_string(),
+        _ => String::new(),
+    });
+    assert!(!reason.is_empty());
+    assert!(is_drawn(cx, format!("image-view-error:{reason}")));
+
+    // Act: Write an image and reload.
+    fs::write(&path, png(40, 20)).unwrap();
+    view.update(cx, |view, cx| view.reload(cx));
+    assert_eventually_in(&view, cx, "the image was not loaded", |view| {
+        view.loaded_image().is_some()
+    });
+    draw(cx);
+    let old = image_of(&view, cx);
+
+    // Assert: The image is drawn.
+    assert!(in_atlas(cx, &old));
+
+    // Act: Cut the file short and reload.
+    fs::write(&path, &png(40, 20)[..20]).unwrap();
+    view.update(cx, |view, cx| view.reload(cx));
+    assert_eventually_in(&view, cx, "the failure was not shown", |view| {
+        view.loaded_image().is_none() && !view.is_loading()
+    });
+    draw(cx);
+
+    // Assert: The failure is shown and the old image left the atlas.
+    assert!(is_drawn(
+        cx,
+        "image-view-failed:Couldn't load the image".to_string()
+    ));
+    assert!(!in_atlas(cx, &old));
+}
+
+// Summary: The bar shows the size of the image in pixels and the current zoom.
+#[gpui::test]
+fn the_bar_shows_the_size_and_zoom(cx: &mut TestAppContext) {
+    // Arrange: An image that is shrunk to half.
+    let (_dir, path) = file("a.png", &png(1600, 400));
+
+    // Act: Open it.
+    let (_view, cx) = open(cx, &path);
+
+    // Assert: The bar has the width, the height and 50%.
+    assert!(is_drawn(cx, "image-view-size:1600 × 400".to_string()));
+    assert!(is_drawn(cx, "image-view-zoom:50%".to_string()));
+
+    // Act: Zoom in.
+    keys(cx, "cmd-=", 1);
+
+    // Assert: The bar has the new zoom.
+    assert!(is_drawn(cx, "image-view-zoom:60%".to_string()));
+}

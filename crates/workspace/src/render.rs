@@ -72,6 +72,7 @@ impl Workspace {
         match &tab.content {
             TabContent::Terminal(_) => Icon::Terminal,
             TabContent::File(file) => file_icon(file.read(cx).path()),
+            TabContent::Image(_) => Icon::Image,
             TabContent::SidePreview(side) => {
                 let source = self.locate_tab(side.source_tab);
                 source
@@ -291,6 +292,7 @@ impl Workspace {
                 Some(view) => div().size_full().child(view.clone()),
                 None => div().size_full().child(file.clone()),
             },
+            Some(TabContent::Image(image)) => div().size_full().child(image.clone()),
             Some(TabContent::SidePreview(side)) => div().size_full().child(side.view.clone()),
             Some(TabContent::Architecture(view)) => div().size_full().child(view.clone()),
             Some(TabContent::Failed(failure)) => {

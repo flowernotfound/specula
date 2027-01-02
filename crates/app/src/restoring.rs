@@ -1802,6 +1802,46 @@ mod tests {
         assert_eq!(layout(cx), vec![window(vec![terminal(&cwd)])]);
     }
 
+    // Summary: A saved image tab comes back as an image tab that zooms by its keys, and is saved
+    // again as a file tab.
+    #[gpui::test]
+    fn launch_restores_an_image_tab(cx: &mut TestAppContext) {
+        // Arrange: A saved preview tab of an image.
+        let fixture = setup_with_script(cx, ECHO_SCRIPT);
+        let (_dir, root) = folder("proj");
+        let path = root.join("a.png");
+        fs::write(&path, image_view::test_support::png(40, 20)).unwrap();
+        let windows = vec![Window {
+            folder: Some(root),
+            bounds: None,
+            root: pane(
+                vec![file(FileTab {
+                    preview: true,
+                    ..file_tab(&path)
+                })],
+                0,
+            ),
+            focused: 0,
+        }];
+        put(&fixture, windows.clone());
+
+        // Act: Launch.
+        launch(cx, None, true);
+        activate_first_window(cx);
+        wait_for_images(cx);
+
+        // Assert: An image tab is back, and the layout is as saved.
+        assert_eq!(image_views(cx).len(), 1);
+        assert_eq!(layout(cx), windows);
+
+        // Act: Zoom in with the key.
+        type_keys(cx, "cmd-=");
+
+        // Assert: The image is larger than its own size.
+        let view = image_views(cx).remove(0);
+        assert_eq!(cx.update(|cx| view.read(cx).zoom()), Some(1.2));
+    }
+
     // Summary: Diagram tabs count toward the limit of file tabs, not toward the limit of
     // terminals.
     #[test]
