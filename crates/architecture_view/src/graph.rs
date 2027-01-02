@@ -4,9 +4,10 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use architecture::{ComponentId, Diagram, Evidence, Rule};
+use architecture::{Component, ComponentId, Detail, Diagram, Evidence, Rule};
 
 use crate::directory_label;
+use crate::texts::Texts;
 
 const ID_SEPARATORS: [char; 3] = ['/', ':', '.'];
 
@@ -14,7 +15,7 @@ pub(crate) struct Node {
     pub(crate) id: ComponentId,
     pub(crate) name: String,
     pub(crate) detail: String,
-    /// Not in the directory that the diagram shows.
+    /// Not in the directory that the diagram shows, or in none.
     pub(crate) outside: bool,
 }
 
@@ -50,8 +51,12 @@ fn is_policy_or_name_only(evidence: &[Evidence]) -> bool {
 
 pub(crate) fn directories(diagram: &Diagram) -> Vec<(PathBuf, usize)> {
     let mut found: BTreeMap<&Path, usize> = BTreeMap::new();
-    for component in &diagram.components {
-        *found.entry(&component.root).or_default() += 1;
+    for root in diagram
+        .components
+        .iter()
+        .filter_map(|component| component.root.as_deref())
+    {
+        *found.entry(root).or_default() += 1;
     }
     found
         .into_iter()
@@ -59,11 +64,21 @@ pub(crate) fn directories(diagram: &Diagram) -> Vec<(PathBuf, usize)> {
         .collect()
 }
 
-pub(crate) fn build(diagram: &Diagram, directory: Option<&Path>) -> Graph {
+fn second_line(component: &Component, texts: &Texts) -> String {
+    match component.detail {
+        Detail::Service(service) => service.to_string(),
+        Detail::Program { language, role } => (texts.program)(language, role),
+        Detail::Used => (texts.kind)(component.kind).to_string(),
+    }
+}
+
+pub(crate) fn build(diagram: &Diagram, directory: Option<&Path>, texts: &Texts) -> Graph {
     let inside: HashSet<&ComponentId> = diagram
         .components
         .iter()
-        .filter(|component| directory.is_none_or(|directory| component.root == directory))
+        .filter(|component| {
+            directory.is_none_or(|directory| component.root.as_deref() == Some(directory))
+        })
         .map(|component| &component.id)
         .collect();
     let dependencies: Vec<_> = diagram
@@ -80,23 +95,31 @@ pub(crate) fn build(diagram: &Diagram, directory: Option<&Path>) -> Graph {
         .iter()
         .filter(|component| inside.contains(&component.id) || connected.contains(&component.id))
         .collect();
-    let outside: Vec<Option<&Path>> = components
+    let outside: Vec<bool> = components
         .iter()
-        .map(|component| (!inside.contains(&component.id)).then_some(component.root.as_path()))
+        .map(|component| !inside.contains(&component.id))
         .collect();
+    let lines: Vec<String> = components
+        .iter()
+        .map(|component| second_line(component, texts))
+        .collect();
+    let shown_directory = |index: usize| {
+        let root = components[index].root.as_deref();
+        root.filter(|_| outside[index])
+    };
 
     let mut same: BTreeMap<(&str, &str, Option<&Path>), Vec<usize>> = BTreeMap::new();
     for (index, component) in components.iter().enumerate() {
-        same.entry((&component.name, component.service, outside[index]))
+        same.entry((&component.name, &lines[index], shown_directory(index)))
             .or_default()
             .push(index);
     }
-    let mut details: Vec<String> = components
+    let mut details: Vec<String> = lines
         .iter()
-        .zip(&outside)
-        .map(|(component, outside)| match outside {
-            Some(root) => format!("{} · {}", component.service, directory_label(root)),
-            None => component.service.to_string(),
+        .enumerate()
+        .map(|(index, line)| match shown_directory(index) {
+            Some(root) => format!("{line} · {}", directory_label(root)),
+            None => line.clone(),
         })
         .collect();
     for members in same.values().filter(|members| members.len() > 1) {
@@ -134,7 +157,7 @@ pub(crate) fn build(diagram: &Diagram, directory: Option<&Path>) -> Graph {
             id: component.id.clone(),
             name: component.name.clone(),
             detail,
-            outside: outside.is_some(),
+            outside,
         })
         .collect();
     Graph { nodes, edges }
@@ -192,9 +215,11 @@ fn segments(id: &str) -> Vec<(usize, &str)> {
 #[cfg(test)]
 mod tests {
     use architecture::SourceFile;
+    use ui::settings::Language;
 
     use super::*;
     use crate::tests::depend;
+    use crate::texts::texts_for;
 
     fn analyze(files: &[(&str, &str)]) -> Vec<Diagram> {
         let files: Vec<SourceFile> = files
@@ -205,6 +230,10 @@ mod tests {
             })
             .collect();
         architecture::analyze(&files).diagrams
+    }
+
+    fn build(diagram: &Diagram, directory: Option<&Path>) -> Graph {
+        super::build(diagram, directory, texts_for(Language::En))
     }
 
     const FUNCTION_AND_TABLE: &str = r#"

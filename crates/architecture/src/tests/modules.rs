@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use super::{analyze_files, components, dependencies};
-use crate::{Kind, Location};
+use crate::{Detail, Kind, Location};
 
 const WORKER: &str = r#"resource "aws_lambda_function" "this" {}
 resource "aws_sqs_queue" "jobs" {}
@@ -53,15 +53,15 @@ module "labels" {
         (
             first.name.as_str(),
             first.kind,
-            first.service,
+            first.detail,
             &first.root,
             &first.location
         ),
         (
             "invoices",
             Kind::Function,
-            "AWS Lambda",
-            &PathBuf::from("apps/store"),
+            Detail::Service("AWS Lambda"),
+            &Some(PathBuf::from("apps/store")),
             &Location {
                 path: PathBuf::from("modules/worker/main.tf"),
                 line: 1

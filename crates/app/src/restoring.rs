@@ -1743,7 +1743,7 @@ mod tests {
 
     fn diagram(environment: Option<&str>, directory: Option<&str>) -> Tab {
         Tab::Architecture {
-            environment: environment.map(str::to_owned),
+            scope: environment.map(|name| restore::Scope::Environment(Some(name.to_owned()))),
             directory: directory.map(PathBuf::from),
         }
     }

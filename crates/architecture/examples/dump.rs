@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use architecture::{Problem, SourceFile};
+use architecture::{Detail, Problem, Scope, SourceFile};
 
 fn main() {
     let Some(root) = std::env::args_os().nth(1).map(PathBuf::from) else {
@@ -33,16 +33,24 @@ fn main() {
     for diagram in &result.diagrams {
         println!(
             "diagram {}: {} components, {} dependencies",
-            diagram.environment.as_deref().unwrap_or("(none)"),
+            match &diagram.scope {
+                Scope::Code => "(code)",
+                Scope::Environment(environment) => environment.as_deref().unwrap_or("(none)"),
+            },
             diagram.components.len(),
             diagram.dependencies.len()
         );
         for component in &diagram.components {
+            let detail = match component.detail {
+                Detail::Service(service) => service.to_string(),
+                Detail::Program { language, role } => format!("{language:?} {role:?}"),
+                Detail::Used => "used".to_string(),
+            };
             println!(
                 "  component {} [{:?}, {}] {} ({}:{})",
                 component.id,
                 component.kind,
-                component.service,
+                detail,
                 component.name,
                 component.location.path.display(),
                 component.location.line

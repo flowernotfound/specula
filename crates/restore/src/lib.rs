@@ -108,13 +108,21 @@ pub enum Tab {
     },
     /// The architecture diagram of the folder of the window.
     Architecture {
-        /// The shown diagram. The diagram that names no environment is the empty string, and
-        /// `None` is the diagram with the most components.
-        environment: Option<String>,
+        /// The shown diagram. `None` is the first one.
+        scope: Option<Scope>,
         /// The shown directory, relative to the folder and empty for the folder itself. `None`
         /// is every directory.
         directory: Option<PathBuf>,
     },
+}
+
+/// A diagram of the architecture.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Scope {
+    Code,
+    /// `None` is the diagram that names no environment.
+    Environment(Option<String>),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -387,7 +395,7 @@ mod tests {
     // Summary: A diagram tab reads back equal, and the file has the expected shape.
     #[test]
     fn a_session_with_a_diagram_reads_back_equal() {
-        // Arrange: A pane with a diagram of an environment and directory, and one of the defaults.
+        // Arrange: A pane with diagrams of each kind of scope, and one of the defaults.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("session.json");
         let session = Session {
@@ -397,11 +405,19 @@ mod tests {
                 root: Node::Pane(Pane {
                     tabs: vec![
                         Tab::Architecture {
-                            environment: Some("dev".into()),
+                            scope: Some(Scope::Environment(Some("dev".into()))),
                             directory: Some("data".into()),
                         },
                         Tab::Architecture {
-                            environment: None,
+                            scope: Some(Scope::Environment(None)),
+                            directory: None,
+                        },
+                        Tab::Architecture {
+                            scope: Some(Scope::Code),
+                            directory: None,
+                        },
+                        Tab::Architecture {
+                            scope: None,
                             directory: None,
                         },
                     ],
@@ -415,15 +431,17 @@ mod tests {
         write(&path, &session).unwrap();
         let read_back = read(&path).unwrap();
 
-        // Assert: Both are equal, and the tabs have the expected keys.
+        // Assert: The sessions are equal, and the tabs have the expected keys.
         assert_eq!(read_back, session);
         let value: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(
             value["windows"][0]["root"]["pane"]["tabs"],
             serde_json::json!([
-                {"architecture": {"environment": "dev", "directory": "data"}},
-                {"architecture": {"environment": null, "directory": null}}
+                {"architecture": {"scope": {"environment": "dev"}, "directory": "data"}},
+                {"architecture": {"scope": {"environment": null}, "directory": null}},
+                {"architecture": {"scope": "code", "directory": null}},
+                {"architecture": {"scope": null, "directory": null}}
             ])
         );
     }

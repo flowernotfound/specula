@@ -13,7 +13,7 @@ fn diagrams(files: &[(&str, &str)]) -> Vec<(Option<String>, Vec<String>)> {
                 .iter()
                 .map(|component| component.id.to_string())
                 .collect();
-            (diagram.environment, ids)
+            (crate::environment_of(&diagram).map(String::from), ids)
         })
         .collect()
 }
@@ -46,7 +46,7 @@ fn environment_comes_from_the_path() {
 
         // Assert: The diagram has the environment of the case.
         assert_eq!(
-            result.diagrams[0].environment.as_deref(),
+            crate::environment_of(&result.diagrams[0]),
             expected,
             "{name}"
         );

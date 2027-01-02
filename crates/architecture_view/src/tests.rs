@@ -8,7 +8,9 @@ use gpui::{
     Entity, Modifiers, ScrollDelta, TestAppContext, TouchPhase, VisualTestContext, point, size,
 };
 use ui::settings::Language;
-use ui::test_support::{advance, assert_eventually, draw, install_defaults, project as tree};
+use ui::test_support::{
+    advance, assert_eventually, draw, install_defaults, project as tree, use_language,
+};
 
 use super::*;
 
@@ -406,7 +408,7 @@ fn a_directory_draws_its_neighbors(cx: &mut TestAppContext) {
     let api = "component:api:aws_sqs_queue.mail";
     let batch = "component:batch:aws_sqs_queue.mail";
     let selection = Selection {
-        environment: None,
+        scope: None,
         directory: Some(PathBuf::from("api")),
     };
 
@@ -1008,6 +1010,10 @@ fn view_reset(view: &Entity<ArchitectureView>, cx: &mut VisualTestContext) {
     draw(cx);
 }
 
+fn environment(name: &str) -> Option<Scope> {
+    Some(Scope::Environment(Some(name.to_string())))
+}
+
 fn environments() -> [(&'static str, &'static str); 3] {
     [
         ("api/prod/main.tf", SHOP),
@@ -1035,7 +1041,7 @@ fn the_pickers_switch_the_diagram(cx: &mut TestAppContext) {
     assert_eq!(
         view.read_with(cx, |view, _| view.selection()),
         Selection {
-            environment: Some("prod".to_string()),
+            scope: environment("prod"),
             directory: Some(PathBuf::from("batch/prod")),
         }
     );
@@ -1149,8 +1155,8 @@ fn unnamed_things_have_labels(cx: &mut TestAppContext) {
 // gone environment gives the first diagram with every directory.
 #[gpui::test]
 fn a_saved_selection_is_restored(cx: &mut TestAppContext) {
-    let selection = |environment: &str, directory: Option<&str>| Selection {
-        environment: Some(environment.to_string()),
+    let selection = |name: &str, directory: Option<&str>| Selection {
+        scope: environment(name),
         directory: directory.map(PathBuf::from),
     };
     let cases = [
@@ -1190,13 +1196,13 @@ fn a_saved_selection_is_restored(cx: &mut TestAppContext) {
     }
 }
 
-// Summary: The diagram whose path names no environment is saved as the empty string.
+// Summary: The diagram whose path names no environment is saved as its own.
 #[gpui::test]
 fn the_unnamed_environment_is_restored(cx: &mut TestAppContext) {
     // Arrange: A named environment with more components than the unnamed one.
     let (_dir, root) = tree(&[("app/prod/main.tf", SHOP), ("shared/main.tf", QUEUE)]);
     let saved = Selection {
-        environment: Some(String::new()),
+        scope: Some(Scope::Environment(None)),
         directory: None,
     };
 
@@ -1259,7 +1265,7 @@ fn a_folder_without_a_diagram_keeps_the_saved_selection(cx: &mut TestAppContext)
     let (_dir, root) = tree::<&str>(&[]);
     std::fs::write(root.join("latin.tf"), b"# caf\xe9\n").unwrap();
     let saved = Selection {
-        environment: Some("prod".to_string()),
+        scope: environment("prod"),
         directory: Some(PathBuf::from("api")),
     };
 
@@ -1269,4 +1275,204 @@ fn a_folder_without_a_diagram_keeps_the_saved_selection(cx: &mut TestAppContext)
     // Assert: The selection is the saved one.
     assert!(cx.debug_bounds("architecture-no-components").is_some());
     assert_eq!(view.read_with(cx, |view, _| view.selection()), saved);
+}
+
+/// A program in `api` and one in `batch`, each with its own module, beside Terraform whose `prod`
+/// has more components than the code.
+fn code_and_environments() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("api/go.mod", "module example.com/api\n"),
+        (
+            "api/main.go",
+            r#"package main
+
+import (
+	"net/http"
+
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+)
+
+func main() {
+	_ = s3.Options{}
+	http.ListenAndServe(":80", nil)
+}
+"#,
+        ),
+        ("batch/go.mod", "module example.com/batch\n"),
+        (
+            "batch/main.go",
+            r#"package main
+
+import (
+	"github.com/aws/aws-lambda-go/lambda"
+	"github.com/jackc/pgx/v5"
+)
+
+func main() {
+	pgx.Connect(nil, "")
+	lambda.Start(nil)
+}
+"#,
+        ),
+        ("batch/tool/main.go", "package main\n\nfunc main() {}\n"),
+        ("infra/prod/main.tf", SHOP),
+        (
+            "infra/prod/queues.tf",
+            r#"resource "aws_sqs_queue" "a" {}
+resource "aws_sqs_queue" "b" {}"#,
+        ),
+        ("shared/main.tf", QUEUE),
+    ]
+}
+
+fn details(
+    view: &Entity<ArchitectureView>,
+    cx: &mut VisualTestContext,
+) -> Vec<(String, String, bool)> {
+    view.read_with(cx, |view, _| {
+        let shown = view.shown().expect("shown");
+        shown
+            .graph
+            .nodes
+            .iter()
+            .map(|node| {
+                (
+                    node.id.as_str().to_string(),
+                    node.detail.clone(),
+                    node.outside,
+                )
+            })
+            .collect()
+    })
+}
+
+fn lines(expected: &[(&str, &str, bool)]) -> Vec<(String, String, bool)> {
+    expected
+        .iter()
+        .map(|&(id, detail, outside)| (id.to_string(), detail.to_string(), outside))
+        .collect()
+}
+
+// Summary: The code is shown first, and the code and each environment come back when the view is
+// opened with its selection.
+#[gpui::test]
+fn the_scope_is_chosen_and_restored(cx: &mut TestAppContext) {
+    // Arrange: The first view of code beside environments.
+    let (_dir, root) = tree(&code_and_environments());
+    let (view, cx) = open(cx, &root, Selection::default());
+    let programs_and_uses = ["api", "tool", "batch", "PostgreSQL", "S3"];
+
+    // Assert: The code is shown.
+    assert_eq!(names(&view, cx), programs_and_uses);
+    assert!(drawn(cx, "architecture-environment-label:Code".to_string()).is_some());
+    let code = view.read_with(cx, |view, _| view.selection());
+    assert_eq!(code.scope, Some(Scope::Code));
+
+    // Act: Choose `prod`.
+    click_on(cx, "architecture-environment");
+    click_on(cx, "architecture-environments-item:prod");
+    wait(&view, cx);
+
+    // Assert: Its components are shown.
+    assert_eq!(names(&view, cx).len(), 6);
+    let prod = view.read_with(cx, |view, _| view.selection());
+    assert_eq!(prod.scope, environment("prod"));
+
+    // Act: Choose the code again.
+    click_on(cx, "architecture-environment");
+    click_on(cx, "architecture-environments-item:Code");
+    wait(&view, cx);
+
+    // Assert: The code is shown.
+    assert_eq!(names(&view, cx), programs_and_uses);
+    assert_eq!(view.read_with(cx, |view, _| view.selection()), code);
+    cx.update(|window, _| window.remove_window());
+
+    let unnamed = Selection {
+        scope: Some(Scope::Environment(None)),
+        directory: None,
+    };
+    for (saved, count) in [(prod, 6), (unnamed, 1), (code, 5)] {
+        // Act: Open the view with the saved selection.
+        let (view, cx) = open(cx, &root, saved.clone());
+
+        // Assert: The diagram of the selection is shown.
+        assert_eq!(names(&view, cx).len(), count, "{saved:?}");
+        assert_eq!(view.read_with(cx, |view, _| view.selection()), saved);
+        cx.update(|window, _| window.remove_window());
+    }
+}
+
+// Summary: The directory list has only the directories of programs, and a chosen directory shows
+// what its programs use, as outside and without a directory.
+#[gpui::test]
+fn used_components_have_no_directory(cx: &mut TestAppContext) {
+    // Arrange: The code of two modules.
+    let (_dir, root) = tree(&code_and_environments());
+    let (view, cx) = open(cx, &root, Selection::default());
+
+    // Act: Open the directory picker.
+    click_on(cx, "architecture-directory");
+
+    // Assert: The two modules are listed, and nothing else.
+    let listed = view.read_with(cx, |view, _| {
+        let State::Loaded(loaded) = &view.state else {
+            panic!("loaded");
+        };
+        graph::directories(&loaded.analyzed.diagrams[loaded.diagram])
+    });
+    assert_eq!(
+        listed,
+        [(PathBuf::from("api"), 1), (PathBuf::from("batch"), 2)]
+    );
+
+    // Act: Choose `api`.
+    click_on(cx, "architecture-directories-item:api (1)");
+    wait(&view, cx);
+
+    // Assert: The program and what it uses are shown, the latter as outside.
+    assert_eq!(
+        details(&view, cx),
+        lines(&[
+            ("api:main", "Go · Server", false),
+            ("uses:s3", "Storage", true),
+        ])
+    );
+}
+
+// Summary: The second lines of programs and of what they use follow the language.
+#[gpui::test]
+fn second_lines_follow_the_language(cx: &mut TestAppContext) {
+    // Arrange: The code in English.
+    let (_dir, root) = tree(&code_and_environments());
+    let (view, cx) = open(cx, &root, Selection::default());
+
+    // Assert: The lines are in English.
+    assert_eq!(
+        details(&view, cx),
+        lines(&[
+            ("api:main", "Go · Server", false),
+            ("batch/tool:main", "Go · Program", false),
+            ("batch:main", "Go · Lambda function", false),
+            ("uses:postgresql", "Database", false),
+            ("uses:s3", "Storage", false),
+        ])
+    );
+
+    // Act: Switch to Japanese.
+    cx.update(|_, cx| use_language(cx, Language::Ja));
+    wait(&view, cx);
+
+    // Assert: The lines and the label of the code are in Japanese.
+    assert_eq!(
+        details(&view, cx),
+        lines(&[
+            ("api:main", "Go · サーバー", false),
+            ("batch/tool:main", "Go · プログラム", false),
+            ("batch:main", "Go · 関数（Lambda）", false),
+            ("uses:postgresql", "データベース", false),
+            ("uses:s3", "ストレージ", false),
+        ])
+    );
+    assert!(drawn(cx, "architecture-environment-label:コード".to_string()).is_some());
 }

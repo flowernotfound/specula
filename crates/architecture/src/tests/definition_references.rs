@@ -539,7 +539,7 @@ fn definitions_over_the_reference_limit_have_no_dependencies() {
         .iter()
         .flat_map(|diagram| &diagram.components)
         .filter(|component| component.id.as_str().ends_with("task-def.json"))
-        .map(|component| component.root.display().to_string())
+        .map(|component| component.root.as_ref().unwrap().display().to_string())
         .collect();
 
     // Assert: Each is a component.

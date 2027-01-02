@@ -1,12 +1,15 @@
-//! Analyzes Terraform (AWS) files, ECS task definition files and AWS SAM and CloudFormation
-//! templates into components and the dependencies between them.
+//! Analyzes Go code, Terraform (AWS) files, ECS task definition files and AWS SAM and
+//! CloudFormation templates into components and the dependencies between them.
 
 mod catalog;
 mod cloudformation;
+mod code;
 mod document;
 mod ecs;
 mod eval;
 mod generated;
+mod go;
+mod libraries;
 mod model;
 mod names;
 mod pattern;
@@ -28,8 +31,8 @@ use std::path::Path;
 use cloudformation::{Known, Target};
 use eval::{Budget, MAX_WORK_PER_ANALYSIS};
 pub use model::{
-    Architecture, Component, ComponentId, Dependency, Diagram, Evidence, Kind, Location, Problem,
-    Rule, SourceFile,
+    Architecture, Component, ComponentId, Dependency, Detail, Diagram, Evidence, Kind, Language,
+    Location, Problem, Role, Rule, Scope, SourceFile,
 };
 use tree::{Node, NodeSource, Tree};
 
@@ -38,10 +41,15 @@ const GENERATED_DIRECTORIES: [&str; 3] = [".terraform", ".aws-sam", "cdk.out"];
 /// Returns whether `analyze` reads the file at `path`, a path relative to the repository root:
 /// Terraform files, JSON and YAML files named like ECS definitions or ecspresso configurations,
 /// JSON and YAML files in a directory named like task definitions, `samconfig` files, and files
-/// named like templates or in a directory named like templates.
+/// named like templates or in a directory named like templates, `go.mod` files and Go files.
+/// Go test files are not sources, nor are Go files under `vendor`, `testdata` or a directory whose
+/// name starts with `.` or `_`.
 /// Files in the directories that Terraform, `sam build` and the CDK write are not sources.
 pub fn is_source(path: &Path) -> bool {
-    (source::is_terraform(path) || ecs::is_source(path) || cloudformation::is_source(path))
+    (source::is_terraform(path)
+        || ecs::is_source(path)
+        || cloudformation::is_source(path)
+        || go::is_source(path))
         && !path.components().any(|part| {
             GENERATED_DIRECTORIES
                 .iter()
@@ -161,7 +169,7 @@ fn analyze_limited(files: &[SourceFile<'_>], work: usize, written: usize) -> Arc
                 .dependencies
                 .sort_by(|a, b| (&a.from, &a.to).cmp(&(&b.from, &b.to)));
             Diagram {
-                environment,
+                scope: Scope::Environment(environment),
                 components: group.components,
                 dependencies: group.dependencies,
             }
@@ -171,11 +179,21 @@ fn analyze_limited(files: &[SourceFile<'_>], work: usize, written: usize) -> Arc
         b.components
             .len()
             .cmp(&a.components.len())
-            .then_with(|| a.environment.cmp(&b.environment))
+            .then_with(|| environment_of(a).cmp(&environment_of(b)))
     });
+    if let Some(diagram) = code::diagram(go::programs(files)) {
+        diagrams.insert(0, diagram);
+    }
     Architecture {
         diagrams,
         problems: problems.into_iter().collect(),
+    }
+}
+
+fn environment_of(diagram: &Diagram) -> Option<&str> {
+    match &diagram.scope {
+        Scope::Environment(environment) => environment.as_deref(),
+        Scope::Code => None,
     }
 }
 

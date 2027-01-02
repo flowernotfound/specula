@@ -9,7 +9,7 @@ fn by_environment(result: &Architecture) -> Vec<String> {
         .diagrams
         .iter()
         .flat_map(|diagram| {
-            let environment = diagram.environment.as_deref().unwrap_or("-");
+            let environment = crate::environment_of(diagram).unwrap_or("-");
             diagram_dependencies(diagram)
                 .into_iter()
                 .map(move |dependency| format!("{environment}: {dependency}"))
@@ -28,7 +28,7 @@ fn environments_of_template(result: &Architecture) -> Vec<&str> {
                 .iter()
                 .any(|component| component.id.as_str().starts_with("app:template.yaml/"))
         })
-        .map(|diagram| diagram.environment.as_deref().unwrap_or("-"))
+        .map(|diagram| crate::environment_of(diagram).unwrap_or("-"))
         .collect()
 }
 
@@ -217,7 +217,7 @@ fn a_template_without_a_samconfig_is_found() {
                 .iter()
                 .any(|component| component.name == "Alone")
         })
-        .map(|diagram| diagram.environment.as_deref())
+        .map(|diagram| crate::environment_of(diagram))
         .collect();
     assert_eq!(alone, [Some("production")]);
 }
@@ -609,7 +609,7 @@ fn an_environment_of_another_samconfig_does_not_match_by_name() {
                     .iter()
                     .any(|component| component.id.as_str().starts_with(&prefix))
             })
-            .map(|diagram| diagram.environment.as_deref())
+            .map(|diagram| crate::environment_of(diagram))
             .collect();
         assert_eq!(found, [Some("pullrequest")], "{later}");
     }
@@ -1001,7 +1001,7 @@ fn components_by_environment(result: &Architecture) -> Vec<String> {
         .diagrams
         .iter()
         .flat_map(|diagram| {
-            let environment = diagram.environment.as_deref().unwrap_or("-");
+            let environment = crate::environment_of(diagram).unwrap_or("-");
             diagram
                 .components
                 .iter()
@@ -1259,7 +1259,7 @@ fn an_environment_of_the_path_takes_the_spelling_of_terraform() {
     let found: Vec<Option<&str>> = result
         .diagrams
         .iter()
-        .map(|diagram| diagram.environment.as_deref())
+        .map(|diagram| crate::environment_of(diagram))
         .collect();
     assert_eq!(found, [Some("staging")]);
 }
