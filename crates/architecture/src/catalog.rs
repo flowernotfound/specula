@@ -105,6 +105,7 @@ fn part(resource_type: &str) -> Option<&'static str> {
     Some(match resource_type {
         "aws_lambda_alias" | "aws_lambda_function_url" => "function_name",
         "aws_sqs_queue_policy" => "queue_url",
+        "aws_kinesis_stream_consumer" => "stream_arn",
         "aws_sns_topic_policy" => "arn",
         "aws_api_gateway_stage" | "aws_api_gateway_deployment" | "aws_api_gateway_resource" => {
             "rest_api_id"

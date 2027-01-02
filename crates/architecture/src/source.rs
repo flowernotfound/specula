@@ -6,6 +6,7 @@ use hcl_edit::expr::Expression;
 use hcl_edit::structure::{Block, Body};
 
 use crate::catalog::{self, Class};
+use crate::cloudformation::Identity;
 use crate::model::{Location, Problem, SourceFile};
 
 pub(crate) struct File {
@@ -32,8 +33,8 @@ impl File {
         })
     }
 
-    /// `text` is HCL that was written from the task definition at `path` and its service
-    /// definition, one origin for each of its lines.
+    /// `text` is HCL that was written from the task definition or the template at `path` and the
+    /// files that go with it, one origin for each of its lines.
     pub(crate) fn generated(
         path: &Path,
         text: &str,
@@ -190,10 +191,12 @@ pub(crate) struct Module<'s> {
     pub(crate) outputs: BTreeMap<&'s str, Value<'s>>,
     pub(crate) calls: Vec<Call<'s>>,
     pub(crate) has_syntax_error: bool,
+    /// For a module that is written from a template.
+    pub(crate) template: Option<&'s Identity>,
 }
 
 impl<'s> Module<'s> {
-    fn new(files: &'s [File]) -> Self {
+    pub(crate) fn new(files: &'s [File]) -> Self {
         let mut module = Self::default();
         for file in files {
             for block in file.body.blocks() {

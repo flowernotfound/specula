@@ -38,7 +38,7 @@ pub(crate) fn texts(cx: &App) -> &'static Texts {
 
 const EN: Texts = Texts {
     analyzing: "Analyzing…",
-    no_sources: "No Terraform files or ECS task definitions were found",
+    no_sources: "No Terraform files, ECS task definitions or AWS SAM templates were found",
     no_components: "The files have no components to show",
     failed: "Couldn't analyze the folder",
 
@@ -60,7 +60,7 @@ const EN: Texts = Texts {
 
 const JA: Texts = Texts {
     analyzing: "解析しています…",
-    no_sources: "解析できるファイル（Terraform、ECS のタスク定義）が見つかりませんでした",
+    no_sources: "解析できるファイル（Terraform、ECS のタスク定義、SAM のテンプレート）が見つかりませんでした",
     no_components: "対象のファイルはありますが、表示できるコンポーネントがありません",
     failed: "解析できませんでした",
 

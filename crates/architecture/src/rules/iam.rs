@@ -3,6 +3,7 @@ use std::rc::Rc;
 
 use super::{Graph, Search};
 use crate::catalog::ModuleClass;
+use crate::cloudformation::CONNECTOR_TYPE;
 use crate::model::Rule;
 use crate::policy::{Action, AllowStatement, Reader};
 use crate::resolve::Term;
@@ -67,7 +68,30 @@ fn only_writes_logs(actions: &[Action]) -> bool {
         })
 }
 
+/// A connector of SAM gives its source a permission on its destination.
+fn find_connectors(graph: &mut Graph) {
+    for node in 0..graph.tree.nodes.len() {
+        if graph.resource_type(node) != Some(CONNECTOR_TYPE) {
+            continue;
+        }
+        let end = |key: &str| {
+            graph
+                .attributes(&[graph.body(node)], |names| names == [key])
+                .iter()
+                .flat_map(|term| graph.resolver.references(term))
+                .collect::<Vec<_>>()
+        };
+        let (sources, destinations) = (end("source"), end("destination"));
+        for &(source, _) in &sources {
+            for (destination, location) in &destinations {
+                graph.connect(source, *destination, Rule::IamPolicy, location);
+            }
+        }
+    }
+}
+
 pub(super) fn find(graph: &mut Graph) {
+    find_connectors(graph);
     let sources = policy_sources(graph);
     let mut read: HashMap<NodeId, Rc<Policies>> = HashMap::new();
     let with_targets = graph.event_components_with_targets();

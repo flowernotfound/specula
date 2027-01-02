@@ -49,6 +49,12 @@ struct Graph<'t, 'a> {
     edges: BTreeMap<(NodeId, NodeId), BTreeSet<Evidence>>,
 }
 
+pub(crate) fn has_components(tree: &Tree<'_>) -> bool {
+    tree.nodes
+        .iter()
+        .any(|node| component_class(node.source).is_some())
+}
+
 pub(crate) fn analyze(tree: &Tree<'_>, budget: &Budget) -> (Vec<Component>, Vec<Dependency>) {
     let mut graph = Graph::new(tree, budget);
     reference::find(&mut graph);
@@ -139,15 +145,7 @@ impl<'t, 'a> Graph<'t, 'a> {
     }
 
     fn component_class(&self, node: NodeId) -> Option<(Kind, &'static str)> {
-        match self.tree.nodes[node].source {
-            NodeSource::Resource(resource) => match catalog::classify(resource.resource_type) {
-                Class::Component(kind, service) => Some((kind, service)),
-                _ => None,
-            },
-            NodeSource::External(_, ModuleClass::Component(kind, service)) => Some((kind, service)),
-            NodeSource::External(..) => None,
-            NodeSource::Definition(_) => Some((ecs::KIND, ecs::SERVICE)),
-        }
+        component_class(self.tree.nodes[node].source)
     }
 
     fn declared(&self, node: NodeId) -> Declared<'a> {
@@ -293,6 +291,20 @@ impl<'t, 'a> Graph<'t, 'a> {
         let (kind, service) = self.component_class(node)?;
         let instance = &self.tree.instances[self.tree.nodes[node].instance];
         let root = self.tree.root_directory(self.tree.nodes[node].instance);
+        if let (NodeSource::Resource(resource), Some(template)) =
+            (self.tree.nodes[node].source, instance.module.template)
+        {
+            let (id, name) = template.names.get(resource.resource_type, resource.name);
+            let Declared { block, file } = resource.declared;
+            return Some(Component {
+                id: ComponentId::new(root, &format!("{}/{id}", template.file_name)),
+                name: name.to_string(),
+                kind,
+                service,
+                root: root.to_path_buf(),
+                location: file.location(block.span()),
+            });
+        }
         let (address, label) = match self.tree.nodes[node].source {
             NodeSource::Resource(resource) => (
                 format!(
@@ -343,6 +355,18 @@ impl<'t, 'a> Graph<'t, 'a> {
             })
             .collect();
         (components.into_values().collect(), dependencies)
+    }
+}
+
+fn component_class(source: NodeSource<'_>) -> Option<(Kind, &'static str)> {
+    match source {
+        NodeSource::Resource(resource) => match catalog::classify(resource.resource_type) {
+            Class::Component(kind, service) => Some((kind, service)),
+            _ => None,
+        },
+        NodeSource::External(_, ModuleClass::Component(kind, service)) => Some((kind, service)),
+        NodeSource::External(..) => None,
+        NodeSource::Definition(_) => Some((ecs::KIND, ecs::SERVICE)),
     }
 }
 

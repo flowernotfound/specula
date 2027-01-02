@@ -49,7 +49,9 @@ const fn identified(
     }
 }
 
-const NAMED_TYPES: [NamedType; 23] = [
+const NAMED_TYPES: [NamedType; 25] = [
+    named("aws_sesv2_email_identity", "email_identity", None),
+    named("aws_athena_workgroup", "name", None),
     named("aws_sqs_queue", "name", Some(("aws_sqs_queue", "name"))),
     named("aws_sns_topic", "name", Some(("aws_sns_topic", "name"))),
     identified("aws_s3_bucket", "bucket", Some(("aws_s3_bucket", "bucket"))),
@@ -481,7 +483,8 @@ impl<'a> Evaluator<'_, 'a> {
                     exact.insert(target(name));
                 } else if (root == other
                     || (instances[root].has_environment && instances[other].has_environment))
-                    && let Some(Fit::Partial(cost)) = pattern::partial(query, &name.pattern)
+                    && let Some(Fit::Partial(cost)) =
+                        pattern::partial(query, &name.pattern, root == other)
                 {
                     partial.push((cost, target(name)));
                 }
@@ -514,6 +517,37 @@ impl<'a> Evaluator<'_, 'a> {
             chosen: chosen.into_iter().collect(),
             deciding: nodes,
         })
+    }
+
+    /// The parameters that are named by exactly `path`, which starts with `/`. Unknown parts are
+    /// equal only when they have the same origin.
+    pub(crate) fn find_parameter_path(&self, path: &Pattern) -> Vec<(NodeId, Option<usize>)> {
+        if !path.starts_with("/")
+            || !path.can_equal()
+            || path.has_star()
+            || !path.has_known_alphanumeric()
+            || path.len() > MAX_LENGTH
+            || !self.budget.spend(1 + path.len() / 16)
+        {
+            return Vec::new();
+        }
+        let key = normalized(PARAMETER, path.clone()).key();
+        let Some(names) = self.index().names.get(PARAMETER) else {
+            return Vec::new();
+        };
+        let excluded = self.referrer.nodes.borrow();
+        let mut found = BTreeSet::new();
+        for &position in names.by_key.get(&key).into_iter().flatten() {
+            if !self.budget.spend(WORK_PER_FOUND_TARGET) {
+                return Vec::new();
+            }
+            let name = &names.all[position];
+            self.referrer.add_deciding([name.node]);
+            if !excluded.contains(&name.node) {
+                found.insert((name.node, name.parameter_element));
+            }
+        }
+        found.into_iter().collect()
     }
 
     pub(crate) fn find_arn(&self, arn: &Pattern, instance: usize) -> Found {
@@ -702,6 +736,8 @@ fn arn_name(arn: &Pattern) -> Option<(&'static str, Pattern)> {
             );
         }
         "ssm" => (PARAMETER, joined.without_prefix("parameter/")),
+        "ses" => ("aws_sesv2_email_identity", after(&slashed, "identity")),
+        "athena" => ("aws_athena_workgroup", after(&slashed, "workgroup")),
         _ => return None,
     };
     name.map(|name| (resource_type, name))

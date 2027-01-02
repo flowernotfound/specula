@@ -1,6 +1,9 @@
 //! Dependencies through the paths of SSM parameters, and the database guessed from them.
 
+use std::path::Path;
+
 use super::{analyze_files, dependencies};
+use crate::{SourceFile, analyze_within};
 
 const DATA: &str = r#"resource "aws_ssm_parameter" "queues" {
   for_each = {
@@ -920,4 +923,49 @@ resource "aws_ssm_parameter" "url" {{
             "{name}"
         );
     }
+}
+
+// Summary: Looking up the paths of variables leaves the work for the later lookups.
+#[test]
+fn a_path_of_a_variable_is_looked_up_as_a_whole() {
+    // Arrange: Many parameters with unknown names, many paths that name none of them, and a path
+    // that names a parameter.
+    let parameters: String = (0..100)
+        .map(|number| {
+            format!(
+                "resource \"aws_ssm_parameter\" \"p{number}\" {{\n  \
+                 name = \"/${{var.x}}/p{number}/${{var.y}}\"\n}}\n"
+            )
+        })
+        .collect();
+    let variables: String = (0..100)
+        .map(|number| format!("      V{number} = \"/shop/other/setting-{number}\"\n"))
+        .collect();
+    let main = format!(
+        r#"variable "x" {{}}
+variable "y" {{}}
+{parameters}resource "aws_sqs_queue" "jobs" {{}}
+resource "aws_ssm_parameter" "jobs" {{
+  name  = "/shop/jobs"
+  value = aws_sqs_queue.jobs.arn
+}}
+resource "aws_lambda_function" "f" {{
+  environment {{
+    variables = {{
+{variables}      JOBS = "/shop/jobs"
+    }}
+  }}
+}}
+"#
+    );
+    let files = [SourceFile {
+        path: Path::new("main.tf"),
+        text: &main,
+    }];
+
+    // Act: Analyze with less work than a comparison of every path with every name takes.
+    let result = analyze_within(&files, 100_000);
+
+    // Assert: The function refers to the queue of the parameter.
+    assert_eq!(dependencies(&result).len(), 1);
 }

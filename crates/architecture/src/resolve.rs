@@ -19,7 +19,7 @@ use crate::tfstate::{self, Target};
 use crate::tree::{Child, NodeId, NodeSource, Tree};
 
 const MAX_PATH: usize = 16;
-/// The function with which the body of a task definition writes an SSM parameter path.
+/// The function with which a generated body writes an SSM parameter path.
 pub(crate) const PARAMETER_PATH: &str = "definition_ssm_parameter";
 pub(crate) const MAX_SITES: usize = 10_000;
 pub(crate) const INTERPOLATION_PREFIX: &str = "__reference_";
@@ -317,6 +317,15 @@ impl<'t, 'a> Resolver<'t, 'a> {
             if !self.evaluator.spend(queued) {
                 break;
             }
+        }
+        found
+    }
+
+    /// The parameters whose name is the whole of a value of `term` that starts with `/`.
+    pub(crate) fn parameters_of_path(&self, term: &Term<'a>) -> BTreeSet<(NodeId, Option<usize>)> {
+        let mut found = BTreeSet::new();
+        for text in self.evaluator.strings(&term.scope, term.expression) {
+            found.extend(self.evaluator.find_parameter_path(&text.pattern));
         }
         found
     }

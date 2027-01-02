@@ -116,7 +116,7 @@ mod tests {
         assert!(analyzed.has_sources);
     }
 
-    // Summary: A folder without Terraform or task definition files has no sources.
+    // Summary: A folder without Terraform files, task definitions or templates has no sources.
     #[test]
     fn a_folder_of_other_files_has_no_sources() {
         // Arrange: A folder with one text file.
