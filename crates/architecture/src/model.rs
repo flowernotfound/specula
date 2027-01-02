@@ -27,7 +27,9 @@ pub struct Diagram {
 
 /// The root directory and the resource address, such as
 /// `infra/envs/stg:module.api.aws_lambda_function.this`, or the directory and the name of the file
-/// that defines an ECS task, such as `ecs/api:ecspresso.yml`. The repository root is written as `.`.
+/// that defines an ECS task, such as `ecs/api:ecspresso.yml`, or the directory, the name of the file
+/// and the logical ID of a resource of a template, such as `api:template.yaml/Worker`. The
+/// repository root is written as `.`.
 /// An ID is unique within a `Diagram`, and can appear in more than one diagram.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ComponentId(String);
@@ -60,7 +62,8 @@ pub struct Component {
     pub kind: Kind,
     pub service: &'static str,
     /// The directory in which Terraform runs, empty for the repository root. For a task definition
-    /// that is analyzed with no Terraform root, the directory of its ID.
+    /// that is analyzed with no Terraform root, the directory of its ID. For a resource of a
+    /// template, the directory of the template.
     pub root: PathBuf,
     pub location: Location,
 }

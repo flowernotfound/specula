@@ -11,6 +11,8 @@ mod policies;
 mod problems;
 mod references;
 mod rules;
+mod template_environments;
+mod templates;
 
 use std::path::Path;
 

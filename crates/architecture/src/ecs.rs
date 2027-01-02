@@ -499,7 +499,7 @@ fn traversal(address: &[Segment]) -> String {
     written
 }
 
-fn is_identifier(name: &str) -> bool {
+pub(crate) fn is_identifier(name: &str) -> bool {
     name.starts_with(|first: char| first.is_ascii_alphabetic() || first == '_')
         && name
             .chars()
@@ -515,7 +515,7 @@ fn is_number(key: &str) -> bool {
 }
 
 /// An HCL string literal without interpolations.
-fn quoted(text: &str) -> String {
+pub(crate) fn quoted(text: &str) -> String {
     let escaped: String = text
         .chars()
         .map(|character| {

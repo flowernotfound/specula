@@ -516,6 +516,41 @@ impl<'a> Evaluator<'_, 'a> {
         })
     }
 
+    /// The parameters that are named by exactly `path`, which starts with `/`. Unknown parts are
+    /// equal only when they have the same origin.
+    pub(crate) fn find_parameter_path(
+        &self,
+        path: &Pattern,
+        instance: usize,
+    ) -> Vec<(NodeId, Option<usize>)> {
+        if !path.starts_with("/")
+            || !path.can_equal()
+            || path.has_star()
+            || !path.has_known_alphanumeric()
+            || path.len() > MAX_LENGTH
+            || !self.budget.spend(1 + path.len() / 16)
+        {
+            return Vec::new();
+        }
+        let path = normalized(PARAMETER, path.clone());
+        let Some(names) = self.index().names.get(PARAMETER) else {
+            return Vec::new();
+        };
+        let found = self.find(PARAMETER, &path, instance).parameters;
+        let key = path.key();
+        found
+            .into_iter()
+            .filter(|&(node, element)| {
+                names.by_node.get(&node).is_some_and(|positions| {
+                    positions.iter().any(|&position| {
+                        let name = &names.all[position];
+                        name.parameter_element == element && name.pattern.key() == key
+                    })
+                })
+            })
+            .collect()
+    }
+
     pub(crate) fn find_arn(&self, arn: &Pattern, instance: usize) -> Found {
         if !self.budget.spend(arn.len()) {
             return Found::default();

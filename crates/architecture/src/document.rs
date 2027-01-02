@@ -1,12 +1,14 @@
 //! Builds a tree with line numbers from the events of a JSON or YAML text.
 
-use saphyr_parser::{Event, Parser, ScalarStyle};
+use saphyr_parser::{Event, Parser, ScalarStyle, Tag};
 
 pub(crate) const MAX_DEPTH: usize = 64;
 
 pub(crate) struct Node {
     /// 1-based.
     pub(crate) line: usize,
+    /// The line of the key when the node is a value of a mapping, or else `line`. 1-based.
+    pub(crate) key_line: usize,
     pub(crate) value: Value,
 }
 
@@ -19,6 +21,21 @@ pub(crate) enum Value {
 }
 
 impl Node {
+    pub(crate) fn new(line: usize, value: Value) -> Self {
+        Self {
+            line,
+            key_line: line,
+            value,
+        }
+    }
+
+    pub(crate) fn entries(&self) -> &[(String, Node)] {
+        match &self.value {
+            Value::Mapping(entries) => entries,
+            _ => &[],
+        }
+    }
+
     pub(crate) fn get(&self, key: &str) -> Option<&Node> {
         match &self.value {
             Value::Mapping(entries) => entries
@@ -58,15 +75,16 @@ enum Open {
 /// The key of the entry that a mapping reads next.
 enum Key {
     Unread,
-    Scalar(String),
+    Scalar(String, usize),
     NotScalar,
 }
 
 /// The first document of `text`, or `None` when it has no document. A syntax error anywhere in
-/// `text` is returned.
+/// `text` is returned. A node with a short tag such as `!Ref` or `!Sub` becomes the mapping that
+/// the long form writes.
 pub(crate) fn parse(text: &str) -> Result<Option<Node>, SyntaxError> {
     let text = without_surrogate_escapes(text);
-    let mut open: Vec<(usize, Open)> = Vec::new();
+    let mut open: Vec<(usize, Open, Option<String>)> = Vec::new();
     let mut first = None;
     for item in Parser::new_from_str(&text) {
         let (event, span) = item.map_err(|error| SyntaxError {
@@ -78,7 +96,7 @@ pub(crate) fn parse(text: &str) -> Result<Option<Node>, SyntaxError> {
         }
         let line = span.start.line();
         let node = match event {
-            Event::MappingStart(..) | Event::SequenceStart(..) => {
+            Event::MappingStart(_, ref tag) | Event::SequenceStart(_, ref tag) => {
                 if open.len() == MAX_DEPTH {
                     return Err(SyntaxError {
                         line,
@@ -89,20 +107,20 @@ pub(crate) fn parse(text: &str) -> Result<Option<Node>, SyntaxError> {
                     Event::MappingStart(..) => Open::Mapping(Vec::new(), Key::Unread),
                     _ => Open::Sequence(Vec::new()),
                 };
-                open.push((line, started));
+                open.push((line, started, function_of(tag.as_deref())));
                 continue;
             }
             Event::MappingEnd | Event::SequenceEnd => {
-                let Some((line, ended)) = open.pop() else {
+                let Some((line, ended, function)) = open.pop() else {
                     continue;
                 };
                 let value = match ended {
                     Open::Mapping(entries, _) => Value::Mapping(entries),
                     Open::Sequence(items) => Value::Sequence(items),
                 };
-                Node { line, value }
+                tagged(function, Node::new(line, value))
             }
-            Event::Scalar(text, style, ..) => {
+            Event::Scalar(text, style, _, tag) => {
                 let is_null = style == ScalarStyle::Plain
                     && matches!(text.as_ref(), "" | "~" | "null" | "Null" | "NULL");
                 let value = if is_null {
@@ -110,30 +128,45 @@ pub(crate) fn parse(text: &str) -> Result<Option<Node>, SyntaxError> {
                 } else {
                     Value::Scalar(text.into_owned())
                 };
-                Node { line, value }
+                tagged(function_of(tag.as_deref()), Node::new(line, value))
             }
-            Event::Alias(_) => Node {
-                line,
-                value: Value::Empty,
-            },
+            Event::Alias(_) => Node::new(line, Value::Empty),
             _ => continue,
         };
         match open.last_mut() {
             None => first = Some(node),
-            Some((_, Open::Sequence(items))) => items.push(node),
-            Some((_, Open::Mapping(entries, key))) => match std::mem::replace(key, Key::Unread) {
-                Key::Unread => {
-                    *key = match node.value {
-                        Value::Scalar(text) => Key::Scalar(text),
-                        _ => Key::NotScalar,
-                    };
+            Some((_, Open::Sequence(items), _)) => items.push(node),
+            Some((_, Open::Mapping(entries, key), _)) => {
+                match std::mem::replace(key, Key::Unread) {
+                    Key::Unread => {
+                        *key = match node.value {
+                            Value::Scalar(text) => Key::Scalar(text, node.line),
+                            _ => Key::NotScalar,
+                        };
+                    }
+                    Key::Scalar(key, key_line) => entries.push((key, Node { key_line, ..node })),
+                    Key::NotScalar => {}
                 }
-                Key::Scalar(key) => entries.push((key, node)),
-                Key::NotScalar => {}
-            },
+            }
         }
     }
     Ok(first)
+}
+
+/// The key of the long form of a short tag of CloudFormation.
+fn function_of(tag: Option<&Tag>) -> Option<String> {
+    let tag = tag.filter(|tag| tag.handle == "!" && !tag.suffix.is_empty())?;
+    Some(match tag.suffix.as_str() {
+        "Ref" | "Condition" => tag.suffix.clone(),
+        name => format!("Fn::{name}"),
+    })
+}
+
+fn tagged(function: Option<String>, node: Node) -> Node {
+    match function {
+        Some(function) => Node::new(node.line, Value::Mapping(vec![(function, node)])),
+        None => node,
+    }
 }
 
 /// saphyr-parser rejects the `\uD800` to `\uDFFF` escapes, with which JSON writes characters above

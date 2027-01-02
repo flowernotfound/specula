@@ -97,8 +97,8 @@ impl<'a> Tree<'a> {
         instances
     }
 
-    /// Adds a root with nothing in it, for the nodes that belong to no Terraform root.
-    pub(crate) fn add_empty_root(
+    /// Adds a root with the resources of `module` and without module calls.
+    pub(crate) fn add_root(
         &mut self,
         module: &'a Module<'a>,
         directory: &'a Path,
@@ -116,7 +116,23 @@ impl<'a> Tree<'a> {
             resources: HashMap::new(),
             children: HashMap::new(),
         });
+        self.add_resources(index);
         index
+    }
+
+    fn add_resources(&mut self, index: usize) {
+        for resource in &self.instances[index].module.resources {
+            let key = (resource.resource_type, resource.name);
+            if self.instances[index].resources.contains_key(&key) {
+                continue;
+            }
+            let node = self.nodes.len();
+            self.nodes.push(Node {
+                instance: index,
+                source: NodeSource::Resource(resource),
+            });
+            self.instances[index].resources.insert(key, node);
+        }
     }
 }
 
@@ -201,22 +217,13 @@ impl<'a> Expander<'a> {
             children: HashMap::new(),
         });
         tree.has_problem |= module.has_syntax_error;
-        for resource in &module.resources {
-            let key = (resource.resource_type, resource.name);
-            if tree.instances[index].resources.contains_key(&key) {
-                continue;
-            }
-            tree.has_problem |= matches!(
+        tree.has_problem |= module.resources.iter().any(|resource| {
+            matches!(
                 catalog::classify(resource.resource_type),
                 catalog::Class::Unsupported
-            );
-            let node = tree.nodes.len();
-            tree.nodes.push(Node {
-                instance: index,
-                source: NodeSource::Resource(resource),
-            });
-            tree.instances[index].resources.insert(key, node);
-        }
+            )
+        });
+        tree.add_resources(index);
         ancestors.push(directory);
         for call in &module.calls {
             if tree.instances[index].children.contains_key(call.name) {

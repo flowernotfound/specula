@@ -59,10 +59,19 @@ pub(super) fn find(graph: &mut Graph) {
             continue;
         }
         let mut found = Vec::new();
+        let mut referred_to = Vec::new();
         for variable in variables(graph, component) {
             let value = &variable.value;
             let location = value.file.location(value.expression.span());
-            for (parameter, element) in graph.resolver.parameters(value) {
+            let mut parameters = graph.resolver.parameters(value);
+            for (parameter, element) in graph.resolver.parameters_of_path(value) {
+                let evaluator = &graph.resolver.evaluator;
+                for referred in evaluator.parameter_references(parameter, element) {
+                    referred_to.push((referred, location.clone()));
+                }
+                parameters.insert((parameter, element));
+            }
+            for (parameter, element) in parameters {
                 if let Some(database) = guess(graph, &written, &variable.name, parameter, element) {
                     found.push((database, location.clone()));
                 }
@@ -70,6 +79,9 @@ pub(super) fn find(graph: &mut Graph) {
         }
         for (database, location) in found {
             graph.connect(component, database, Rule::ParameterName, &location);
+        }
+        for (referred, location) in referred_to {
+            graph.connect(component, referred, Rule::Reference, &location);
         }
     }
 }

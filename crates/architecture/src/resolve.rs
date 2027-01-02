@@ -321,6 +321,18 @@ impl<'t, 'a> Resolver<'t, 'a> {
         found
     }
 
+    /// The parameters whose name is the whole of a value of `term` that starts with `/`.
+    pub(crate) fn parameters_of_path(&self, term: &Term<'a>) -> BTreeSet<(NodeId, Option<usize>)> {
+        let mut found = BTreeSet::new();
+        for text in self.evaluator.strings(&term.scope, term.expression) {
+            let parameters = self
+                .evaluator
+                .find_parameter_path(&text.pattern, term.scope.instance);
+            found.extend(parameters);
+        }
+        found
+    }
+
     /// The parameter and its element when `end`, which leads to `node`, takes the ARN or the name
     /// of an SSM parameter.
     fn referred_parameter(&self, end: &Site<'a>, node: NodeId) -> Option<(NodeId, Option<usize>)> {
