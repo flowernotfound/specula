@@ -3,9 +3,12 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use file_view::FileFailure;
 use gpui::TestAppContext;
+
 use tempfile::TempDir;
 use ui::test_support::{assert_eventually, draw_frame, is_drawn_in_first_window};
+use watch::Changes;
 
 use super::tabs::Showing;
 use super::test_support::*;
@@ -234,4 +237,70 @@ fn renaming_changes_the_kind_of_picture(cx: &mut TestAppContext) {
     assert!(side_tabs(cx).is_empty());
     assert_eq!(file_tab_preview_views(cx).len(), 1);
     assert_widths(cx, &[70.0]);
+}
+
+// Summary: When an SVG with unsaved edits conflicts while its picture is shown, the tab switches to
+// the source and focus moves to the source.
+#[gpui::test]
+fn conflict_switches_an_svg_picture_to_source(cx: &mut TestAppContext) {
+    // Arrange: An edited SVG showing its picture, with the folder watcher stopped.
+    let (_fixture, _dir, root) = open_svg_window(cx);
+    open_pinned_and_loaded(cx, "a.svg");
+    type_keys(cx, "Z");
+    type_keys(cx, "cmd-shift-v");
+    assert_eq!(shown(cx), [row("a.svg", Some(Showing::Preview))]);
+    stop_watching(cx);
+
+    // Act: Rewrite it externally and deliver the change.
+    fs::write(root.join("a.svg"), svg(60)).unwrap();
+    apply(cx, Changes::Paths(vec![root.join("a.svg")]));
+
+    // Assert: The source is shown with focus, and the tab is conflicted.
+    assert_eventually(cx, "the tab did not switch to the source", |cx| {
+        shown(cx) == [row("a.svg", Some(Showing::Source))]
+    });
+    assert!(file_view_has_focus(cx));
+    assert!(with_workspace(cx, |workspace, _, cx| {
+        workspace.panes.focused_pane().tabs[0].conflicted(cx)
+    }));
+}
+
+fn is_failure_drawn(cx: &mut TestAppContext) -> bool {
+    let reason = cx.update(|cx| FileFailure::Binary.message(cx));
+    draw_frame(cx);
+    is_drawn_in_first_window(cx, format!("image-view-error:{reason}"))
+}
+
+// Summary: The picture of an SVG that cannot be read as text says why, also after it was drawn, and
+// is drawn again when the file is text again.
+#[gpui::test]
+fn an_svg_without_text_shows_why_instead_of_its_picture(cx: &mut TestAppContext) {
+    // Arrange: A binary file named as an SVG, opened with the folder watcher stopped.
+    let (_fixture, _dir, root) = open_svg_window(cx);
+    stop_watching(cx);
+    let path = root.join("a.svg");
+    fs::write(&path, b"\0\x01\x02").unwrap();
+    open_pinned(cx, "a.svg");
+
+    // Act: Switch to the picture.
+    type_keys(cx, "cmd-shift-v");
+
+    // Assert: The reason is drawn.
+    assert_eventually(cx, "the reason was not drawn", is_failure_drawn);
+
+    // Act: Make the file text again.
+    fs::write(&path, svg(60)).unwrap();
+    apply(cx, Changes::Paths(vec![path.clone()]));
+
+    // Assert: The picture is drawn.
+    assert_widths(cx, &[60.0]);
+    assert!(picture_is_drawn(cx));
+
+    // Act: Make it binary once more.
+    fs::write(&path, b"\0\x01\x02").unwrap();
+    apply(cx, Changes::Paths(vec![path]));
+
+    // Assert: The reason replaces the picture.
+    assert_eventually(cx, "the reason was not drawn", is_failure_drawn);
+    assert!(!picture_is_drawn(cx));
 }

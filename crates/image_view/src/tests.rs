@@ -1193,6 +1193,25 @@ fn a_text_never_parsed_shows_the_failure(cx: &mut TestAppContext) {
     assert!(is_drawn(cx, format!("image-view-error:{reason}")));
 }
 
+// Summary: A text still being drawn when the text becomes unavailable does not replace the failure.
+#[gpui::test]
+fn a_drawing_under_way_does_not_replace_the_unavailable_text(cx: &mut TestAppContext) {
+    // Arrange: A new view of SVG text.
+    let (view, cx) = show(cx, |cx| ImageView::svg(PathBuf::from("/nowhere/a.svg"), cx));
+
+    // Act: Give a text, and say it is unavailable without letting the drawing finish.
+    view.update(cx, |view, cx| {
+        view.set_svg_text(SMALL_SVG.to_owned(), cx);
+        view.set_svg_unavailable(|_| "gone".to_owned(), cx);
+    });
+    cx.run_until_parked();
+    draw(cx);
+
+    // Assert: The failure and its reason are drawn.
+    assert_eq!(view.read_with(cx, |view, _| view.original_size()), None);
+    assert!(is_drawn(cx, "image-view-error:gone".to_string()));
+}
+
 // Summary: A text given while an earlier one is being drawn is the one shown.
 #[gpui::test]
 fn the_latest_text_is_shown(cx: &mut TestAppContext) {
@@ -1248,6 +1267,28 @@ fn pixels_stop_at_the_largest_side(cx: &mut TestAppContext) {
     // Assert: The longer side is at the limit.
     assert_eq!(zoom(&view, cx), 20.0);
     assert_eq!(pixels_of(&view, cx), (16384, 17));
+}
+
+// Summary: The pixels of the whole picture stop at 32,000,000 however far the SVG is zoomed, and
+// the size and zoom stay those of the SVG.
+#[gpui::test]
+fn pixels_stop_at_the_largest_total(cx: &mut TestAppContext) {
+    // Arrange: A square SVG 1000 wide.
+    let square = r#"<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="1000"/>"#;
+    let (view, cx) = open_svg(cx, square);
+
+    // Act: Zoom to 2000% and let it settle.
+    keys(cx, "cmd-=", 40);
+    settle_scale(cx);
+
+    // Assert: The pixels are the largest square within the limit, shown at 2000% of 1000.
+    assert_eq!(pixels_of(&view, cx), (5656, 5656));
+    assert_eq!(zoom(&view, cx), 20.0);
+    assert_eq!(
+        bounds(cx, "image-view-picture").size,
+        size(px(20000.0), px(20000.0))
+    );
+    assert!(is_drawn(cx, "image-view-size:1000 × 1000".to_string()));
 }
 
 // Summary: A redrawn picture and the picture of a closed view leave the atlas.

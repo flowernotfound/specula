@@ -39,12 +39,28 @@ pub(crate) fn parse(text: &str) -> Result<usvg::Tree, String> {
     })
 }
 
-/// The pixel size at `scale`, which is lowered so that no side exceeds `MAX_SIDE_PX`.
+/// About 128 MB of RGBA.
+const MAX_TOTAL_PX: u32 = 32_000_000;
+
+/// The pixel size at `scale`, which is lowered so that no side exceeds `MAX_SIDE_PX` and the whole
+/// picture does not exceed `MAX_TOTAL_PX`.
 pub(crate) fn pixel_size(tree: &usvg::Tree, scale: f32) -> (u32, u32) {
     let size = tree.size();
     let scale = scale.min(MAX_SIDE_PX as f32 / size.width().max(size.height()));
-    let side = |length: f32| ((length * scale).ceil() as u32).clamp(1, MAX_SIDE_PX);
-    (side(size.width()), side(size.height()))
+    let side = |pixels: f32| (pixels as u32).clamp(1, MAX_SIDE_PX);
+    let rounded_up = (
+        side((size.width() * scale).ceil()),
+        side((size.height() * scale).ceil()),
+    );
+    if u64::from(rounded_up.0) * u64::from(rounded_up.1) <= u64::from(MAX_TOTAL_PX) {
+        return rounded_up;
+    }
+    let (width, height) = (f64::from(size.width()), f64::from(size.height()));
+    let capped = (f64::from(MAX_TOTAL_PX) / (width * height)).sqrt();
+    (
+        side((width * capped) as f32),
+        side((height * capped) as f32),
+    )
 }
 
 pub(crate) fn rasterize(tree: &usvg::Tree, scale: f32) -> Result<Arc<RenderImage>, String> {

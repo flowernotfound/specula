@@ -847,19 +847,35 @@ fn new_svg_view(
     let path = file.read(cx).path().to_path_buf();
     let view = cx.new(|cx| ImageView::svg(path, cx));
     let picture = view.downgrade();
-    let mut passed_version = None;
+    let mut passed = None;
     let mut pass_text = move |file: &Entity<FileView>, cx: &mut App| {
         let file = file.read(cx);
-        let version = file.content_version();
-        if passed_version == Some(version) {
+        let current = match file.failure() {
+            Some(failure) => Err(failure.clone()),
+            None => Ok(file.content_version()),
+        };
+        if passed.as_ref() == Some(&current) {
             return;
         }
-        if let Some(text) = file.text() {
-            passed_version = Some(version);
-            picture
-                .update(cx, |view, cx| view.set_svg_text(text, cx))
-                .ok();
+        match &current {
+            Err(failure) => {
+                let failure = failure.clone();
+                picture
+                    .update(cx, |view, cx| {
+                        view.set_svg_unavailable(move |cx| failure.message(cx), cx)
+                    })
+                    .ok();
+            }
+            Ok(_) => {
+                let Some(text) = file.text() else {
+                    return;
+                };
+                picture
+                    .update(cx, |view, cx| view.set_svg_text(text, cx))
+                    .ok();
+            }
         }
+        passed = Some(current);
     };
     pass_text(file, cx);
     let changes = cx.observe(file, move |_, file, cx| pass_text(&file, cx));
@@ -895,7 +911,7 @@ pub(super) fn new_rendered(
                 view: RenderedView::Svg(view),
                 showing: Showing::Source,
                 conflicted: false,
-                _subscriptions: vec![text],
+                _subscriptions: vec![text, observe_conflicts(file, window, cx)],
             }
         }
     })
@@ -915,15 +931,23 @@ fn new_rendered_markdown(
             MarkdownViewEvent::Scrolled => {}
         },
     );
-    let conflicts = cx.observe_in(file, window, |workspace, file, window, cx| {
-        workspace.switch_to_source_on_new_conflict(&file, window, cx)
-    });
+    let conflicts = observe_conflicts(file, window, cx);
     Rendered {
         view: RenderedView::Markdown(view),
         showing: Showing::Preview,
         conflicted: false,
         _subscriptions: vec![link_events, conflicts],
     }
+}
+
+fn observe_conflicts(
+    file: &Entity<FileView>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Subscription {
+    cx.observe_in(file, window, |workspace, file, window, cx| {
+        workspace.switch_to_source_on_new_conflict(&file, window, cx)
+    })
 }
 
 fn start_failure(kind: StartFailureKind, error: impl fmt::Display) -> StartFailure {

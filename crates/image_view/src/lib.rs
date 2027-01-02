@@ -121,6 +121,7 @@ enum State {
 enum Failure {
     UnsupportedFormat,
     Unreadable { reason: SharedString },
+    NoText { reason: Rc<dyn Fn(&App) -> String> },
 }
 
 #[derive(Clone, Copy)]
@@ -231,6 +232,30 @@ impl ImageView {
         svg.latest = text.into();
         svg.latest_version += 1;
         self.render_svg(cx);
+    }
+
+    /// For an SVG whose text cannot be had: the picture gives way to the failure with `reason`,
+    /// which is asked for each time it is drawn, until the next `set_svg_text`. Does nothing on a
+    /// view of a file.
+    pub fn set_svg_unavailable(
+        &mut self,
+        reason: impl Fn(&App) -> String + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let Source::SvgText(svg) = &mut self.source else {
+            return;
+        };
+        svg.latest_version += 1;
+        svg.parsed_version = svg.latest_version;
+        svg.last_parsed = None;
+        svg.error = None;
+        self.replace_state(
+            State::Failed(Failure::NoText {
+                reason: Rc::new(reason),
+            }),
+            cx,
+        );
+        cx.notify();
     }
 
     fn render_svg(&mut self, cx: &mut Context<Self>) {
@@ -376,6 +401,7 @@ impl ImageView {
                 log::warn!("failed to load the image: unsupported format")
             }
             Failure::Unreadable { reason } => log::warn!("failed to load the image: {reason}"),
+            Failure::NoText { .. } => {}
         }
         self.deleted = false;
         State::Failed(failure)
@@ -667,6 +693,7 @@ impl Render for ImageView {
                 let reason = match failure {
                     Failure::UnsupportedFormat => SharedString::from(texts.unsupported_format),
                     Failure::Unreadable { reason } => reason.clone(),
+                    Failure::NoText { reason } => reason(cx).into(),
                 };
                 let selector = format!("image-view-error:{reason}");
                 root.child(
