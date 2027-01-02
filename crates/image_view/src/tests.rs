@@ -1232,6 +1232,57 @@ fn the_latest_text_is_shown(cx: &mut TestAppContext) {
     );
 }
 
+// Summary: A scale that settles while the SVG is being drawn is drawn once that drawing ends.
+#[gpui::test]
+fn a_scale_settled_during_a_drawing_is_drawn_after_it(cx: &mut TestAppContext) {
+    // Arrange: A drawn SVG on a screen of scale 2.
+    let (view, cx) = open_svg(cx, SMALL_SVG);
+    settle_scale(cx);
+
+    // Act: Give a wider text, and settle a scale of 4 as the timer does, before the drawing ends.
+    let was_drawing = view.update(cx, |view, cx| {
+        view.set_svg_text(WIDER_SVG.to_owned(), cx);
+        let Source::SvgText(svg) = &mut view.source else {
+            panic!("the view is not of SVG text");
+        };
+        let was_drawing = svg.rendering;
+        svg.settled_scale = 4.0;
+        view.render_svg(cx);
+        was_drawing
+    });
+    cx.run_until_parked();
+
+    // Assert: The scale settled during a drawing, and the wider picture has the pixels of the new
+    // scale.
+    assert!(was_drawing);
+    assert_eq!(pixels_of(&view, cx), (240, 120));
+}
+
+// Summary: Zooms that follow each other within the settle delay are drawn only after the last one
+// has settled.
+#[gpui::test]
+fn zooming_without_a_pause_does_not_redraw_the_svg(cx: &mut TestAppContext) {
+    // Arrange: A drawn SVG of 40 by 20 on a screen of scale 2.
+    let (view, cx) = open_svg(cx, SMALL_SVG);
+    settle_scale(cx);
+
+    for _ in 0..3 {
+        // Act: Zoom in, and let less than the settle delay pass.
+        keys(cx, "cmd-=", 1);
+        cx.executor().advance_clock(SCALE_SETTLE_DELAY * 2 / 3);
+        cx.run_until_parked();
+
+        // Assert: The pixels are still those of the first view.
+        assert_eq!(pixels_of(&view, cx), (80, 40));
+    }
+
+    // Act: Let the last zoom settle.
+    settle_scale(cx);
+
+    // Assert: The pixels are those of the last zoom.
+    assert_eq!(pixels_of(&view, cx), (139, 70));
+}
+
 // Summary: After a zoom the SVG is redrawn with pixels for the new zoom, once the zoom has settled.
 #[gpui::test]
 fn zooming_redraws_the_svg_after_it_settles(cx: &mut TestAppContext) {

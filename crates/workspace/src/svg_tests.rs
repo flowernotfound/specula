@@ -190,6 +190,30 @@ fn unsaved_edits_reach_both_pictures(cx: &mut TestAppContext) {
     }
 }
 
+// Summary: Moving the cursor in the source of an SVG does not draw its picture again.
+#[gpui::test]
+fn moving_the_cursor_does_not_redraw_the_picture(cx: &mut TestAppContext) {
+    // Arrange: A loaded SVG tab in its source, with its picture drawn.
+    let _fixture = open_svg_window(cx);
+    open_pinned_and_loaded(cx, "a.svg");
+    assert_widths(cx, &[40.0]);
+    let view = svg_views(cx)[0].clone();
+    let image = cx.update(|cx| view.read(cx).loaded_image().unwrap().id);
+
+    // Act: Move the cursor.
+    type_keys(cx, "right");
+    draw_frame(cx);
+    cx.run_until_parked();
+
+    // Assert: The cursor moved, and the picture is the same image.
+    let file = file_views(cx)[0].clone();
+    assert_eq!(cx.update(|cx| file.read(cx).saved_position().byte), 1);
+    assert_eq!(
+        cx.update(|cx| view.read(cx).loaded_image().unwrap().id),
+        image
+    );
+}
+
 // Summary: A renamed file gets the picture that suits its new extension, starting in the source, and
 // loses its side preview when the kind changes.
 #[gpui::test]

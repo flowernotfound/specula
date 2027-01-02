@@ -1224,7 +1224,7 @@ mod tests {
     #[gpui::test]
     fn launch_restores_what_svg_tabs_show(cx: &mut TestAppContext) {
         // Arrange: A saved session with an SVG in its picture and one in its source, and the side
-        // preview of the latter.
+        // preview of the latter behind a text tab, so that no side preview is on screen.
         let fixture = setup_with_script(cx, ECHO_SCRIPT);
         let (_dir, root) = folder("proj");
         let svg = |width: u32| {
@@ -1232,6 +1232,7 @@ mod tests {
         };
         let pictured = write_file(&root, "pictured.svg", &svg(40));
         let source = write_file(&root, "source.SVG", &svg(60));
+        let text = write_file(&root, "x.txt", "x\n");
         let svg_tab = |path: &Path, showing| {
             file(FileTab {
                 showing: Some(showing),
@@ -1251,7 +1252,7 @@ mod tests {
                         ],
                         1,
                     ),
-                    pane(vec![side_preview(&source)], 0),
+                    pane(vec![side_preview(&source), file(file_tab(&text))], 1),
                 ],
             ),
             focused: 0,
@@ -1277,6 +1278,47 @@ mod tests {
 
         // Assert: The picture is drawn for the tab that showed it.
         assert!(is_drawn_in_first_window(
+            cx,
+            "image-view-picture".to_string()
+        ));
+    }
+
+    // Summary: A launch brings back an SVG tab saved without what it showed in its source.
+    #[gpui::test]
+    fn launch_restores_an_svg_tab_without_a_record_in_its_source(cx: &mut TestAppContext) {
+        // Arrange: A saved session with an SVG tab that does not say what it showed.
+        let fixture = setup_with_script(cx, ECHO_SCRIPT);
+        let (_dir, root) = folder("proj");
+        let picture = write_file(
+            &root,
+            "a.svg",
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"/>"#,
+        );
+        let windows = |showing| {
+            vec![Window {
+                folder: Some(root.clone()),
+                bounds: None,
+                root: pane(
+                    vec![file(FileTab {
+                        showing,
+                        ..file_tab(&picture)
+                    })],
+                    0,
+                ),
+                focused: 0,
+            }]
+        };
+        put(&fixture, windows(None));
+
+        // Act: Launch, and wait for the file.
+        launch(cx, None, true);
+        activate_first_window(cx);
+        wait_for_files_loaded(cx);
+        draw_frame(cx);
+
+        // Assert: The tab is recorded as showing the source, and no picture is drawn.
+        assert_eq!(layout(cx), windows(Some(Showing::Source)));
+        assert!(!is_drawn_in_first_window(
             cx,
             "image-view-picture".to_string()
         ));
