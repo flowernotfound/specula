@@ -1,9 +1,10 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use gpui::{AsyncApp, Context, Entity, Global, Task, WeakEntity};
 use watch::{Changes, Watcher};
 
 use file_view::FileView;
+use image_view::ImageView;
 
 use super::Workspace;
 use super::tabs::Tab;
@@ -82,8 +83,26 @@ impl Watch {
     /// there is no parent directory.
     pub(super) fn file(file: &Entity<FileView>, cx: &mut Context<Workspace>) -> Option<Watch> {
         let path = file.read(cx).path().to_path_buf();
-        let parent = path.parent()?.to_path_buf();
         let file = file.downgrade();
+        Watch::single(path, cx, move |cx| {
+            file.update(cx, |file, cx| file.reload(cx)).is_ok()
+        })
+    }
+
+    pub(super) fn image(image: &Entity<ImageView>, cx: &mut Context<Workspace>) -> Option<Watch> {
+        let path = image.read(cx).path().to_path_buf();
+        let image = image.downgrade();
+        Watch::single(path, cx, move |cx| {
+            image.update(cx, |image, cx| image.reload(cx)).is_ok()
+        })
+    }
+
+    fn single(
+        path: PathBuf,
+        cx: &mut Context<Workspace>,
+        mut reload_while_alive: impl FnMut(&mut AsyncApp) -> bool + 'static,
+    ) -> Option<Watch> {
+        let parent = path.parent()?.to_path_buf();
         Watch::start(&parent, false, cx, move |changes, _, cx| {
             if let Some(observe) = cx.try_read_global(|observe: &OnFileWatchBatch, _| observe.0) {
                 observe(&path, &changes);
@@ -92,7 +111,7 @@ impl Watch {
                 Changes::Rescan => true,
                 Changes::Paths(paths) => paths.contains(&path),
             };
-            !affected || file.update(cx, |file, cx| file.reload(cx)).is_ok()
+            !affected || reload_while_alive(cx)
         })
     }
 }
@@ -122,6 +141,13 @@ impl Workspace {
             .filter_map(Tab::file)
             .cloned()
             .collect();
+        let images: Vec<Entity<ImageView>> = self
+            .panes
+            .values()
+            .flat_map(|pane| &pane.tabs)
+            .filter_map(Tab::image)
+            .cloned()
+            .collect();
         match changes {
             Changes::Paths(mut paths) => {
                 sidebar.tree.update(cx, |tree, cx| tree.refresh(&paths, cx));
@@ -135,12 +161,23 @@ impl Workspace {
                         file.update(cx, |file, cx| file.reload(cx));
                     }
                 }
+                for image in images {
+                    if paths
+                        .iter()
+                        .any(|path| image.read(cx).path().starts_with(path))
+                    {
+                        image.update(cx, |image, cx| image.reload(cx));
+                    }
+                }
             }
             Changes::Rescan => {
                 self.file_list.stale = true;
                 sidebar.tree.update(cx, |tree, cx| tree.refresh_all(cx));
                 for file in files {
                     file.update(cx, |file, cx| file.reload(cx));
+                }
+                for image in images {
+                    image.update(cx, |image, cx| image.reload(cx));
                 }
             }
         }

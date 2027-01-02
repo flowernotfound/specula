@@ -137,7 +137,9 @@ pub fn file_icon(path: &Path) -> Icon {
         "json" | "jsonc" | "json5" => Icon::FileBraces,
         "toml" | "yaml" | "yml" | "ini" | "conf" | "cfg" => Icon::FileCog,
         "lock" => Icon::Lock,
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "ico" | "bmp" => Icon::Image,
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "ico" | "bmp" | "tif" | "tiff" => {
+            Icon::Image
+        }
         _ => Icon::File,
     }
 }

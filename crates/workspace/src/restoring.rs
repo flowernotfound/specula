@@ -453,6 +453,14 @@ impl Workspace {
                         .and_then(|markdown| markdown.view.read(cx).line_to_save()),
                 }))
             }
+            TabContent::Image(image) => Some(restore::Tab::File(restore::FileTab {
+                path: image.read(cx).path().to_path_buf(),
+                preview: tab.preview,
+                showing: None,
+                cursor: restore::Cursor::default(),
+                top_line: 0.0,
+                preview_top_line: None,
+            })),
             TabContent::SidePreview(side) => {
                 let (pane, index) = self.locate_tab(side.source_tab)?;
                 let path = self.panes[pane].tabs[index].file()?.read(cx).path();

@@ -56,6 +56,7 @@ pub fn register(cx: &mut App) {
     file_view::bind_keys(cx);
     markdown_view::bind_keys(cx);
     architecture_view::bind_keys(cx);
+    image_view::bind_keys(cx);
     cx.bind_keys([
         KeyBinding::new("cmd-h", Hide, None),
         KeyBinding::new("cmd-alt-h", HideOthers, None),

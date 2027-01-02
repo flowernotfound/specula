@@ -6,10 +6,11 @@ use std::path::{Path, PathBuf};
 use file_view::FileView;
 use gpui::{Context, Entity, FocusHandle, Window};
 use highlight::Language;
+use image_view::ImageView;
 use project::moved_path;
 
 use super::Workspace;
-use super::tabs::{Showing, TabContent, new_markdown};
+use super::tabs::{Showing, TabContent, new_file_tab, new_markdown};
 use super::watching::Watch;
 
 impl Workspace {
@@ -49,52 +50,110 @@ impl Workspace {
         }
         let mut listed = HashSet::new();
         self.recent.retain(|recent| listed.insert(recent.clone()));
-        let moved: Vec<_> = self
+        let moved: Vec<(u64, PathBuf)> = self
             .panes
             .values()
             .flat_map(|pane| &pane.tabs)
-            .filter_map(|tab| {
-                let file = tab.file()?;
-                let path = moved_path(file.read(cx).path(), from, to)?;
-                Some((tab.id, file.clone(), path))
-            })
+            .filter_map(|tab| Some((tab.id, moved_path(tab.path(cx)?, from, to)?)))
             .collect();
         self.close_tabs_of_missing_files(&moved, window, cx);
-        for (id, file, path) in moved {
-            file.update(cx, |file, cx| file.set_path(path.clone(), cx));
-            let watch = (!self.folder_watch_covers(&path))
-                .then(|| Watch::file(&file, cx))
-                .flatten();
+        for (id, path) in moved {
             let Some((pane, index)) = self.locate_tab(id) else {
                 continue;
             };
-            let name = file.read(cx).file_name();
-            for side in self.side_previews_of(id) {
-                if let Some((pane, index)) = self.locate_tab(side)
-                    && let Some(pane) = self.panes.get_mut(pane)
-                    && let TabContent::SidePreview(side) = &mut pane.tabs[index].content
-                {
-                    side.name = name.clone();
+            let tab = &self.panes[pane].tabs[index];
+            let is_image = image_view::is_image(&path);
+            let keeps_text_view = !is_image || tab.dirty_file(cx).is_some();
+            match (tab.file().cloned(), tab.image().cloned()) {
+                (Some(file), _) if keeps_text_view => {
+                    self.follow_file_rename(id, file, path, window, cx)
                 }
-            }
-            let tab = &mut self.panes.get_mut(pane).expect("pane exists").tabs[index];
-            tab._watch = watch;
-            let is_markdown = Language::from_path(&path) == Some(Language::Markdown);
-            if is_markdown && tab.markdown.is_none() {
-                tab.markdown = new_markdown(&file, window, cx).map(|mut markdown| {
-                    markdown.showing = Showing::Source;
-                    markdown
-                });
-            } else if !is_markdown && tab.markdown.is_some() {
-                self.drop_previews(id, window, cx);
+                (_, Some(image)) if is_image => self.follow_image_rename(id, image, path, cx),
+                _ => self.reopen_tab(id, path, window, cx),
             }
         }
         cx.notify();
     }
 
+    fn follow_file_rename(
+        &mut self,
+        id: u64,
+        file: Entity<FileView>,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        file.update(cx, |file, cx| file.set_path(path.clone(), cx));
+        let watch = (!self.folder_watch_covers(&path))
+            .then(|| Watch::file(&file, cx))
+            .flatten();
+        let name = file.read(cx).file_name();
+        for side in self.side_previews_of(id) {
+            if let Some((pane, index)) = self.locate_tab(side)
+                && let Some(pane) = self.panes.get_mut(pane)
+                && let TabContent::SidePreview(side) = &mut pane.tabs[index].content
+            {
+                side.name = name.clone();
+            }
+        }
+        let Some((pane, index)) = self.locate_tab(id) else {
+            return;
+        };
+        let tab = &mut self.panes.get_mut(pane).expect("pane exists").tabs[index];
+        tab._watch = watch;
+        let is_markdown = Language::from_path(&path) == Some(Language::Markdown);
+        if is_markdown && tab.markdown.is_none() {
+            tab.markdown = new_markdown(&file, window, cx).map(|mut markdown| {
+                markdown.showing = Showing::Source;
+                markdown
+            });
+        } else if !is_markdown && tab.markdown.is_some() {
+            self.drop_previews(id, window, cx);
+        }
+    }
+
+    fn follow_image_rename(
+        &mut self,
+        id: u64,
+        image: Entity<ImageView>,
+        path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        image.update(cx, |image, cx| image.set_path(path.clone(), cx));
+        let watch = (!self.folder_watch_covers(&path))
+            .then(|| Watch::image(&image, cx))
+            .flatten();
+        if let Some((pane, index)) = self.locate_tab(id)
+            && let Some(pane) = self.panes.get_mut(pane)
+        {
+            pane.tabs[index]._watch = watch;
+        }
+    }
+
+    fn reopen_tab(&mut self, id: u64, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let had_focus = self.locate_tab(id).is_some_and(|(pane, index)| {
+            self.panes[pane].tabs[index]
+                .content_focus_handle(cx)
+                .is_some_and(|handle| handle.contains_focused(window, cx))
+        });
+        self.drop_previews(id, window, cx);
+        let needs_own_watch = !self.folder_watch_covers(&path);
+        let Some((pane, index)) = self.locate_tab(id) else {
+            return;
+        };
+        let preview = self.panes[pane].tabs[index].preview;
+        let mut tab = new_file_tab(path, preview, None, needs_own_watch, window, cx);
+        tab.id = id;
+        let focus = tab.content_focus_handle(cx).filter(|_| had_focus);
+        self.panes.get_mut(pane).expect("pane exists").tabs[index] = tab;
+        if let Some(focus) = focus {
+            window.focus(&focus, cx);
+        }
+    }
+
     fn close_tabs_of_missing_files(
         &mut self,
-        moved: &[(u64, Entity<FileView>, PathBuf)],
+        moved: &[(u64, PathBuf)],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -102,11 +161,11 @@ impl Workspace {
             .panes
             .values()
             .flat_map(|pane| &pane.tabs)
-            .filter(|tab| !moved.iter().any(|(id, ..)| *id == tab.id))
+            .filter(|tab| !moved.iter().any(|(id, _)| *id == tab.id))
             .filter_map(|tab| {
-                let file = tab.file()?.read(cx);
+                let path = tab.path(cx)?;
                 let replaced =
-                    !file.is_dirty() && moved.iter().any(|(.., path)| path == file.path());
+                    tab.dirty_file(cx).is_none() && moved.iter().any(|(_, moved)| moved == path);
                 let content = tab.content_focus_handle(cx)?;
                 replaced.then_some((tab.id, content))
             })

@@ -226,7 +226,7 @@ impl Panes {
         let has_file = |id: &PaneId| {
             self.panes
                 .get(id)
-                .is_some_and(|pane| pane.tabs.iter().any(|tab| tab.file().is_some()))
+                .is_some_and(|pane| pane.tabs.iter().any(Tab::shows_file))
         };
         self.last_file_pane
             .filter(has_file)

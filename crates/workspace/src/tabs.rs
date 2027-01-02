@@ -8,6 +8,7 @@ use gpui::{
     Window,
 };
 use highlight::Language;
+use image_view::ImageView;
 use session::{Command, Session};
 
 use crate::pane_tree::{Axis, Direction, Layout, PaneId};
@@ -56,6 +57,7 @@ pub(super) enum Showing {
 pub(super) enum TabContent {
     Terminal(Entity<TerminalView>),
     File(Entity<FileView>),
+    Image(Entity<ImageView>),
     SidePreview(SidePreview),
     Architecture(Entity<ArchitectureView>),
     Failed(StartFailure),
@@ -116,6 +118,7 @@ impl Tab {
         match &self.content {
             TabContent::Terminal(terminal) => Some(terminal),
             TabContent::File(_)
+            | TabContent::Image(_)
             | TabContent::SidePreview(_)
             | TabContent::Architecture(_)
             | TabContent::Failed(_) => None,
@@ -126,10 +129,37 @@ impl Tab {
         match &self.content {
             TabContent::File(file) => Some(file),
             TabContent::Terminal(_)
+            | TabContent::Image(_)
             | TabContent::SidePreview(_)
             | TabContent::Architecture(_)
             | TabContent::Failed(_) => None,
         }
+    }
+
+    pub(super) fn image(&self) -> Option<&Entity<ImageView>> {
+        match &self.content {
+            TabContent::Image(image) => Some(image),
+            TabContent::Terminal(_)
+            | TabContent::File(_)
+            | TabContent::SidePreview(_)
+            | TabContent::Architecture(_)
+            | TabContent::Failed(_) => None,
+        }
+    }
+
+    pub(super) fn path<'a>(&self, cx: &'a App) -> Option<&'a Path> {
+        match &self.content {
+            TabContent::File(file) => Some(file.read(cx).path()),
+            TabContent::Image(image) => Some(image.read(cx).path()),
+            TabContent::Terminal(_)
+            | TabContent::SidePreview(_)
+            | TabContent::Architecture(_)
+            | TabContent::Failed(_) => None,
+        }
+    }
+
+    pub(super) fn shows_file(&self) -> bool {
+        self.file().is_some() || self.image().is_some()
     }
 
     pub(super) fn previewing(&self) -> Option<&Entity<MarkdownView>> {
@@ -146,6 +176,7 @@ impl Tab {
                 Some(view) => view.read(cx).focus_handle().clone(),
                 None => file.read(cx).focus_handle().clone(),
             }),
+            TabContent::Image(image) => Some(image.read(cx).focus_handle().clone()),
             TabContent::SidePreview(side) => Some(side.view.read(cx).focus_handle().clone()),
             TabContent::Architecture(view) => Some(view.read(cx).focus_handle().clone()),
             TabContent::Failed(_) => None,
@@ -170,6 +201,7 @@ impl Tab {
         match &self.content {
             TabContent::Terminal(terminal) => terminal.read(cx).label().to_owned(),
             TabContent::File(file) => file.read(cx).title(cx),
+            TabContent::Image(image) => image.read(cx).title(cx),
             TabContent::SidePreview(side) => (texts(cx).side_preview_title)(&side.name),
             TabContent::Architecture(_) => texts(cx).architecture_tab_title.to_owned(),
             TabContent::Failed(_) => texts(cx).failed_tab_title.to_owned(),
@@ -177,14 +209,16 @@ impl Tab {
     }
 
     pub(super) fn tooltip(&self, cx: &App) -> String {
+        if let Some(path) = self.path(cx) {
+            return tilde_path(path, cx.global::<Launch>().home.as_deref());
+        }
         match &self.content {
-            TabContent::File(file) => {
-                tilde_path(file.read(cx).path(), cx.global::<Launch>().home.as_deref())
-            }
             TabContent::Terminal(terminal) => terminal.read(cx).tooltip(),
-            TabContent::SidePreview(_) | TabContent::Architecture(_) | TabContent::Failed(_) => {
-                self.title(cx)
-            }
+            TabContent::File(_)
+            | TabContent::Image(_)
+            | TabContent::SidePreview(_)
+            | TabContent::Architecture(_)
+            | TabContent::Failed(_) => self.title(cx),
         }
     }
 }
@@ -219,7 +253,10 @@ impl Workspace {
                 terminal.update(cx, |terminal, cx| terminal.cancel_selection_drag(cx))
             }
             TabContent::File(file) => file.update(cx, |file, cx| file.end_drag(cx)),
-            TabContent::SidePreview(_) | TabContent::Architecture(_) | TabContent::Failed(_) => {}
+            TabContent::Image(_)
+            | TabContent::SidePreview(_)
+            | TabContent::Architecture(_)
+            | TabContent::Failed(_) => {}
         }
     }
 
@@ -301,7 +338,7 @@ impl Workspace {
         let existing = self.panes[pane_id]
             .tabs
             .iter()
-            .position(|tab| tab.file().is_some_and(|file| file.read(cx).path() == path));
+            .position(|tab| tab.path(cx) == Some(path.as_path()));
         let index = match existing {
             Some(index) => {
                 if !preview {
@@ -620,6 +657,9 @@ pub(super) fn new_file_tab(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> Tab {
+    if image_view::is_image(&path) {
+        return new_image_tab(path, preview, needs_own_watch, cx);
+    }
     let (file, events, watch) = new_file_tab_parts(path, position, needs_own_watch, window, cx);
     let markdown = new_markdown(&file, window, cx);
     Tab {
@@ -628,6 +668,28 @@ pub(super) fn new_file_tab(
         markdown,
         preview,
         _events: Some(events),
+        _watch: watch,
+    }
+}
+
+fn new_image_tab(
+    path: PathBuf,
+    preview: bool,
+    needs_own_watch: bool,
+    cx: &mut Context<Workspace>,
+) -> Tab {
+    let image = cx.new(|cx| ImageView::new(path, cx));
+    let watch = if needs_own_watch {
+        Watch::image(&image, cx)
+    } else {
+        None
+    };
+    Tab {
+        id: next_tab_id(),
+        content: TabContent::Image(image),
+        markdown: None,
+        preview,
+        _events: None,
         _watch: watch,
     }
 }
