@@ -289,11 +289,11 @@ impl Workspace {
         let body = match active.map(|tab| &tab.content) {
             Some(TabContent::Terminal(terminal)) => div().size_full().child(terminal.clone()),
             Some(TabContent::File(file)) => match active.and_then(Tab::previewing) {
-                Some(view) => div().size_full().child(view.clone()),
+                Some(view) => div().size_full().child(view.element()),
                 None => div().size_full().child(file.clone()),
             },
             Some(TabContent::Image(image)) => div().size_full().child(image.clone()),
-            Some(TabContent::SidePreview(side)) => div().size_full().child(side.view.clone()),
+            Some(TabContent::SidePreview(side)) => div().size_full().child(side.view.element()),
             Some(TabContent::Architecture(view)) => div().size_full().child(view.clone()),
             Some(TabContent::Failed(failure)) => {
                 let message = failure.message(texts(cx));

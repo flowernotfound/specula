@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use architecture_view::{ArchitectureView, Selection};
 use gpui::{
-    App, AppContext, AsyncApp, Context, Entity, EntityId, FocusHandle, Subscription, WeakEntity,
-    Window,
+    AnyElement, App, AppContext, AsyncApp, Context, Entity, EntityId, FocusHandle,
+    IntoElement as _, Subscription, WeakEntity, Window,
 };
 use highlight::Language;
 use image_view::ImageView;
@@ -35,17 +35,74 @@ static NEXT_TAB_ID: AtomicU64 = AtomicU64::new(0);
 pub(super) struct Tab {
     pub(super) id: u64,
     pub(super) content: TabContent,
-    pub(super) markdown: Option<Markdown>,
+    pub(super) rendered: Option<Rendered>,
     pub(super) preview: bool,
     _events: Option<Subscription>,
     pub(super) _watch: Option<Watch>,
 }
 
-pub(super) struct Markdown {
-    pub(super) view: Entity<MarkdownView>,
+pub(super) struct Rendered {
+    pub(super) view: RenderedView,
     pub(super) showing: Showing,
     pub(super) conflicted: bool,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: Vec<Subscription>,
+}
+
+#[derive(Clone)]
+pub(super) enum RenderedView {
+    Markdown(Entity<MarkdownView>),
+    Svg(Entity<ImageView>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RenderedKind {
+    Markdown,
+    Svg,
+}
+
+impl RenderedKind {
+    pub(super) fn of(path: &Path) -> Option<RenderedKind> {
+        let is_svg = path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("svg"));
+        if is_svg {
+            Some(RenderedKind::Svg)
+        } else if Language::from_path(path) == Some(Language::Markdown) {
+            Some(RenderedKind::Markdown)
+        } else {
+            None
+        }
+    }
+}
+
+impl RenderedView {
+    pub(super) fn kind(&self) -> RenderedKind {
+        match self {
+            RenderedView::Markdown(_) => RenderedKind::Markdown,
+            RenderedView::Svg(_) => RenderedKind::Svg,
+        }
+    }
+
+    pub(super) fn markdown(&self) -> Option<&Entity<MarkdownView>> {
+        match self {
+            RenderedView::Markdown(view) => Some(view),
+            RenderedView::Svg(_) => None,
+        }
+    }
+
+    pub(super) fn focus_handle(&self, cx: &App) -> FocusHandle {
+        match self {
+            RenderedView::Markdown(view) => view.read(cx).focus_handle().clone(),
+            RenderedView::Svg(view) => view.read(cx).focus_handle().clone(),
+        }
+    }
+
+    pub(super) fn element(&self) -> AnyElement {
+        match self {
+            RenderedView::Markdown(view) => view.clone().into_any_element(),
+            RenderedView::Svg(view) => view.clone().into_any_element(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,16 +158,11 @@ impl fmt::Display for StartFailure {
 }
 
 pub(super) struct SidePreview {
-    pub(super) view: Entity<MarkdownView>,
+    pub(super) view: RenderedView,
     pub(super) source_tab: u64,
     /// The name of the file that the preview shows.
     pub(super) name: String,
-    _sync: ScrollSync,
-}
-
-struct ScrollSync {
-    _source: Subscription,
-    _preview: Subscription,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl Tab {
@@ -162,22 +214,22 @@ impl Tab {
         self.file().is_some() || self.image().is_some()
     }
 
-    pub(super) fn previewing(&self) -> Option<&Entity<MarkdownView>> {
-        self.markdown
+    pub(super) fn previewing(&self) -> Option<&RenderedView> {
+        self.rendered
             .as_ref()
-            .filter(|markdown| markdown.showing == Showing::Preview)
-            .map(|markdown| &markdown.view)
+            .filter(|rendered| rendered.showing == Showing::Preview)
+            .map(|rendered| &rendered.view)
     }
 
     pub(super) fn content_focus_handle(&self, cx: &App) -> Option<FocusHandle> {
         match &self.content {
             TabContent::Terminal(terminal) => Some(terminal.read(cx).focus_handle().clone()),
             TabContent::File(file) => Some(match self.previewing() {
-                Some(view) => view.read(cx).focus_handle().clone(),
+                Some(view) => view.focus_handle(cx),
                 None => file.read(cx).focus_handle().clone(),
             }),
             TabContent::Image(image) => Some(image.read(cx).focus_handle().clone()),
-            TabContent::SidePreview(side) => Some(side.view.read(cx).focus_handle().clone()),
+            TabContent::SidePreview(side) => Some(side.view.focus_handle(cx)),
             TabContent::Architecture(view) => Some(view.read(cx).focus_handle().clone()),
             TabContent::Failed(_) => None,
         }
@@ -277,8 +329,8 @@ impl Workspace {
         let pane = self.panes.get_mut(pane_id).expect("pane exists");
         pane.active = index;
         if let Some(position) = position {
-            if let Some(markdown) = pane.tabs[index].markdown.as_mut() {
-                markdown.showing = Showing::Source;
+            if let Some(rendered) = pane.tabs[index].rendered.as_mut() {
+                rendered.showing = Showing::Source;
             }
             if let Some(file) = pane.tabs[index].file() {
                 file.update(cx, |file, cx| file.reveal(position, match_chars, cx));
@@ -661,11 +713,11 @@ pub(super) fn new_file_tab(
         return new_image_tab(path, preview, needs_own_watch, cx);
     }
     let (file, events, watch) = new_file_tab_parts(path, position, needs_own_watch, window, cx);
-    let markdown = new_markdown(&file, window, cx);
+    let rendered = new_rendered(&file, window, cx);
     Tab {
         id: next_tab_id(),
         content: TabContent::File(file),
-        markdown,
+        rendered,
         preview,
         _events: Some(events),
         _watch: watch,
@@ -687,7 +739,7 @@ fn new_image_tab(
     Tab {
         id: next_tab_id(),
         content: TabContent::Image(image),
-        markdown: None,
+        rendered: None,
         preview,
         _events: None,
         _watch: watch,
@@ -726,6 +778,41 @@ pub(super) fn new_side_preview_tab(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> Tab {
+    let path = file.read(cx).path();
+    let name = path
+        .file_name()
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+    let (view, subscriptions) = match RenderedKind::of(path) {
+        Some(RenderedKind::Svg) => {
+            let (view, text) = new_svg_view(file, cx);
+            (RenderedView::Svg(view), vec![text])
+        }
+        _ => {
+            let (view, sync) = new_synced_markdown_view(source_tab, file, window, cx);
+            (RenderedView::Markdown(view), sync)
+        }
+    };
+    Tab {
+        id: next_tab_id(),
+        content: TabContent::SidePreview(SidePreview {
+            view,
+            source_tab,
+            name,
+            _subscriptions: subscriptions,
+        }),
+        rendered: None,
+        preview: false,
+        _events: None,
+        _watch: None,
+    }
+}
+
+fn new_synced_markdown_view(
+    source_tab: u64,
+    file: &Entity<FileView>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> (Entity<MarkdownView>, Vec<Subscription>) {
     let view = cx.new(|cx| MarkdownView::new(file, cx));
     let line = file.read(cx).saved_position().top_line;
     view.update(cx, |view, cx| view.sync_to_top_line(line, cx));
@@ -750,27 +837,49 @@ pub(super) fn new_side_preview_tab(
             MarkdownViewEvent::Scrolled => workspace.sync_source_to_preview(source_tab, view, cx),
         },
     );
-    let name = file
-        .read(cx)
-        .path()
-        .file_name()
-        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-    Tab {
-        id: next_tab_id(),
-        content: TabContent::SidePreview(SidePreview {
-            view,
-            source_tab,
-            name,
-            _sync: ScrollSync {
-                _source: source,
-                _preview: preview,
-            },
-        }),
-        markdown: None,
-        preview: false,
-        _events: None,
-        _watch: None,
-    }
+    (view, vec![source, preview])
+}
+
+fn new_svg_view(
+    file: &Entity<FileView>,
+    cx: &mut Context<Workspace>,
+) -> (Entity<ImageView>, Subscription) {
+    let path = file.read(cx).path().to_path_buf();
+    let view = cx.new(|cx| ImageView::svg(path, cx));
+    let picture = view.downgrade();
+    let mut passed = None;
+    let mut pass_text = move |file: &Entity<FileView>, cx: &mut App| {
+        let file = file.read(cx);
+        let current = match file.failure() {
+            Some(failure) => Err(failure.clone()),
+            None => Ok(file.content_version()),
+        };
+        if passed.as_ref() == Some(&current) {
+            return;
+        }
+        match &current {
+            Err(failure) => {
+                let failure = failure.clone();
+                picture
+                    .update(cx, |view, cx| {
+                        view.set_svg_unavailable(move |cx| failure.message(cx), cx)
+                    })
+                    .ok();
+            }
+            Ok(_) => {
+                let Some(text) = file.text() else {
+                    return;
+                };
+                picture
+                    .update(cx, |view, cx| view.set_svg_text(text, cx))
+                    .ok();
+            }
+        }
+        passed = Some(current);
+    };
+    pass_text(file, cx);
+    let changes = cx.observe(file, move |_, file, cx| pass_text(&file, cx));
+    (view, changes)
 }
 
 pub(super) fn new_architecture_tab(
@@ -782,21 +891,37 @@ pub(super) fn new_architecture_tab(
     Tab {
         id: next_tab_id(),
         content: TabContent::Architecture(view),
-        markdown: None,
+        rendered: None,
         preview: false,
         _events: None,
         _watch: None,
     }
 }
 
-pub(super) fn new_markdown(
+pub(super) fn new_rendered(
     file: &Entity<FileView>,
     window: &mut Window,
     cx: &mut Context<Workspace>,
-) -> Option<Markdown> {
-    if Language::from_path(file.read(cx).path()) != Some(Language::Markdown) {
-        return None;
-    }
+) -> Option<Rendered> {
+    Some(match RenderedKind::of(file.read(cx).path())? {
+        RenderedKind::Markdown => new_rendered_markdown(file, window, cx),
+        RenderedKind::Svg => {
+            let (view, text) = new_svg_view(file, cx);
+            Rendered {
+                view: RenderedView::Svg(view),
+                showing: Showing::Source,
+                conflicted: false,
+                _subscriptions: vec![text, observe_conflicts(file, window, cx)],
+            }
+        }
+    })
+}
+
+fn new_rendered_markdown(
+    file: &Entity<FileView>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Rendered {
     let view = cx.new(|cx| MarkdownView::new(file, cx));
     let link_events = cx.subscribe_in(
         &view,
@@ -806,14 +931,22 @@ pub(super) fn new_markdown(
             MarkdownViewEvent::Scrolled => {}
         },
     );
-    let conflicts = cx.observe_in(file, window, |workspace, file, window, cx| {
-        workspace.switch_to_source_on_new_conflict(&file, window, cx)
-    });
-    Some(Markdown {
-        view,
+    let conflicts = observe_conflicts(file, window, cx);
+    Rendered {
+        view: RenderedView::Markdown(view),
         showing: Showing::Preview,
         conflicted: false,
-        _subscriptions: [link_events, conflicts],
+        _subscriptions: vec![link_events, conflicts],
+    }
+}
+
+fn observe_conflicts(
+    file: &Entity<FileView>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Subscription {
+    cx.observe_in(file, window, |workspace, file, window, cx| {
+        workspace.switch_to_source_on_new_conflict(&file, window, cx)
     })
 }
 
@@ -836,7 +969,7 @@ pub(super) fn start_tab_or_failure(
         Tab {
             id: next_tab_id(),
             content: TabContent::Failed(error),
-            markdown: None,
+            rendered: None,
             preview: false,
             _events: None,
             _watch: None,
@@ -862,7 +995,7 @@ pub(super) fn start_tab(
     Ok(Tab {
         id: next_tab_id(),
         content: TabContent::Terminal(terminal),
-        markdown: None,
+        rendered: None,
         preview: false,
         _events: Some(events),
         _watch: None,

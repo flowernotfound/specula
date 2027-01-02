@@ -31,6 +31,8 @@ mod renaming;
 mod render;
 mod restoring;
 mod sidebar_frame;
+#[cfg(test)]
+mod svg_tests;
 mod tab_drag;
 mod tabs;
 #[cfg(any(test, feature = "test-support"))]

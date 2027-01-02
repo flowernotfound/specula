@@ -33,7 +33,7 @@ use super::sidebar_frame::{
     SIDEBAR_DEFAULT_WIDTH_PX, SIDEBAR_MODE_BAR_HEIGHT_PX, SIDEBAR_MODE_BUTTON_PX,
     SIDEBAR_MODE_FRAME_PADDING_PX, SIDEBAR_MODE_INSET_PX,
 };
-use super::tabs::{Tab, TabContent};
+use super::tabs::{RenderedView, Tab, TabContent};
 use super::terminal_area;
 use super::title_bar::{OnTitleBarPress, TitleBarPress};
 use super::watching::OnFileWatchBatch;
@@ -721,8 +721,9 @@ pub fn file_tab_preview_views(cx: &mut TestAppContext) -> Vec<Entity<MarkdownVie
             .leaves()
             .into_iter()
             .flat_map(|pane| &workspace.panes[pane].tabs)
-            .filter_map(|tab| tab.markdown.as_ref())
-            .map(|markdown| markdown.view.clone())
+            .filter_map(|tab| tab.rendered.as_ref())
+            .filter_map(|rendered| rendered.view.markdown())
+            .cloned()
             .collect()
     })
 }
@@ -735,8 +736,29 @@ pub fn side_preview_views(cx: &mut TestAppContext) -> Vec<Entity<MarkdownView>> 
             .into_iter()
             .flat_map(|pane| &workspace.panes[pane].tabs)
             .filter_map(|tab| match &tab.content {
-                TabContent::SidePreview(side) => Some(side.view.clone()),
+                TabContent::SidePreview(side) => side.view.markdown().cloned(),
                 _ => None,
+            })
+            .collect()
+    })
+}
+
+/// The pictures of the SVG file tabs and side previews of the first window, in pane order, then
+/// tab order.
+pub fn svg_views(cx: &mut TestAppContext) -> Vec<Entity<ImageView>> {
+    with_workspace(cx, |workspace, _, _| {
+        workspace
+            .panes
+            .leaves()
+            .into_iter()
+            .flat_map(|pane| &workspace.panes[pane].tabs)
+            .filter_map(|tab| match &tab.content {
+                TabContent::SidePreview(side) => Some(&side.view),
+                _ => tab.rendered.as_ref().map(|rendered| &rendered.view),
+            })
+            .filter_map(|view| match view {
+                RenderedView::Svg(view) => Some(view.clone()),
+                RenderedView::Markdown(_) => None,
             })
             .collect()
     })
@@ -1320,7 +1342,7 @@ pub fn source_tab(cx: &mut TestAppContext) -> (PaneId, u64) {
                 state
                     .tabs
                     .iter()
-                    .find(|tab| tab.markdown.is_some())
+                    .find(|tab| tab.rendered.is_some())
                     .map(|tab| (*pane, tab.id))
             })
             .expect("the source tab exists")
