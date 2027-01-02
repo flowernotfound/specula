@@ -6,8 +6,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    Bounds, Entity, Modifiers, MouseButton, PinchEvent, Pixels, RenderImage, ScrollDelta,
-    ScrollEvent, TestAppContext, VisualTestContext, point, px, size,
+    AppContext as _, Bounds, Entity, Modifiers, MouseButton, PinchEvent, Pixels, RenderImage,
+    ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px, size,
 };
 use tempfile::TempDir;
 use ui::test_support::{assert_eventually_in, draw, is_drawn};
@@ -388,12 +388,12 @@ fn only_the_latest_load_is_shown(cx: &mut TestAppContext) {
     assert_eq!(width_of(&view, cx), Some(60));
 }
 
-// Summary: A file that is not an image shows the failure and its reason, also when a reload finds
-// it so, and the next reload recovers.
+// Summary: A file that cannot be decoded shows the failure and the decoder's reason, also when a
+// reload finds it so, and the next reload recovers.
 #[gpui::test]
 fn a_broken_file_shows_why_and_recovers(cx: &mut TestAppContext) {
-    // Arrange: A file with the extension of an image that holds text.
-    let (_dir, path) = file("a.png", b"not an image\n");
+    // Arrange: A PNG cut short.
+    let (_dir, path) = file("a.png", &png(40, 20)[..20]);
 
     // Act: Open it.
     let (view, cx) = open(cx, &path);
@@ -404,7 +404,7 @@ fn a_broken_file_shows_why_and_recovers(cx: &mut TestAppContext) {
         "image-view-failed:Couldn't load the image".to_string()
     ));
     let reason = view.read_with(cx, |view, _| match &view.state {
-        State::Failed(reason) => reason.to_string(),
+        State::Failed(Failure::Unreadable(reason)) => reason.to_string(),
         _ => String::new(),
     });
     assert!(!reason.is_empty());
@@ -456,4 +456,448 @@ fn the_bar_shows_the_size_and_zoom(cx: &mut TestAppContext) {
 
     // Assert: The bar has the new zoom.
     assert!(is_drawn(cx, "image-view-zoom:60%".to_string()));
+}
+
+fn resize(cx: &mut VisualTestContext, width: f32, height: f32) {
+    cx.simulate_resize(size(px(width), px(height)));
+    draw(cx);
+}
+
+fn picture(cx: &mut VisualTestContext) -> Bounds<Pixels> {
+    bounds(cx, "image-view-picture")
+}
+
+fn rect(x: f32, y: f32, width: f32, height: f32) -> Bounds<Pixels> {
+    Bounds::new(point(px(x), px(y)), size(px(width), px(height)))
+}
+
+fn pinch(cx: &mut VisualTestContext, position: Point<Pixels>, delta: f32) {
+    cx.simulate_mouse_move(position, None, Modifiers::default());
+    cx.simulate_event(PinchEvent {
+        position,
+        delta,
+        ..Default::default()
+    });
+    draw(cx);
+}
+
+fn scroll(cx: &mut VisualTestContext, x: f32, y: f32, modifiers: Modifiers) {
+    let position = point(px(400.0), px(300.0));
+    cx.simulate_mouse_move(position, None, Modifiers::default());
+    cx.simulate_event(ScrollEvent {
+        position,
+        delta: ScrollDelta::Pixels(point(px(x), px(y))),
+        modifiers,
+        ..Default::default()
+    });
+    draw(cx);
+}
+
+fn drag(cx: &mut VisualTestContext, x: f32, y: f32) {
+    let from = point(px(400.0), px(300.0));
+    cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(
+        from + point(px(x), px(y)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    cx.simulate_mouse_up(from, MouseButton::Left, Modifiers::default());
+    draw(cx);
+}
+
+// Summary: An image the user has not zoomed or moved is fitted and centered again when the area
+// changes its size, also after a reset.
+#[gpui::test]
+fn an_untouched_view_is_fitted_again_on_resize(cx: &mut TestAppContext) {
+    // Arrange: An image that is shrunk to half.
+    let (_dir, path) = file("a.png", &png(1600, 400));
+    let (_view, cx) = open(cx, &path);
+
+    // Act: Narrow the window.
+    resize(cx, 400.0, 628.0);
+
+    // Assert: The image fits the new area in its middle.
+    assert_eq!(picture(cx), rect(0.0, 250.0, 400.0, 100.0));
+
+    // Act: Widen it past the size of the image.
+    resize(cx, 2000.0, 628.0);
+
+    // Assert: The image is at its own size in the middle.
+    assert_eq!(picture(cx), rect(200.0, 100.0, 1600.0, 400.0));
+
+    // Act: Zoom, reset, then narrow the window.
+    keys(cx, "cmd-=", 1);
+    keys(cx, "cmd-0", 1);
+    resize(cx, 400.0, 628.0);
+
+    // Assert: The image follows the area again.
+    assert_eq!(picture(cx), rect(0.0, 250.0, 400.0, 100.0));
+}
+
+// Summary: A click, and a scroll and a drag that move nothing, leave the view following the area.
+#[gpui::test]
+fn input_that_moves_nothing_keeps_the_view_following(cx: &mut TestAppContext) {
+    // Arrange: An image that fits the area.
+    let (_dir, path) = file("a.png", &png(1600, 400));
+    let (_view, cx) = open(cx, &path);
+
+    // Act: Scroll, drag and click, then narrow the window.
+    scroll(cx, -30.0, -20.0, Modifiers::default());
+    drag(cx, 50.0, 40.0);
+    drag(cx, 0.0, 0.0);
+    resize(cx, 400.0, 628.0);
+
+    // Assert: The image fits the new area.
+    assert_eq!(picture(cx), rect(0.0, 250.0, 400.0, 100.0));
+}
+
+// Summary: After the user zooms by keys, pinch or command scroll, a resize keeps the zoom.
+#[gpui::test]
+fn a_zoomed_view_keeps_its_zoom_on_resize(cx: &mut TestAppContext) {
+    // Arrange: An image at its own size, and each way of zooming it.
+    type Zoom = fn(&mut VisualTestContext);
+    let cases: [(&str, Zoom); 3] = [
+        ("keys", |cx| keys(cx, "cmd-=", 1)),
+        ("pinch", |cx| pinch(cx, point(px(400.0), px(300.0)), 0.2)),
+        ("command scroll", |cx| {
+            scroll(cx, 0.0, 200.0 * 1.2_f32.log2(), Modifiers::command())
+        }),
+    ];
+    let (_dir, path) = file("a.png", &png(40, 20));
+    for (name, act) in cases {
+        cx.update(|cx| cx.clear_key_bindings());
+        let (view, cx) = open(cx, &path);
+
+        // Act: Zoom, then resize.
+        act(cx);
+        resize(cx, 400.0, 428.0);
+
+        // Assert: The zoom is the chosen one, and the image is in the middle.
+        assert!((zoom(&view, cx) - 1.2).abs() < 1e-4, "{name}");
+        assert_eq!(picture(cx).center(), point(px(200.0), px(200.0)), "{name}");
+    }
+}
+
+// Summary: After the user moves an image by scroll or drag, a resize and a reload of the same size
+// keep the zoom and position.
+#[gpui::test]
+fn a_moved_view_is_kept_on_resize_and_reload(cx: &mut TestAppContext) {
+    // Arrange: An image enlarged to 1600 by 1200, then scrolled and dragged off center.
+    let (_dir, path) = file("a.png", &png(800, 600));
+    let (view, cx) = open(cx, &path);
+    pinch(cx, point(px(400.0), px(300.0)), 1.0);
+    scroll(cx, -30.0, -20.0, Modifiers::default());
+    drag(cx, 10.0, 5.0);
+    assert_eq!(picture(cx), rect(-420.0, -315.0, 1600.0, 1200.0));
+
+    // Act: Resize.
+    resize(cx, 700.0, 528.0);
+
+    // Assert: The zoom and position are kept.
+    assert_eq!(picture(cx), rect(-420.0, -315.0, 1600.0, 1200.0));
+
+    // Act: Rewrite the file with an image of the same size and reload.
+    let old = image_of(&view, cx);
+    fs::write(&path, png(800, 600)).unwrap();
+    view.update(cx, |view, cx| view.reload(cx));
+    assert_eventually_in(&view, cx, "the image was not reloaded", |view| {
+        view.loaded_image().is_some_and(|image| image.id != old.id)
+    });
+    draw(cx);
+
+    // Assert: The zoom and position are kept.
+    assert_eq!(picture(cx), rect(-420.0, -315.0, 1600.0, 1200.0));
+}
+
+// Summary: A reload of the same size leaves an untouched view following the area.
+#[gpui::test]
+fn a_reload_keeps_an_untouched_view_following(cx: &mut TestAppContext) {
+    // Arrange: A reloaded image.
+    let (_dir, path) = file("a.png", &png(1600, 400));
+    let (view, cx) = open(cx, &path);
+    let old = image_of(&view, cx);
+    view.update(cx, |view, cx| view.reload(cx));
+    assert_eventually_in(&view, cx, "the image was not reloaded", |view| {
+        view.loaded_image().is_some_and(|image| image.id != old.id)
+    });
+    draw(cx);
+
+    // Act: Narrow the window.
+    resize(cx, 400.0, 628.0);
+
+    // Assert: The image fits the new area.
+    assert_eq!(picture(cx), rect(0.0, 250.0, 400.0, 100.0));
+}
+
+// Summary: An image more than ten times the area fits entirely at first, and zooming out goes back
+// no further than that.
+#[gpui::test]
+fn a_huge_image_fits_below_the_smallest_zoom(cx: &mut TestAppContext) {
+    // Arrange: An image 25 times as wide as the area.
+    let (_dir, path) = file("a.png", &png(20000, 100));
+
+    // Act: Open it.
+    let (view, cx) = open(cx, &path);
+
+    // Assert: The whole width is shown.
+    assert_eq!(zoom(&view, cx), 0.04);
+    assert_eq!(picture(cx), rect(0.0, 298.0, 800.0, 4.0));
+
+    // Act: Zoom in once, then out far past the fit.
+    keys(cx, "cmd-=", 1);
+    keys(cx, "cmd--", 10);
+
+    // Assert: It stops at the fitting zoom.
+    assert_eq!(zoom(&view, cx), 0.04);
+}
+
+// Summary: Bytes of no raster format, SVG included, fail as an unsupported format under an image
+// extension.
+#[gpui::test]
+fn an_unsupported_format_is_said_so(cx: &mut TestAppContext) {
+    // Arrange: A text and an SVG, each named as a PNG.
+    let cases: [&[u8]; 3] = [
+        b"not an image\n",
+        b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"4\" height=\"4\"/>",
+        b"",
+    ];
+    for bytes in cases {
+        let (_dir, path) = file("a.png", bytes);
+        cx.update(|cx| cx.clear_key_bindings());
+
+        // Act: Open it.
+        let (view, cx) = open(cx, &path);
+
+        // Assert: The reason names the format.
+        assert!(view.read_with(cx, |view, _| view.loaded_image().is_none()));
+        assert!(is_drawn(
+            cx,
+            "image-view-error:This isn't a supported image format.".to_string()
+        ));
+    }
+}
+
+// Summary: Every extension shown as an image has the image icon.
+#[test]
+fn every_image_extension_has_the_image_icon() {
+    for extension in EXTENSIONS {
+        // Act & Assert: The icon of a file with the extension is the image icon.
+        let name = format!("a.{extension}");
+        assert_eq!(
+            ui::assets::file_icon(Path::new(&name)),
+            ui::assets::Icon::Image,
+            "{name}"
+        );
+    }
+}
+
+/// Puts the view away from the top left of the window.
+struct Offset(Entity<ImageView>);
+
+impl Render for Offset {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .pl(px(100.0))
+            .pt(px(50.0))
+            .child(self.0.clone())
+    }
+}
+
+fn open_offset<'a>(
+    cx: &'a mut TestAppContext,
+    path: &Path,
+) -> (Entity<ImageView>, &'a mut VisualTestContext) {
+    cx.update(|cx| {
+        ui::test_support::install_defaults(cx);
+        bind_keys(cx);
+    });
+    let path = path.to_path_buf();
+    let window = cx.open_window(size(px(WIDTH), px(HEIGHT)), |_, cx| {
+        Offset(cx.new(|cx| ImageView::new(path, cx)))
+    });
+    let view = window
+        .root(cx)
+        .unwrap()
+        .read_with(cx, |root, _| root.0.clone());
+    let cx = VisualTestContext::from_window(*window, cx).into_mut();
+    assert_eventually_in(&view, cx, "the image was not loaded", |view| {
+        !view.is_loading()
+    });
+    cx.update(|window, cx| {
+        let handle = view.read(cx).focus_handle().clone();
+        window.focus(&handle, cx);
+        window.activate_window();
+    });
+    draw(cx);
+    (view, cx)
+}
+
+// Summary: An area away from the top left of the window has the image in its own middle.
+#[gpui::test]
+fn the_image_is_placed_from_the_origin_of_the_area(cx: &mut TestAppContext) {
+    // Arrange: An image twice as wide as the area of 700 by 550.
+    let (_dir, path) = file("a.png", &png(1400, 400));
+
+    // Act: Open it in the offset view.
+    let (_view, cx) = open_offset(cx, &path);
+
+    // Assert: The picture is centered from the corner of the area at (100, 50).
+    assert_eq!(
+        bounds(cx, "image-view-area"),
+        rect(100.0, 50.0, 700.0, 550.0)
+    );
+    assert_eq!(picture(cx), rect(100.0, 225.0, 700.0, 200.0));
+}
+
+// Summary: In an area away from the top left of the window, pinching and scrolling with the command
+// key keep the pixel under the pointer.
+#[gpui::test]
+fn the_pointer_anchor_is_taken_from_the_origin_of_the_area(cx: &mut TestAppContext) {
+    // Arrange: An image that fills the area, and a pointer away from the center.
+    let (_dir, path) = file("a.png", &png(700, 550));
+    let (view, cx) = open_offset(cx, &path);
+    let pointer = point(px(300.0), px(200.0));
+
+    // Act: Pinch to twice the size.
+    pinch(cx, pointer, 1.0);
+
+    // Assert: The same pixel is under the pointer.
+    assert_eq!(zoom(&view, cx), 2.0);
+    assert_close(pixel_at(&view, cx, pointer), (200.0, 150.0));
+
+    // Act: Scroll up by one doubling with the command key.
+    cx.simulate_event(ScrollEvent {
+        position: pointer,
+        delta: ScrollDelta::Pixels(point(px(0.0), px(200.0))),
+        modifiers: Modifiers::command(),
+        ..Default::default()
+    });
+    draw(cx);
+
+    // Assert: The same pixel is still under the pointer.
+    assert_eq!(zoom(&view, cx), 4.0);
+    assert_close(pixel_at(&view, cx, pointer), (200.0, 150.0));
+}
+
+// Summary: The zoom keys keep the pixel at the center of the area.
+#[gpui::test]
+fn the_zoom_keys_keep_the_center_of_the_area(cx: &mut TestAppContext) {
+    // Arrange: An overflowing image moved off its middle, in the offset view.
+    let (_dir, path) = file("a.png", &png(700, 550));
+    let (view, cx) = open_offset(cx, &path);
+    let center = point(px(450.0), px(325.0));
+    pinch(cx, center, 1.0);
+    cx.simulate_event(ScrollEvent {
+        position: center,
+        delta: ScrollDelta::Pixels(point(px(-100.0), px(-60.0))),
+        ..Default::default()
+    });
+    draw(cx);
+    let before = pixel_at(&view, cx, center);
+
+    // Act: Zoom in.
+    keys(cx, "cmd-=", 1);
+
+    // Assert: The same pixel is at the center.
+    assert_close(pixel_at(&view, cx, center), before);
+
+    // Act: Zoom out.
+    keys(cx, "cmd--", 1);
+
+    // Assert: The same pixel is at the center.
+    assert_close(pixel_at(&view, cx, center), before);
+}
+
+// Summary: The pointer no longer moves the image after the button is released, even when it comes
+// back with the button held.
+#[gpui::test]
+fn releasing_the_button_ends_the_drag(cx: &mut TestAppContext) {
+    // Arrange: An overflowing image that has been dragged.
+    let (_dir, path) = file("a.png", &png(800, 600));
+    let (_view, cx) = open(cx, &path);
+    pinch(cx, point(px(400.0), px(300.0)), 1.0);
+    drag(cx, 50.0, 40.0);
+    let released = picture(cx);
+
+    // Act: Move with the button held, without pressing it on the image again.
+    cx.simulate_mouse_move(
+        point(px(100.0), px(100.0)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    draw(cx);
+
+    // Assert: The image stays.
+    assert_eq!(picture(cx), released);
+}
+
+// Summary: A file that does not exist from the start shows the failure.
+#[gpui::test]
+fn a_missing_file_shows_the_failure(cx: &mut TestAppContext) {
+    // Arrange: A path with nothing at it.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("none.png");
+
+    // Act: Open it.
+    let (view, cx) = open(cx, &path);
+
+    // Assert: The failure is drawn and the title is the plain name.
+    assert!(is_drawn(
+        cx,
+        "image-view-failed:Couldn't load the image".to_string()
+    ));
+    assert_eq!(view.read_with(cx, |view, cx| view.title(cx)), "none.png");
+}
+
+// Summary: The mark of a deleted file goes away when the file is written again.
+#[gpui::test]
+fn a_file_written_back_loses_the_deleted_mark(cx: &mut TestAppContext) {
+    // Arrange: A shown image whose file is then removed.
+    let (_dir, path) = file("a.png", &png(40, 20));
+    let (view, cx) = open(cx, &path);
+    fs::remove_file(&path).unwrap();
+    view.update(cx, |view, cx| view.reload(cx));
+    assert_eventually_in(&view, cx, "the file was not marked", |view| view.deleted);
+    assert_eq!(
+        view.read_with(cx, |view, cx| view.title(cx)),
+        "a.png (Deleted)"
+    );
+
+    // Act: Write the file again and reload.
+    fs::write(&path, png(40, 20)).unwrap();
+    view.update(cx, |view, cx| view.reload(cx));
+
+    // Assert: The title is the plain name.
+    assert_eventually_in(&view, cx, "the mark stayed", |view| !view.deleted);
+    assert_eq!(view.read_with(cx, |view, cx| view.title(cx)), "a.png");
+}
+
+// Summary: The bar gets the zoom on the next frame, after opening and after a resize.
+#[gpui::test]
+fn the_bar_asks_for_a_frame_for_a_new_zoom(cx: &mut TestAppContext) {
+    // Arrange: A window whose image is not loaded yet.
+    let (_dir, path) = file("a.png", &png(1600, 400));
+    let (view, cx) = show(cx, move |cx| ImageView::new(path, cx));
+    let next_frame = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+    };
+
+    // Act: Let the image load and deliver the frame it asks for.
+    assert_eventually_in(&view, cx, "the image was not loaded", |view| {
+        !view.is_loading()
+    });
+    next_frame(cx);
+
+    // Assert: The bar has the zoom.
+    assert!(is_drawn(cx, "image-view-zoom:50%".to_string()));
+
+    // Act: Narrow the window and deliver the frame.
+    cx.simulate_resize(size(px(400.0), px(628.0)));
+    next_frame(cx);
+
+    // Assert: The bar has the new zoom.
+    assert!(is_drawn(cx, "image-view-zoom:25%".to_string()));
 }

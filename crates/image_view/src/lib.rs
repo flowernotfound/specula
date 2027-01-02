@@ -61,14 +61,30 @@ type Loader = Rc<dyn Fn(PathBuf, &mut App) -> Loading>;
 enum State {
     Loading,
     Loaded(Arc<RenderImage>),
-    Failed(SharedString),
+    Failed(Failure),
+}
+
+#[derive(Clone)]
+enum Failure {
+    UnsupportedFormat,
+    /// With what the reader or the decoder said.
+    Unreadable(SharedString),
+}
+
+#[derive(Clone, Copy)]
+struct Placement {
+    /// The size of the image the viewport was made for.
+    image: Size<f32>,
+    viewport: Viewport,
+    /// Whether the user zoomed or moved the image. Until then the viewport follows the area.
+    chosen_by_user: bool,
 }
 
 pub struct ImageView {
     path: PathBuf,
     state: State,
-    /// With the size of the image it was made for. `None` until the image is first drawn.
-    viewport: Option<(Size<f32>, Viewport)>,
+    /// `None` until the image is first drawn.
+    placement: Option<Placement>,
     has_loaded: bool,
     deleted: bool,
     /// Where the pointer was last, while the left button drags the image.
@@ -99,7 +115,7 @@ impl ImageView {
         let mut view = Self {
             path,
             state: State::Loading,
-            viewport: None,
+            placement: None,
             has_loaded: false,
             deleted: false,
             drag: None,
@@ -164,10 +180,9 @@ impl ImageView {
                 None
             }
             Err(LoadError::Missing(reason) | LoadError::Unreadable(reason)) => {
-                log::warn!("failed to load the image: {reason}");
-                self.deleted = false;
-                Some(State::Failed(reason.into()))
+                Some(self.fail(Failure::Unreadable(reason.into())))
             }
+            Err(LoadError::UnsupportedFormat) => Some(self.fail(Failure::UnsupportedFormat)),
         };
         if let Some(state) = state
             && let State::Loaded(old) = std::mem::replace(&mut self.state, state)
@@ -177,17 +192,28 @@ impl ImageView {
         cx.notify();
     }
 
-    /// `None` until the image has been drawn.
-    pub fn zoom(&self) -> Option<f32> {
-        self.viewport().map(|(_, viewport)| viewport.zoom)
+    fn fail(&mut self, failure: Failure) -> State {
+        match &failure {
+            Failure::UnsupportedFormat => {
+                log::warn!("failed to load the image: unsupported format")
+            }
+            Failure::Unreadable(reason) => log::warn!("failed to load the image: {reason}"),
+        }
+        self.deleted = false;
+        State::Failed(failure)
     }
 
-    fn viewport(&self) -> Option<(Size<f32>, Viewport)> {
+    /// `None` until the image has been drawn.
+    pub fn zoom(&self) -> Option<f32> {
+        self.placement().map(|placement| placement.viewport.zoom)
+    }
+
+    fn placement(&self) -> Option<Placement> {
         let State::Loaded(image) = &self.state else {
             return None;
         };
-        self.viewport
-            .filter(|(made_for, _)| *made_for == pixel_size(image))
+        self.placement
+            .filter(|placement| placement.image == pixel_size(image))
     }
 
     fn area_size(&self) -> Size<f32> {
@@ -202,16 +228,29 @@ impl ImageView {
         point(f32::from(relative.x), f32::from(relative.y))
     }
 
+    /// A change that leaves the viewport as it was does not count as the user's.
     fn change_viewport(
         &mut self,
         cx: &mut Context<Self>,
         change: impl FnOnce(Viewport, Size<f32>, Size<f32>) -> Viewport,
     ) {
         let area = self.area_size();
-        if let Some((image, viewport)) = self.viewport() {
-            self.viewport = Some((image, change(viewport, image, area)));
-            cx.notify();
+        if let Some(placement) = self.placement() {
+            let viewport = change(placement.viewport, placement.image, area);
+            if viewport != placement.viewport {
+                self.placement = Some(Placement {
+                    viewport,
+                    chosen_by_user: true,
+                    ..placement
+                });
+                cx.notify();
+            }
         }
+    }
+
+    fn reset_zoom(&mut self, cx: &mut Context<Self>) {
+        self.placement = None;
+        cx.notify();
     }
 
     fn zoom_by(&mut self, factor: f32, anchor: Point<f32>, cx: &mut Context<Self>) {
@@ -277,14 +316,21 @@ impl ImageView {
         let image = image.clone();
         let pixels = pixel_size(&image);
         let area_size = self.area_size();
-        let viewport = match self.viewport() {
-            Some((_, viewport)) => viewport.clamped(pixels, area_size),
-            None => {
-                window.request_animation_frame();
-                Viewport::initial(pixels, area_size)
-            }
+        let shown = self.placement();
+        let chosen_by_user = shown.is_some_and(|placement| placement.chosen_by_user);
+        let viewport = match shown {
+            Some(placement) if chosen_by_user => placement.viewport.clamped(pixels, area_size),
+            _ => Viewport::initial(pixels, area_size),
         };
-        self.viewport = Some((pixels, viewport));
+        // The bar is rendered before the area is known, so a new zoom needs another frame.
+        if shown.is_none_or(|placement| placement.viewport.zoom != viewport.zoom) {
+            window.request_animation_frame();
+        }
+        self.placement = Some(Placement {
+            image: pixels,
+            viewport,
+            chosen_by_user,
+        });
         let picture = Bounds::new(
             area.origin + point(px(viewport.offset.x), px(viewport.offset.y)),
             size(
@@ -412,18 +458,19 @@ impl Render for ImageView {
                 .on_action(cx.listener(|this, _: &ImageZoomOut, _, cx| {
                     this.zoom_at_center(1.0 / ZOOM_STEP, cx)
                 }))
-                .on_action(cx.listener(|this, _: &ImageResetZoom, _, cx| {
-                    this.change_viewport(cx, |_, image, area| Viewport::initial(image, area))
-                }));
+                .on_action(cx.listener(|this, _: &ImageResetZoom, _, cx| this.reset_zoom(cx)));
         match &self.state {
             State::Loading => root.child(
                 Self::message_area()
                     .text_color(theme.text.muted)
                     .child(texts.loading),
             ),
-            State::Failed(reason) => {
+            State::Failed(failure) => {
                 let message = texts.failed;
-                let reason = reason.clone();
+                let reason = match failure {
+                    Failure::UnsupportedFormat => SharedString::from(texts.unsupported_format),
+                    Failure::Unreadable(reason) => reason.clone(),
+                };
                 let selector = format!("image-view-error:{reason}");
                 root.child(
                     Self::message_area()

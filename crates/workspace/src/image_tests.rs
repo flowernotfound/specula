@@ -369,3 +369,131 @@ fn trashing_marks_the_image_tab_as_deleted(cx: &mut TestAppContext) {
     });
     assert_eq!(widths(cx), [Some(40)]);
 }
+
+// Summary: Opening an image that a tab already shows goes to that tab.
+#[gpui::test]
+fn an_open_image_is_not_opened_twice(cx: &mut TestAppContext) {
+    // Arrange: A pinned image tab behind a text tab.
+    let _fixture = open_image_window(cx);
+    open_pinned(cx, "a.png");
+    open_pinned(cx, "c.txt");
+
+    // Act: Open the image again.
+    open_pinned(cx, "a.png");
+
+    // Assert: There is one tab of each.
+    assert_eq!(
+        tabs(cx),
+        [row("a.png", "image", false), row("c.txt", "text", false)]
+    );
+}
+
+// Summary: A file opened from a terminal goes to the pane of the image tab that had the focus.
+#[gpui::test]
+fn a_focused_image_pane_takes_the_next_file(cx: &mut TestAppContext) {
+    // Arrange: A text and an image in two panes beside the terminal, the text pane focused last.
+    let (_fixture, _dir, root) = open_image_window(cx);
+    let terminal_pane = focused_pane_id(cx);
+    open_pinned(cx, "c.txt");
+    open_pinned(cx, "a.png");
+    let text_pane = focused_pane_id(cx);
+    let from = tab_point(cx, text_pane, 1, 0.5);
+    let to = body_point(cx, text_pane, 0.9, 0.5);
+    drag_tab(cx, from, to);
+    let image_pane = focused_pane_id(cx);
+    assert_ne!(image_pane, text_pane);
+    focus_pane_now(cx, text_pane);
+
+    // Act: Focus the image pane, then the terminal, and open another image.
+    focus_pane_now(cx, image_pane);
+    focus_pane_now(cx, terminal_pane);
+    open_path(cx, &root.join("e.jpeg"));
+
+    // Assert: It is in the pane of the first image.
+    let titles = with_workspace(cx, |workspace, _, cx| {
+        workspace.panes[image_pane]
+            .tabs
+            .iter()
+            .map(|tab| tab.title(cx))
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(titles, ["a.png", "e.jpeg"]);
+}
+
+// Summary: A preview tab stays one when a rename swaps its content between a text and an image.
+#[gpui::test]
+fn renaming_across_kinds_keeps_the_preview_tab(cx: &mut TestAppContext) {
+    // Arrange: A text in the preview tab.
+    let (_fixture, _dir, root) = open_image_window(cx);
+    open_preview(cx, "c.txt");
+    wait_for_files_loaded(cx);
+
+    // Act: Rename it to an image name.
+    rename(cx, &root.join("c.txt"), &root.join("c.png"));
+
+    // Assert: The image is in a preview tab.
+    assert_eq!(tabs(cx), [row("c.png", "image", true)]);
+
+    // Act: Rename it back.
+    rename(cx, &root.join("c.png"), &root.join("c.txt"));
+
+    // Assert: The text is in a preview tab.
+    assert_eq!(tabs(cx), [row("c.txt", "text", true)]);
+}
+
+// Summary: Renaming a Markdown file with a side preview to an image name closes the side preview.
+#[gpui::test]
+fn renaming_markdown_to_an_image_closes_its_side_preview(cx: &mut TestAppContext) {
+    // Arrange: A Markdown tab with a side preview.
+    let (_fixture, _, _) = open_side_by_side(cx);
+    let text = file_views(cx).remove(0);
+    let from = cx.update(|cx| text.read(cx).path().to_path_buf());
+    assert_eq!(side_tabs(cx).len(), 1);
+
+    // Act: Rename the file to an image name.
+    rename(cx, &from, &from.with_extension("png"));
+
+    // Assert: The side preview is gone and the tab shows the image.
+    assert!(side_tabs(cx).is_empty());
+    assert_eq!(tabs(cx), [row("note.png", "image", false)]);
+}
+
+// Summary: A text outside the folder that is renamed to an image name is watched as an image.
+#[gpui::test]
+fn a_renamed_outside_file_stays_watched(cx: &mut TestAppContext) {
+    // Arrange: A text tab of another folder.
+    let _fixture = open_image_window(cx);
+    let (_other, outside) = folder("outside");
+    fs::write(outside.join("x.txt"), "xray\n").unwrap();
+    open_path(cx, &outside.join("x.txt"));
+    wait_for_files_loaded(cx);
+
+    // Act: Rename it to an image name, then write an image.
+    rename(cx, &outside.join("x.txt"), &outside.join("x.png"));
+    wait_for_images(cx);
+    fs::write(outside.join("x.png"), png(60, 30)).unwrap();
+
+    // Assert: The image is read.
+    assert_widths(cx, &[60]);
+}
+
+// Summary: The tooltip of an image tab is its path.
+#[gpui::test]
+fn an_image_tab_has_its_path_as_the_tooltip(cx: &mut TestAppContext) {
+    // Arrange: An image tab.
+    let (_fixture, _dir, root) = open_image_window(cx);
+    open_pinned(cx, "a.png");
+
+    // Act: Take the tooltip of the tab.
+    let tooltip = with_workspace(cx, |workspace, _, cx| {
+        workspace
+            .panes
+            .values()
+            .flat_map(|pane| &pane.tabs)
+            .find(|tab| tab.image().is_some())
+            .map(|tab| tab.tooltip(cx))
+    });
+
+    // Assert: It is the path of the file.
+    assert_eq!(tooltip, Some(root.join("a.png").display().to_string()));
+}
