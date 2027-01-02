@@ -4,12 +4,11 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use crate::ecs::{is_identifier, quoted};
+use crate::generated::{Lines, MAX_WRITTEN_DEPTH, is_identifier, quoted};
 use crate::model::Location;
 
-/// Values nested deeper than this are written as one list of their references, because the HCL
-/// parser limits the nesting.
-const MAX_WRITTEN_DEPTH: usize = 32;
+// hcl-edit nests three levels for a conditional with parentheses around it and its branches.
+const EITHER_DEPTH: usize = 3;
 /// The entries of an object after this many are not written, because the HCL parser takes time
 /// that grows with the square of their number.
 const MAX_WRITTEN_ENTRIES: usize = 4_000;
@@ -23,17 +22,13 @@ pub(super) struct Value {
 
 #[derive(Clone)]
 pub(super) enum Expr {
-    /// Nothing is written.
     Null,
     Literal(String),
-    /// An expression without references to lines of the template, such as a traversal.
     Raw(String),
-    /// A string with interpolations.
     Template(Vec<Piece>),
     List(Vec<Value>),
     Object(Vec<(String, Value)>),
     Call(&'static str, Vec<Value>),
-    /// One of two values, of a condition that is not evaluated.
     Either(Box<Value>, Box<Value>),
     Index(Box<Value>, Box<Value>),
 }
@@ -78,7 +73,6 @@ impl Value {
         Self::new(value.line, Expr::Call("jsonencode", vec![value]))
     }
 
-    /// The single piece, or a template of the pieces.
     pub(super) fn template(line: usize, mut pieces: Vec<Piece>) -> Self {
         match pieces.as_slice() {
             [] => Self::literal(line, ""),
@@ -90,7 +84,6 @@ impl Value {
         }
     }
 
-    /// The parts of the value that can refer to something.
     fn references<'v>(&'v self, found: &mut Vec<&'v Value>) {
         match &self.expr {
             Expr::Null => {}
@@ -118,7 +111,6 @@ impl Value {
     }
 }
 
-/// A `resource` block, or a block inside one.
 pub(super) struct Block {
     /// The line of the template. 1-based.
     pub(super) line: usize,
@@ -149,28 +141,25 @@ impl Block {
     }
 }
 
-pub(super) struct Writer<'p> {
+pub(super) struct BlockWriter<'p> {
     path: &'p Path,
-    pub(super) text: String,
-    pub(super) origins: Vec<Location>,
+    pub(super) lines: Lines,
 }
 
-impl<'p> Writer<'p> {
+impl<'p> BlockWriter<'p> {
     pub(super) fn new(path: &'p Path) -> Self {
         Self {
             path,
-            text: String::new(),
-            origins: Vec::new(),
+            lines: Lines::default(),
         }
     }
 
     fn line(&mut self, text: &str, line: usize) {
-        self.text.push_str(text);
-        self.text.push('\n');
-        self.origins.push(Location {
+        let origin = Location {
             path: self.path.to_path_buf(),
             line,
-        });
+        };
+        self.lines.push(text, origin);
     }
 
     pub(super) fn block(&mut self, block: &Block) {
@@ -195,7 +184,7 @@ impl<'p> Writer<'p> {
             self.line(&format!("{lead}["), value.line);
             for reference in found {
                 let mut text = String::new();
-                inline(reference, &mut text, 0);
+                write_inline(reference, &mut text, 0);
                 self.line(&format!("{text},"), reference.line);
             }
             self.line(&format!("]{tail}"), value.line);
@@ -236,22 +225,21 @@ impl<'p> Writer<'p> {
             }
             Expr::Either(first, second) => {
                 self.line(&format!("{lead}(var.cfn_condition ? ("), value.line);
-                self.value("", first, "", depth + 1);
+                self.value("", first, "", depth + EITHER_DEPTH);
                 self.line(") : (", value.line);
-                self.value("", second, "", depth + 1);
+                self.value("", second, "", depth + EITHER_DEPTH);
                 self.line(&format!(")){tail}"), value.line);
             }
             _ => {
                 let mut text = String::new();
-                inline(value, &mut text, depth);
+                write_inline(value, &mut text, depth);
                 self.line(&format!("{lead}{text}{tail}"), value.line);
             }
         }
     }
 }
 
-/// `value` on one line.
-fn inline(value: &Value, text: &mut String, depth: usize) {
+fn write_inline(value: &Value, text: &mut String, depth: usize) {
     if depth >= MAX_WRITTEN_DEPTH {
         text.push_str("cfn_unknown()");
         return;
@@ -264,7 +252,7 @@ fn inline(value: &Value, text: &mut String, depth: usize) {
                 text.push_str(", ");
             }
             is_first = false;
-            inline(item, text, depth + 1);
+            write_inline(item, text, depth + 1);
         }
         text.push_str(close);
     };
@@ -274,15 +262,29 @@ fn inline(value: &Value, text: &mut String, depth: usize) {
         Expr::Raw(raw) => text.push_str(raw),
         Expr::Template(pieces) => {
             text.push('"');
-            for piece in pieces {
+            for (index, piece) in pieces.iter().enumerate() {
                 match piece {
                     Piece::Text(literal) => {
-                        let quoted = quoted(literal);
-                        text.push_str(&quoted[1..quoted.len() - 1]);
+                        let is_before_expression =
+                            matches!(pieces.get(index + 1), Some(Piece::Expr(_)));
+                        // HCL reads `$${` as the text `${`.
+                        let (kept, signs) = if is_before_expression {
+                            let kept = literal.trim_end_matches('$');
+                            literal.split_at(kept.len())
+                        } else {
+                            (literal.as_str(), "")
+                        };
+                        let kept = quoted(kept);
+                        text.push_str(&kept[1..kept.len() - 1]);
+                        if !signs.is_empty() {
+                            text.push_str("${");
+                            text.push_str(&quoted(signs));
+                            text.push('}');
+                        }
                     }
                     Piece::Expr(value) => {
                         text.push_str("${");
-                        inline(value, text, depth + 1);
+                        write_inline(value, text, depth + 1);
                         text.push('}');
                     }
                 }
@@ -297,7 +299,7 @@ fn inline(value: &Value, text: &mut String, depth: usize) {
                 if !value.is_null() && keys.insert(key) {
                     text.push_str(&quoted(key));
                     text.push_str(" = ");
-                    inline(value, text, depth + 1);
+                    write_inline(value, text, depth + 1);
                     text.push(',');
                 }
             }
@@ -309,15 +311,15 @@ fn inline(value: &Value, text: &mut String, depth: usize) {
         }
         Expr::Either(first, second) => {
             text.push_str("(var.cfn_condition ? ");
-            inline(first, text, depth + 1);
+            write_inline(first, text, depth + EITHER_DEPTH);
             text.push_str(" : ");
-            inline(second, text, depth + 1);
+            write_inline(second, text, depth + EITHER_DEPTH);
             text.push(')');
         }
         Expr::Index(collection, key) => {
-            inline(collection, text, depth + 1);
+            write_inline(collection, text, depth + 1);
             text.push('[');
-            inline(key, text, depth + 1);
+            write_inline(key, text, depth + 1);
             text.push(']');
         }
     }

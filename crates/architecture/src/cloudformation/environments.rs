@@ -1,12 +1,11 @@
 //! Chooses the diagrams that each template belongs to, and the parameter values of each.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::root;
 
 use super::samconfig;
 
-/// The variables of a Terraform root whose default names the environment.
 pub(crate) const ENVIRONMENT_VARIABLES: [&str; 5] = [
     "env",
     "environment",
@@ -15,21 +14,29 @@ pub(crate) const ENVIRONMENT_VARIABLES: [&str; 5] = [
     "stage",
 ];
 
-/// The environments that Terraform files and task definitions have.
+const MAX_ENVIRONMENTS: usize = 64;
+const MAX_NODES_OF_ENVIRONMENTS: usize = 200_000;
+
+pub(super) fn environment_limit(nodes: usize) -> usize {
+    (MAX_NODES_OF_ENVIRONMENTS / nodes.max(1)).clamp(1, MAX_ENVIRONMENTS)
+}
+
 #[derive(Default)]
 pub(crate) struct Known {
+    /// The environments that Terraform files and task definitions have, by `root::canonical`.
+    declared: BTreeSet<String>,
     /// The spelling of each environment, by `root::canonical`.
     spellings: BTreeMap<String, String>,
-    /// The environment whose root has the value as the default of an environment variable, or
-    /// `None` when roots of several environments have it.
+    /// By the default of a variable that names the environment. `None` when roots of different
+    /// environments have the default.
     by_value: BTreeMap<String, Option<String>>,
 }
 
 impl Known {
     pub(crate) fn add(&mut self, environment: &str) {
-        self.spellings
-            .entry(root::canonical(environment).to_string())
-            .or_insert_with(|| environment.to_string());
+        self.declared
+            .insert(root::canonical(environment).to_string());
+        self.spelling(environment);
     }
 
     pub(crate) fn add_variable_default(&mut self, environment: &str, value: &str) {
@@ -45,22 +52,28 @@ impl Known {
         }
     }
 
-    fn spelled(&self, environment: &str) -> Option<&String> {
-        self.spellings.get(root::canonical(environment))
+    /// The spelling of the declared environment that `name` is.
+    fn declared_as(&self, name: &str) -> Option<&String> {
+        let canonical = root::canonical(name);
+        self.declared
+            .contains(canonical)
+            .then(|| &self.spellings[canonical])
     }
 
-    /// The spelling for `environment`, which becomes known.
+    /// The spelling for `environment`, which is the one that was seen first.
     fn spelling(&mut self, environment: &str) -> String {
-        self.add(environment);
-        self.spellings[root::canonical(environment)].clone()
+        self.spellings
+            .entry(root::canonical(environment).to_string())
+            .or_insert_with(|| environment.to_string())
+            .clone()
     }
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Target {
     Environment(String),
-    /// The environments whose components the template turns out to depend on, or else the
-    /// diagram without an environment.
+    /// The environments in which the template and the rest turn out to depend on each other, or
+    /// else the diagram without an environment.
     Found,
 }
 
@@ -70,12 +83,13 @@ pub(crate) struct Placement<'c> {
     pub(super) environment: Option<&'c samconfig::Environment>,
 }
 
-/// `environments` are those of the `samconfig` that name this template.
 pub(super) fn place<'c>(
     known: &mut Known,
     environments: &[(&'c str, &'c samconfig::Environment)],
     default: Option<&'c samconfig::Environment>,
     environment_of_path: Option<String>,
+    secrets: &HashSet<&str>,
+    limit: usize,
 ) -> Vec<Placement<'c>> {
     if environments.is_empty() {
         let target = match environment_of_path {
@@ -87,15 +101,13 @@ pub(super) fn place<'c>(
             environment: default,
         }];
     }
-    // The rank of the reason and the name decide which of several is used.
     let mut chosen: BTreeMap<String, (u8, &str, String, &samconfig::Environment)> = BTreeMap::new();
     for &(name, environment) in environments {
-        let named = known.spelled(name).cloned();
+        let named = known.declared_as(name).cloned();
         let by_value = || {
-            environment
-                .values
-                .values()
-                .find_map(|value| known.by_value.get(value).cloned().flatten())
+            let values = environment.values.iter();
+            let mut usable = values.filter(|(name, _)| !secrets.contains(name.as_str()));
+            usable.find_map(|(_, value)| known.by_value.get(value).cloned().flatten())
         };
         let (rank, found) = match named {
             Some(found) => (0, found),
@@ -113,8 +125,11 @@ pub(super) fn place<'c>(
             }
         }
     }
+    let mut chosen: Vec<_> = chosen.into_values().collect();
+    chosen.sort_by_key(|&(rank, name, ..)| (rank, name));
+    chosen.truncate(limit);
     chosen
-        .into_values()
+        .into_iter()
         .map(|(_, _, found, environment)| Placement {
             target: Target::Environment(known.spelling(&found)),
             environment: Some(environment),

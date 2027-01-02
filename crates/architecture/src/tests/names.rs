@@ -1238,3 +1238,60 @@ resource "aws_s3_bucket" "written" {
         ]
     );
 }
+
+// Summary: Unknown parts of one origin at the ends of two names stand for the same text.
+#[test]
+fn a_shared_unknown_part_is_not_compared() {
+    // Arrange: A function that may invoke the names that start like its own, in Terraform and in
+    // a template.
+    let terraform = r#"variable "stack" {}
+resource "aws_lambda_function" "a" {
+  function_name = "${var.stack}-A"
+  role          = aws_iam_role.a.arn
+}
+resource "aws_lambda_function" "b" {
+  function_name = "${var.stack}-B"
+}
+resource "aws_lambda_function" "c" {
+  function_name = "${var.stack}-A-1"
+}
+resource "aws_iam_role" "a" {}
+resource "aws_iam_role_policy" "a" {
+  role   = aws_iam_role.a.id
+  policy = jsonencode({ Statement = [{ Effect = "Allow", Action = "lambda:InvokeFunction", Resource = "arn:aws:lambda:*:*:function:${var.stack}-A-*" }] })
+}
+"#;
+    let template = "Resources:
+  A:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-A'
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: lambda:InvokeFunction
+              Resource: !Sub 'arn:aws:lambda:*:*:function:${AWS::StackName}-A-*'
+  B:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-B'
+  C:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-A-1'
+";
+
+    // Act: Analyze each.
+    let from_terraform = analyze_files(&[("main.tf", terraform)]);
+    let from_template = analyze_files(&[("template.yaml", template)]);
+
+    // Assert: Only the names that start with the whole name are allowed.
+    assert_eq!(
+        dependencies(&from_terraform),
+        ["aws_lambda_function.a -> aws_lambda_function.c | IamPolicy main.tf:15"]
+    );
+    assert_eq!(
+        dependencies(&from_template),
+        ["template.yaml/A -> template.yaml/C | IamPolicy template.yaml:10"]
+    );
+}

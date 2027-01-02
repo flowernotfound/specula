@@ -3,6 +3,7 @@
 use saphyr_parser::{Event, Parser, ScalarStyle, Tag};
 
 pub(crate) const MAX_DEPTH: usize = 64;
+const INVALID_INDENTATION: &str = "invalid indentation";
 
 pub(crate) struct Node {
     /// 1-based.
@@ -27,6 +28,16 @@ impl Node {
             key_line: line,
             value,
         }
+    }
+
+    /// The number of nodes in the tree of this node, itself included.
+    pub(crate) fn size(&self) -> usize {
+        let inner: usize = match &self.value {
+            Value::Mapping(entries) => entries.iter().map(|(_, node)| node.size()).sum(),
+            Value::Sequence(items) => items.iter().map(Node::size).sum(),
+            Value::Scalar(_) | Value::Empty => 0,
+        };
+        1 + inner
     }
 
     pub(crate) fn entries(&self) -> &[(String, Node)] {
@@ -84,9 +95,31 @@ enum Key {
 /// the long form writes.
 pub(crate) fn parse(text: &str) -> Result<Option<Node>, SyntaxError> {
     let text = without_surrogate_escapes(text);
+    parse_events(&text).or_else(|error| {
+        if error.message != INVALID_INDENTATION {
+            return Err(error);
+        }
+        parse_events(&with_deeper_closing_brackets(&text)).map_err(|_| error)
+    })
+}
+
+/// saphyr-parser rejects a `]` or `}` that starts a line at the indentation of the key of its
+/// collection, which PyYAML reads. The lines stay the same.
+fn with_deeper_closing_brackets(text: &str) -> String {
+    let mut written = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        if line.trim_start_matches(' ').starts_with([']', '}']) {
+            written.push(' ');
+        }
+        written.push_str(line);
+    }
+    written
+}
+
+fn parse_events(text: &str) -> Result<Option<Node>, SyntaxError> {
     let mut open: Vec<(usize, Open, Option<String>)> = Vec::new();
     let mut first = None;
-    for item in Parser::new_from_str(&text) {
+    for item in Parser::new_from_str(text) {
         let (event, span) = item.map_err(|error| SyntaxError {
             line: error.marker().line(),
             message: error.info().to_string(),

@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use hcl_edit::Span;
 use hcl_edit::expr::Expression;
 
@@ -135,9 +137,23 @@ fn started_by_buckets(graph: &mut Graph, node: NodeId) {
     for pattern in graph.attributes(&body, |names| names == ["event_pattern"]) {
         bucket_names(graph, &pattern, &mut found);
     }
+    let started_by: BTreeSet<NodeId> = found
+        .iter()
+        .flat_map(|&(bucket, _)| graph.owners(bucket))
+        .collect();
+    graph.refer_from(node);
+    let referred: Vec<(NodeId, Location)> = graph
+        .attributes(&body, |names| names == ["event_pattern"])
+        .iter()
+        .flat_map(|term| graph.resolver.references(term))
+        .collect();
+    graph.resolver.evaluator.referrer.clear();
+    for (target, location) in referred {
+        if graph.owners(target).is_disjoint(&started_by) {
+            graph.connect(node, target, Rule::Reference, &location);
+        }
+    }
     for (bucket, location) in found {
-        // A pattern that refers to the bucket is not a use of the bucket by the rule.
-        graph.disconnect_reference(node, bucket, &location);
         graph.connect(bucket, node, Rule::Trigger, &location);
     }
 }

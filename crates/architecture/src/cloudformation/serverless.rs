@@ -22,7 +22,6 @@ const FUNCTION_SOURCES: [(&str, &str); 6] = [
     ("DocumentDB", "Cluster"),
 ];
 
-/// The resources that SAM makes without a declaration, and that other values can name.
 pub(super) fn generated_resources(template: &Node) -> Vec<(String, &'static str)> {
     let mut found = Vec::new();
     for (id, resource_type, resource) in resources(template) {
@@ -80,34 +79,37 @@ pub(super) fn function<'t>(rewriter: &mut Rewriter<'t>, id: &'t str, resource: &
     ];
     rewriter.attributes(&mut block, "aws_lambda_function", &properties, &except);
     role(rewriter, &mut block, "role", id, resource);
-    if let Some(network) = find(&properties, "VpcConfig").and_then(Property::node) {
+    if let Some(network) = find(&properties, "VpcConfig") {
         block.blocks.extend(rewriter.vpc_config(network));
     }
-    let target_of = |node: &'t Node, key: &str| node.get(key);
-    if let Some(queue) = find(&properties, "DeadLetterQueue").and_then(Property::node) {
-        let mut inner = Block::new(queue.line, "dead_letter_config");
-        let target = rewriter.value(target_of(queue, "TargetArn"));
+    if let Some(queue) = find(&properties, "DeadLetterQueue") {
+        let mut inner = Block::new(queue.line(), "dead_letter_config");
+        let target = rewriter.value(queue.child("TargetArn"));
         inner.set("target_arn", target);
         block.blocks.push(inner);
     }
     let destinations =
-        find(&properties, "EventInvokeConfig").and_then(|config| config.child("DestinationConfig"));
-    for (outcome, node) in destinations.map(Node::entries).unwrap_or_default() {
-        let destination = rewriter.value(node.get("Destination"));
+        find(&properties, "EventInvokeConfig").and_then(|config| config.get("DestinationConfig"));
+    for (outcome, config) in destinations
+        .map(|found| found.entries())
+        .unwrap_or_default()
+    {
+        let destination = rewriter.value(config.child("Destination"));
         if destination.is_null() {
             continue;
         }
         let mut invoke = Block::resource(
-            node.line,
+            config.line(),
             "aws_lambda_function_event_invoke_config",
             &format!("{}-{}", label(id), types::snake_case(outcome)),
         );
-        invoke.set("function_name", function_value(node.line, id, "arn"));
+        invoke.set("function_name", function_value(config.line(), id, "arn"));
         invoke.set("destination", destination);
         rewriter.blocks.push(invoke);
     }
     rewriter.blocks.push(block);
     for (name, event) in events(resource) {
+        rewriter.converter.charge(1 + name.len());
         function_event(rewriter, id, name, event);
     }
 }
@@ -125,6 +127,7 @@ pub(super) fn state_machine<'t>(rewriter: &mut Rewriter<'t>, id: &'t str, resour
     role(rewriter, &mut block, "role_arn", id, resource);
     rewriter.blocks.push(block);
     for (name, event) in events(resource) {
+        rewriter.converter.charge(1 + name.len());
         let target = |line| Value::raw(line, traversal("aws_sfn_state_machine", id, "arn"));
         target_event(rewriter, id, name, event, &target);
     }
@@ -144,8 +147,6 @@ fn function_value(line: usize, id: &str, attribute: &str) -> Value {
     Value::raw(line, traversal("aws_lambda_function", id, attribute))
 }
 
-/// Sets the role of a function or a state machine, and writes the role that SAM makes for its
-/// `Policies` when it names none.
 fn role<'t>(
     rewriter: &mut Rewriter<'t>,
     block: &mut Block,
@@ -218,14 +219,15 @@ fn add_policies<'t>(
     }
 }
 
-/// The service, the part of the ARN before the name, of the resource that a parameter of a policy
-/// template names.
+/// The service of the ARN and the part before the name, or `None` when the parameter names no
+/// target of the permission.
 fn named_resource(template: &str, parameter: &str) -> Option<(&'static str, &'static str)> {
     Some(match parameter {
         "QueueName" => ("sqs", ""),
         "TableName" => ("dynamodb", "table/"),
         "BucketName" => ("s3", ""),
-        "FunctionName" => ("lambda", "function:"),
+        // The function of a rotation is the one that gets the policy.
+        "FunctionName" if template != "AWSSecretsManagerRotationPolicy" => ("lambda", "function:"),
         "TopicName" => ("sns", ""),
         // The stream of a table is not a Kinesis stream.
         "StreamName" if template != "DynamoDBStreamReadPolicy" => ("kinesis", "stream/"),
@@ -233,6 +235,8 @@ fn named_resource(template: &str, parameter: &str) -> Option<(&'static str, &'st
         "EventBusName" => ("events", "event-bus/"),
         "DeliveryStreamName" => ("firehose", "deliverystream/"),
         "ParameterName" => ("ssm", "parameter/"),
+        "IdentityName" => ("ses", "identity/"),
+        "WorkGroupName" => ("athena", "workgroup/"),
         "TaskDefinition" => ("ecs", "task-definition/"),
         "DomainName" => ("es", "domain/"),
         _ => return None,
@@ -248,7 +252,6 @@ fn template_actions(template: &str) -> &'static [&'static str] {
     }
 }
 
-/// The statements of a policy template such as `{SQSPollerPolicy: {QueueName: …}}`.
 fn policy_template<'t>(
     rewriter: &mut Rewriter<'t>,
     template: &str,
@@ -379,7 +382,6 @@ fn function_event<'t>(rewriter: &mut Rewriter<'t>, id: &'t str, name: &str, even
                 let lambda = function_value(pool.line, id, "arn");
                 let config = Value::object(pool.line, [("trigger", lambda)]);
                 let additions = rewriter.additions.entry(referred).or_default();
-                // A pool can start several functions.
                 let key = format!("lambda_config_{}", additions.len());
                 additions.push((key, config));
             }
@@ -405,8 +407,6 @@ fn subscription(rewriter: &mut Rewriter<'_>, suffix: &str, topic: Value, endpoin
     rewriter.blocks.push(block);
 }
 
-/// The events that a function and a state machine can both have. `target` is the ARN of the one
-/// that the event starts.
 fn target_event<'t>(
     rewriter: &mut Rewriter<'t>,
     id: &str,
@@ -502,7 +502,6 @@ fn implicit_api(
     Value::raw(line, traversal(resource_type, id, "id"))
 }
 
-/// Writes the permissions of the `Connectors` of each resource and of each connector resource.
 pub(super) fn connectors<'t>(rewriter: &mut Rewriter<'t>, template: &'t Node) {
     for (id, resource_type, resource) in resources(template) {
         if resource_type == "AWS::Serverless::Connector" {
@@ -538,6 +537,9 @@ fn connector<'t>(rewriter: &mut Rewriter<'t>, suffix: &str, source: Value, desti
         _ => std::slice::from_ref(destination),
     };
     for (index, item) in items.iter().enumerate() {
+        if !rewriter.converter.charge(1 + suffix.len()) {
+            break;
+        }
         let mut block = Block::resource(item.line, CONNECTOR_TYPE, &format!("{suffix}-{index}"));
         block.set("source", source.clone());
         let destination = endpoint(rewriter, item);

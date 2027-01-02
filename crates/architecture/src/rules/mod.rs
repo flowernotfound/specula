@@ -287,23 +287,6 @@ impl<'t, 'a> Graph<'t, 'a> {
         }
     }
 
-    /// Removes the `Reference` evidence at `location` from the dependency of `from` on `to`.
-    fn disconnect_reference(&mut self, from: NodeId, to: NodeId, location: &Location) {
-        for from in self.owners(from) {
-            for to in self.owners(to) {
-                if let Some(evidence) = self.edges.get_mut(&(from, to)) {
-                    evidence.remove(&Evidence {
-                        location: location.clone(),
-                        rule: Rule::Reference,
-                    });
-                    if evidence.is_empty() {
-                        self.edges.remove(&(from, to));
-                    }
-                }
-            }
-        }
-    }
-
     fn component(&self, node: NodeId) -> Option<Component> {
         let (kind, service) = self.component_class(node)?;
         let instance = &self.tree.instances[self.tree.nodes[node].instance];

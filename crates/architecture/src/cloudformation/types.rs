@@ -46,6 +46,7 @@ pub(super) fn terraform_type(resource_type: &str) -> Option<&'static str> {
         "SNS::Topic" => "aws_sns_topic",
         "SNS::Subscription" => "aws_sns_topic_subscription",
         "Kinesis::Stream" => "aws_kinesis_stream",
+        "Kinesis::StreamConsumer" => "aws_kinesis_stream_consumer",
         "KinesisFirehose::DeliveryStream" => "aws_kinesis_firehose_delivery_stream",
         "MSK::Cluster" => "aws_msk_cluster",
         "MSK::ServerlessCluster" => "aws_msk_serverless_cluster",
@@ -202,7 +203,6 @@ pub(super) fn is_supplementary(resource_type: &str) -> bool {
         .is_some_and(|service| SUPPLEMENTARY_SERVICES.contains(&service))
 }
 
-/// The attribute that a `Ref` of a resource of the Terraform type gives.
 pub(super) fn ref_attribute(terraform_type: &str) -> &'static str {
     match terraform_type {
         "aws_s3_bucket" => "bucket",
@@ -214,7 +214,8 @@ pub(super) fn ref_attribute(terraform_type: &str) -> &'static str {
         | "aws_lb_target_group"
         | "aws_lb_listener"
         | "aws_ecs_service"
-        | "aws_ecs_task_definition" => "arn",
+        | "aws_ecs_task_definition"
+        | "aws_kinesis_stream_consumer" => "arn",
         "aws_db_instance" => "identifier",
         "aws_rds_cluster" => "cluster_identifier",
         "aws_dynamodb_table"
@@ -229,7 +230,6 @@ pub(super) fn ref_attribute(terraform_type: &str) -> &'static str {
     }
 }
 
-/// The attribute that stands for the `Fn::GetAtt` attribute of CloudFormation.
 pub(super) fn get_attribute(attribute: &str) -> String {
     match attribute {
         "QueueName" | "TopicName" | "TargetGroupName" | "Name" => "name".to_string(),
@@ -238,7 +238,7 @@ pub(super) fn get_attribute(attribute: &str) -> String {
     }
 }
 
-/// `VpcSubnetIds` to `vpc_subnet_ids`. Characters that a name cannot have become `_`.
+/// `VpcSubnetIds` to `vpc_subnet_ids`. Characters other than ASCII letters and digits become `_`.
 pub(super) fn snake_case(name: &str) -> String {
     let characters: Vec<char> = name.chars().collect();
     let mut written = String::with_capacity(name.len() + 4);

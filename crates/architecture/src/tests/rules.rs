@@ -1239,3 +1239,98 @@ resource "aws_lb_target_group_attachment" "api" {
         ]
     );
 }
+
+// Summary: A pattern of S3 events that refers to a bucket gives only the start from the bucket.
+#[test]
+fn a_pattern_that_refers_to_a_bucket_is_no_use_of_it() {
+    let bucket = "resource \"aws_s3_bucket\" \"files\" {\n  bucket = \"shop-files\"\n}\n";
+    let cases = [
+        (
+            "a heredoc with an interpolation",
+            r#"resource "aws_cloudwatch_event_rule" "up" {
+  event_pattern = <<EOT
+{"source": ["aws.s3"],
+ "detail": {"bucket": {"name": ["${aws_s3_bucket.files.id}"]}}}
+EOT
+}
+"#,
+        ),
+        (
+            "a local",
+            r#"locals {
+  pattern = {
+    source = ["aws.s3"]
+    detail = { bucket = { name = [aws_s3_bucket.files.id] } }
+  }
+}
+resource "aws_cloudwatch_event_rule" "up" {
+  event_pattern = local.pattern
+}
+"#,
+        ),
+        (
+            "jsonencode of a local",
+            r#"locals {
+  pattern = {
+    source = ["aws.s3"]
+    detail = { bucket = { name = [aws_s3_bucket.files.id] } }
+  }
+}
+resource "aws_cloudwatch_event_rule" "up" {
+  event_pattern = jsonencode(local.pattern)
+}
+"#,
+        ),
+        (
+            "names in a local",
+            r#"locals {
+  names = [aws_s3_bucket.files.id]
+}
+resource "aws_cloudwatch_event_rule" "up" {
+  event_pattern = jsonencode({
+    source = ["aws.s3"]
+    detail = { bucket = { name = local.names } }
+  })
+}
+"#,
+        ),
+    ];
+    for (name, rule) in cases {
+        // Act: Analyze the bucket and the rule.
+        let result = analyze_files(&[("main.tf", &format!("{rule}{bucket}"))]);
+
+        // Assert: The one dependency starts at the bucket and is a trigger.
+        let found = dependencies(&result);
+        assert_eq!(found.len(), 1, "{name}: {found:?}");
+        assert!(
+            found[0].starts_with(
+                "aws_s3_bucket.files -> aws_cloudwatch_event_rule.up | Trigger main.tf:"
+            ),
+            "{name}: {found:?}"
+        );
+    }
+}
+
+// Summary: Another attribute of a rule that refers to the bucket of its pattern is a reference.
+#[test]
+fn another_attribute_of_a_rule_keeps_its_reference() {
+    // Arrange: A rule whose pattern and role name refer to one bucket on one line.
+    let main = r#"resource "aws_s3_bucket" "files" {}
+resource "aws_cloudwatch_event_rule" "up" {
+  event_pattern = jsonencode({ source = ["aws.s3"], detail = { bucket = { name = [aws_s3_bucket.files.id] } } }), role_arn = aws_s3_bucket.files.arn
+}
+"#
+    .replace("}), role_arn", "})\n  role_arn");
+
+    // Act: Analyze the file.
+    let result = analyze_files(&[("main.tf", &main)]);
+
+    // Assert: The bucket starts the rule, and the rule refers to the bucket on line 4 (1-based).
+    assert_eq!(
+        dependencies(&result),
+        [
+            "aws_cloudwatch_event_rule.up -> aws_s3_bucket.files | Reference main.tf:4",
+            "aws_s3_bucket.files -> aws_cloudwatch_event_rule.up | Trigger main.tf:3",
+        ]
+    );
+}

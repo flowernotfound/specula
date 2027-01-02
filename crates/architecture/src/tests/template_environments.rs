@@ -535,3 +535,141 @@ fn written_limits_apply_to_depth_and_entries() {
         assert_eq!(found.len(), expected, "{name}");
     }
 }
+
+// Summary: An environment that another samconfig adds does not match by its name.
+#[test]
+fn an_environment_of_another_samconfig_does_not_match_by_name() {
+    let first = "[pr01.deploy.parameters]\n";
+    let second = "[pr01.deploy.parameters]\nparameter_overrides = \"Env=pr\"\n\
+                  [pr02.deploy.parameters]\nparameter_overrides = \"Env=pr\"\n";
+    let pull_request = terraform("pr");
+    for (earlier, later) in [("a", "b"), ("b", "a")] {
+        // Arrange: Two templates in either order, and one Terraform environment.
+        let paths = [
+            format!("{earlier}/samconfig.toml"),
+            format!("{earlier}/template.yaml"),
+            format!("{later}/samconfig.toml"),
+            format!("{later}/template.yaml"),
+        ];
+        let function = "Resources:\n  F:\n    Type: AWS::Serverless::Function\n";
+
+        // Act: Analyze them.
+        let result = analyze_files(&[
+            ("infra/envs/pullrequest/main.tf", &pull_request),
+            (&paths[0], first),
+            (&paths[1], function),
+            (&paths[2], second),
+            (&paths[3], function),
+        ]);
+
+        // Assert: The template with the values is in pullrequest only.
+        let prefix = format!("{later}:");
+        let found: Vec<Option<&str>> = result
+            .diagrams
+            .iter()
+            .filter(|diagram| {
+                diagram
+                    .components
+                    .iter()
+                    .any(|component| component.id.as_str().starts_with(&prefix))
+            })
+            .map(|diagram| diagram.environment.as_deref())
+            .collect();
+        assert_eq!(found, [Some("pullrequest")], "{later}");
+    }
+}
+
+// Summary: The value of a NoEcho parameter does not choose the environment.
+#[test]
+fn a_secret_value_does_not_choose_the_environment() {
+    // Arrange: A NoEcho value that is the default of the environment variable of a root.
+    let template = "Parameters:
+  Secret: {Type: String, NoEcho: true}
+Resources:
+  F:
+    Type: AWS::Serverless::Function
+";
+    let samconfig = "[sandbox.deploy.parameters]\nparameter_overrides = \"Secret=pr\"\n";
+    let pull_request = terraform("pr");
+
+    // Act: Analyze them.
+    let result = analyze_files(&[
+        ("infra/envs/pullrequest/main.tf", &pull_request),
+        ("app/samconfig.toml", samconfig),
+        ("app/template.yaml", template),
+    ]);
+
+    // Assert: The environment is the one of the samconfig.
+    assert_eq!(environments_of_template(&result), ["sandbox"]);
+}
+
+// Summary: A template is in a limited number of environments.
+#[test]
+fn a_template_is_in_a_limited_number_of_environments() {
+    // Arrange: A samconfig with 100 environments.
+    let samconfig: String = (100..200)
+        .map(|number| format!("[e{number}.deploy.parameters]\n"))
+        .collect();
+
+    // Act: Analyze it with a template.
+    let result = analyze_files(&[
+        ("app/samconfig.toml", &samconfig),
+        (
+            "app/template.yaml",
+            "Resources:\n  F:\n    Type: AWS::Serverless::Function\n",
+        ),
+    ]);
+
+    // Assert: There are 64 diagrams.
+    assert_eq!(result.diagrams.len(), 64);
+}
+
+// Summary: A large template is in fewer environments.
+#[test]
+fn a_large_template_is_in_fewer_environments() {
+    // Arrange: A template of 10,000 mappings and a samconfig with 64 environments.
+    let samconfig: String = (100..164)
+        .map(|number| format!("[e{number}.deploy.parameters]\n"))
+        .collect();
+    let mappings: String = (0..10_000)
+        .map(|number| format!("  M{number}: {{a: {{b: c}}}}\n"))
+        .collect();
+    let template =
+        format!("Resources:\n  F:\n    Type: AWS::Serverless::Function\nMappings:\n{mappings}");
+
+    // Act: Analyze them.
+    let result = analyze_files(&[
+        ("app/samconfig.toml", &samconfig),
+        ("app/template.yaml", &template),
+    ]);
+
+    // Assert: There are fewer diagrams than environments, and at least one.
+    assert!((1..10).contains(&result.diagrams.len()));
+}
+
+// Summary: The samconfig next to a template gives its default values before another one.
+#[test]
+fn the_samconfig_next_to_a_template_gives_its_default() {
+    // Arrange: A samconfig next to the template and one elsewhere that names the template.
+    let own = "[default.deploy.parameters]\nparameter_overrides = \"Env=stg\"\n";
+    let other = "[default.deploy.parameters]\ntemplate_file = \"../app/template.yaml\"\n\
+                 parameter_overrides = \"Env=prd\"\n";
+    let staging = terraform("stg");
+    for directory in ["tools", "aaa"] {
+        // Act: Analyze them, with the other samconfig before and after the own one.
+        let path = format!("{directory}/samconfig.toml");
+        let result = analyze_files(&[
+            ("infra/envs/staging/main.tf", &staging),
+            ("app/samconfig.toml", own),
+            (&path, other),
+            ("app/template.yaml", WORKER),
+        ]);
+
+        // Assert: The template reads the bucket of the own values.
+        assert_eq!(
+            environments_of_template(&result),
+            ["staging"],
+            "{directory}"
+        );
+    }
+}

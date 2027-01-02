@@ -9,11 +9,11 @@ mod samconfig;
 mod serverless;
 mod types;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 pub(crate) use environments::{ENVIRONMENT_VARIABLES, Known, Target};
-pub(crate) use rewrite::Names;
+pub(crate) use rewrite::ResourceNames;
 pub(crate) use serverless::CONNECTOR_TYPE;
 
 use crate::document::{self, Node};
@@ -28,19 +28,12 @@ pub(crate) const MAX_WRITTEN: usize = 4_000_000;
 const EXTENSIONS: [&str; 4] = ["json", "yml", "yaml", "template"];
 const TEMPLATE_WORDS: [&str; 4] = ["template", "cloudformation", "cfn", "sam"];
 const TEMPLATE_DIRECTORIES: [&str; 3] = ["cloudformation", "cfn", "sam"];
-/// The directories that `sam build` and the CDK write templates to.
-const GENERATED_DIRECTORIES: [&str; 2] = [".aws-sam", "cdk.out"];
 /// The templates that a `samconfig` without `template_file` is for, the first that exists.
 const DEFAULT_TEMPLATES: [&str; 3] = ["template.yaml", "template.yml", "template.json"];
 const UNREADABLE_TEMPLATE: &str = "the template could not be analyzed";
 
 pub(crate) fn is_source(path: &Path) -> bool {
-    let is_generated = path.components().any(|part| {
-        GENERATED_DIRECTORIES
-            .iter()
-            .any(|directory| part.as_os_str() == *directory)
-    });
-    !is_generated && (is_samconfig(path) || is_template_name(path))
+    is_samconfig(path) || is_template_name(path)
 }
 
 fn is_samconfig(path: &Path) -> bool {
@@ -78,14 +71,12 @@ pub(crate) struct Templates {
     configurations: BTreeMap<PathBuf, BTreeMap<String, samconfig::Environment>>,
 }
 
-/// A template that is to be written with the values of one environment.
 pub(crate) struct Planned<'t> {
     template: &'t Template,
     environment: Option<&'t samconfig::Environment>,
     pub(crate) target: Target,
 }
 
-/// A template that was written as the body of a Terraform root.
 pub(crate) struct Written<'t> {
     pub(crate) directory: &'t Path,
     pub(crate) file: File,
@@ -93,10 +84,9 @@ pub(crate) struct Written<'t> {
     pub(crate) target: Target,
 }
 
-/// What the components of a written template are called.
 pub(crate) struct Identity {
     pub(crate) file_name: String,
-    pub(crate) names: Names,
+    pub(crate) names: ResourceNames,
 }
 
 fn directory(path: &Path) -> &Path {
@@ -142,7 +132,6 @@ pub(crate) fn read(files: &[SourceFile<'_>]) -> (Templates, Vec<Problem>) {
         }
     }
     for (&path, &text) in &sources {
-        // A template names the type of each resource, which starts with `AWS::`.
         if is_samconfig(path) || !text.contains("AWS::") {
             continue;
         }
@@ -192,7 +181,6 @@ impl Templates {
             .collect()
     }
 
-    /// The environments of each template. The environments of `samconfig` files become known.
     pub(crate) fn plan(&self, known: &mut Known) -> Vec<Planned<'_>> {
         let mut paths = BTreeSet::new();
         paths.extend(
@@ -200,43 +188,48 @@ impl Templates {
                 .iter()
                 .map(|template| template.path.as_path()),
         );
+        let mut named: HashMap<PathBuf, Vec<(&Path, &str, &samconfig::Environment)>> =
+            HashMap::new();
+        for (own, configured) in &self.configurations {
+            for (name, environment) in configured {
+                let template = match &environment.template {
+                    Some(written) => root::join(own, written),
+                    None => DEFAULT_TEMPLATES
+                        .iter()
+                        .map(|name| own.join(name))
+                        .find(|path| paths.contains(path.as_path())),
+                };
+                if let Some(template) = template {
+                    let found = named.entry(template).or_default();
+                    found.push((own, name, environment));
+                }
+            }
+        }
         let mut planned = Vec::new();
         for template in &self.templates {
             let directory = directory(&template.path);
-            let is_named = |environment: &samconfig::Environment| {
-                let named = match &environment.template {
-                    Some(written) => root::join(directory, written),
-                    None => DEFAULT_TEMPLATES
-                        .iter()
-                        .map(|name| directory.join(name))
-                        .find(|path| paths.contains(path.as_path())),
-                };
-                named.as_deref() == Some(&template.path)
-            };
-            // A `samconfig` can name a template in another directory.
+            let mut found = named.remove(&template.path).unwrap_or_default();
+            found.sort_by_key(|&(own, ..)| own != directory);
             let mut environments = Vec::new();
             let mut default = None;
-            for (own, configured) in &self.configurations {
-                for (name, environment) in configured {
-                    let is_named = if own == directory {
-                        is_named(environment)
-                    } else {
-                        environment.template.as_ref().is_some_and(|written| {
-                            root::join(own, written).as_deref() == Some(&template.path)
-                        })
-                    };
-                    if !is_named {
-                        continue;
-                    }
-                    if name == samconfig::DEFAULT_ENVIRONMENT {
-                        default = Some(environment);
-                    } else {
-                        environments.push((name.as_str(), environment));
-                    }
+            for (_, name, environment) in found {
+                if name == samconfig::DEFAULT_ENVIRONMENT {
+                    default.get_or_insert(environment);
+                } else {
+                    environments.push((name, environment));
                 }
             }
             let of_path = root::environment_of_file(&template.path);
-            let placements = environments::place(known, &environments, default, of_path);
+            let secrets = template.root.get("Parameters").map(Node::entries);
+            let secrets = secrets
+                .unwrap_or_default()
+                .iter()
+                .filter(|(_, parameter)| expression::is_secret(parameter))
+                .map(|(name, _)| name.as_str())
+                .collect();
+            let limit = environments::environment_limit(template.root.size());
+            let placements =
+                environments::place(known, &environments, default, of_path, &secrets, limit);
             planned.extend(placements.into_iter().map(|placement| Planned {
                 template,
                 environment: placement.environment,
@@ -247,7 +240,6 @@ impl Templates {
     }
 }
 
-/// Writes each planned template. `limit` is `MAX_WRITTEN` for a whole analysis.
 pub(crate) fn write<'t>(
     planned: Vec<Planned<'t>>,
     limit: usize,
@@ -264,7 +256,7 @@ pub(crate) fn write<'t>(
     {
         let values = environment.map_or(&no_values, |environment| &environment.values);
         let rewritten = rewrite::rewrite(&template.root, &template.path, values, left);
-        left = rewritten.left;
+        left = rewritten.writable_left;
         match File::generated(&template.path, &rewritten.text, rewritten.origins) {
             Ok(file) => written.push(Written {
                 directory: directory(&template.path),

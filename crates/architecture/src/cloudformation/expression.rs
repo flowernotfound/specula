@@ -1,11 +1,11 @@
 //! Rewrites the values of a template, with their intrinsic functions, into expressions.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::hcl::{Expr, Piece, Value};
 use super::types;
 use crate::document::{self, Node};
-use crate::ecs::is_identifier;
+use crate::generated::is_identifier;
 use crate::resolve::PARAMETER_PATH;
 
 const DYNAMIC_REFERENCE_START: &str = "{{resolve:";
@@ -13,8 +13,7 @@ const DYNAMIC_REFERENCE_END: &str = "}}";
 const PARAMETER_SERVICES: [&str; 2] = ["ssm:", "ssm-secure:"];
 const SSM_PARAMETER_TYPE: &str = "AWS::SSM::Parameter::Value<";
 
-/// The properties whose keys are data of the user, and are written as they are.
-const DATA_PROPERTIES: [&str; 12] = [
+const USER_DATA_PROPERTIES: [&str; 12] = [
     "AssumeRolePolicyDocument",
     "Body",
     "Definition",
@@ -31,7 +30,6 @@ const DATA_PROPERTIES: [&str; 12] = [
 
 #[derive(Clone, Copy)]
 pub(super) enum Keys {
-    /// `FunctionName` is written as `function_name`.
     Snake,
     /// `ValueFrom` is written as `valueFrom`, as ECS writes container definitions.
     Camel,
@@ -52,7 +50,7 @@ impl Keys {
     }
 
     pub(super) fn inside(self, property: &str) -> Keys {
-        if DATA_PROPERTIES.contains(&property) {
+        if USER_DATA_PROPERTIES.contains(&property) {
             Keys::AsWritten
         } else {
             self
@@ -61,63 +59,65 @@ impl Keys {
 }
 
 /// A property of a resource, with what `Globals` says about it.
+#[derive(Clone)]
 pub(super) enum Property<'t> {
     One(&'t Node),
-    /// Two maps that are merged. Holds the line of the resource's.
-    Both(usize, Vec<(&'t str, Property<'t>)>),
+    Map {
+        own_line: usize,
+        entries: Vec<(&'t str, Property<'t>)>,
+    },
+    /// The list of `Globals` and that of the resource.
+    Lists(&'t Node, &'t Node),
 }
 
 impl<'t> Property<'t> {
-    /// Maps are merged and what the resource says wins. Other values replace.
-    pub(super) fn merged(global: Option<&'t Node>, own: Option<&'t Node>) -> Option<Self> {
-        match (global, own) {
-            (Some(global), Some(own)) => {
-                if !is_plain_map(global) || !is_plain_map(own) {
-                    return Some(Property::One(own));
-                }
-                Some(Property::Both(own.line, merged_entries(global, own)))
-            }
-            (global, own) => own.or(global).map(Property::One),
+    pub(super) fn line(&self) -> usize {
+        match self {
+            Property::One(node) => node.line,
+            Property::Map { own_line, .. } => *own_line,
+            Property::Lists(_, own) => own.line,
         }
     }
 
-    /// The node, when it is not merged.
     pub(super) fn node(&self) -> Option<&'t Node> {
         match self {
             Property::One(node) => Some(node),
-            Property::Both(..) => None,
+            Property::Map { .. } | Property::Lists(..) => None,
         }
     }
 
-    pub(super) fn get(&self, key: &str) -> Option<&Property<'t>> {
+    pub(super) fn is_map(&self) -> bool {
         match self {
-            Property::Both(_, entries) => entries
+            Property::One(node) => matches!(node.value, document::Value::Mapping(_)),
+            Property::Map { .. } => true,
+            Property::Lists(..) => false,
+        }
+    }
+
+    pub(super) fn entries(&self) -> Vec<(&'t str, Property<'t>)> {
+        match self {
+            Property::One(node) => entries(node)
+                .map(|(key, value)| (key, Property::One(value)))
+                .collect(),
+            Property::Map { entries, .. } => entries.clone(),
+            Property::Lists(..) => Vec::new(),
+        }
+    }
+
+    pub(super) fn get(&self, key: &str) -> Option<Property<'t>> {
+        match self {
+            Property::One(node) => node.get(key).map(Property::One),
+            Property::Map { entries, .. } => entries
                 .iter()
                 .find(|(candidate, _)| *candidate == key)
-                .map(|(_, property)| property),
-            Property::One(_) => None,
+                .map(|(_, property)| property.clone()),
+            Property::Lists(..) => None,
         }
     }
 
-    /// The value of `key` in the map that this is.
     pub(super) fn child(&self, key: &str) -> Option<&'t Node> {
-        match self {
-            Property::One(node) => node.get(key),
-            Property::Both(..) => self.get(key).and_then(Property::node),
-        }
+        self.get(key).and_then(|property| property.node())
     }
-}
-
-pub(super) fn merged_entries<'t>(global: &'t Node, own: &'t Node) -> Vec<(&'t str, Property<'t>)> {
-    let global: BTreeMap<&str, &Node> = entries(global).collect();
-    let own: BTreeMap<&str, &Node> = entries(own).collect();
-    let keys: std::collections::BTreeSet<&str> = global.keys().chain(own.keys()).copied().collect();
-    keys.into_iter()
-        .filter_map(|key| {
-            let merged = Property::merged(global.get(key).copied(), own.get(key).copied())?;
-            Some((key, merged))
-        })
-        .collect()
 }
 
 fn entries(node: &Node) -> impl Iterator<Item = (&str, &Node)> {
@@ -126,7 +126,6 @@ fn entries(node: &Node) -> impl Iterator<Item = (&str, &Node)> {
         .map(|(key, value)| (key.as_str(), value))
 }
 
-/// The name and the argument of the intrinsic function that `node` calls.
 pub(super) fn function(node: &Node) -> Option<(&str, &Node)> {
     match node.entries() {
         [(name, argument)] if name == "Ref" || name.starts_with("Fn::") => Some((name, argument)),
@@ -138,7 +137,6 @@ fn is_plain_map(node: &Node) -> bool {
     matches!(node.value, document::Value::Mapping(_)) && function(node).is_none()
 }
 
-/// The label of a logical ID in the generated code.
 pub(super) fn label(id: &str) -> String {
     if is_identifier(id) {
         return id.to_string();
@@ -153,20 +151,25 @@ pub(super) fn label(id: &str) -> String {
     std::iter::once('_').chain(kept).collect()
 }
 
+pub(super) fn is_secret(parameter: &Node) -> bool {
+    parameter
+        .get("NoEcho")
+        .and_then(Node::text)
+        .is_some_and(|written| written.eq_ignore_ascii_case("true"))
+}
+
 struct Parameter<'t> {
     kind: &'t str,
-    /// `None` when it is not known, or is not to be used.
+    /// `None` for a `NoEcho` parameter and for one without a value or a default.
     value: Option<&'t str>,
 }
 
-/// What the names in a template stand for, with one set of parameter values.
 pub(super) struct Converter<'t> {
     parameters: HashMap<&'t str, Parameter<'t>>,
-    /// The Terraform type of each resource that is written, by logical ID.
     pub(super) resources: HashMap<String, &'static str>,
     mappings: HashSet<&'t str>,
-    /// What can still be written.
-    pub(super) left: usize,
+    stack_variable: String,
+    pub(super) writable_left: usize,
     pub(super) is_over_limit: bool,
 }
 
@@ -175,22 +178,19 @@ impl<'t> Converter<'t> {
     pub(super) fn new(
         template: &'t Node,
         values: &'t BTreeMap<String, String>,
-        left: usize,
+        stack_variable: String,
+        writable_left: usize,
     ) -> Self {
         let parameters = template.get("Parameters").map(Node::entries);
         let parameters = parameters
             .unwrap_or_default()
             .iter()
             .map(|(name, parameter)| {
-                let is_secret = parameter
-                    .get("NoEcho")
-                    .and_then(Node::text)
-                    .is_some_and(|written| written.eq_ignore_ascii_case("true"));
                 let value = values
                     .get(name)
                     .map(String::as_str)
                     .or_else(|| parameter.get("Default").and_then(Node::text))
-                    .filter(|_| !is_secret);
+                    .filter(|_| !is_secret(parameter));
                 let kind = parameter.get("Type").and_then(Node::text);
                 let kind = kind.unwrap_or_default();
                 (name.as_str(), Parameter { kind, value })
@@ -202,23 +202,66 @@ impl<'t> Converter<'t> {
             parameters,
             resources: HashMap::new(),
             mappings: mappings.iter().map(|(name, _)| name.as_str()).collect(),
-            left,
+            stack_variable,
+            writable_left,
             is_over_limit: false,
         }
     }
 
-    fn charge(&mut self, amount: usize) -> bool {
-        match self.left.checked_sub(amount) {
-            Some(left) if !self.is_over_limit => self.left = left,
+    pub(super) fn charge(&mut self, amount: usize) -> bool {
+        match self.writable_left.checked_sub(amount) {
+            Some(writable_left) if !self.is_over_limit => self.writable_left = writable_left,
             _ => self.is_over_limit = true,
         }
         !self.is_over_limit
     }
 
+    /// As SAM merges `Globals`: maps are merged and what the resource says wins, lists are joined
+    /// with that of `Globals` first, and other values of the resource replace.
+    fn merged(&mut self, global: Option<&'t Node>, own: Option<&'t Node>) -> Option<Property<'t>> {
+        let (Some(global), Some(own)) = (global, own) else {
+            return own.or(global).map(Property::One);
+        };
+        Some(match (&global.value, &own.value) {
+            (document::Value::Sequence(_), document::Value::Sequence(_)) => {
+                Property::Lists(global, own)
+            }
+            _ if is_plain_map(global) && is_plain_map(own) => Property::Map {
+                own_line: own.line,
+                entries: self.merged_entries(global, own),
+            },
+            _ => Property::One(own),
+        })
+    }
+
+    pub(super) fn merged_entries(
+        &mut self,
+        global: &'t Node,
+        own: &'t Node,
+    ) -> Vec<(&'t str, Property<'t>)> {
+        if !self.charge(global.entries().len() + own.entries().len()) {
+            return Vec::new();
+        }
+        let global: BTreeMap<&str, &Node> = entries(global).collect();
+        let own: BTreeMap<&str, &Node> = entries(own).collect();
+        let keys: BTreeSet<&str> = global.keys().chain(own.keys()).copied().collect();
+        keys.into_iter()
+            .filter_map(|key| {
+                let merged = self.merged(global.get(key).copied(), own.get(key).copied())?;
+                Some((key, merged))
+            })
+            .collect()
+    }
+
     pub(super) fn property(&mut self, property: &Property<'t>, keys: Keys) -> Value {
         match property {
             Property::One(node) => self.value(node, keys),
-            Property::Both(line, entries) => {
+            Property::Lists(global, own) => {
+                let items = global.items().iter().chain(own.items());
+                let items = items.map(|item| self.value(item, keys)).collect();
+                Value::list(own.line, items)
+            }
+            Property::Map { own_line, entries } => {
                 let mut object = Vec::new();
                 for (key, property) in entries {
                     if !self.charge(1 + key.len()) {
@@ -227,7 +270,7 @@ impl<'t> Converter<'t> {
                     let value = self.property(property, keys.inside(key));
                     object.push((keys.write(key), value));
                 }
-                Value::new(*line, Expr::Object(object))
+                Value::new(*own_line, Expr::Object(object))
             }
         }
     }
@@ -268,7 +311,7 @@ impl<'t> Converter<'t> {
         if !text.contains(DYNAMIC_REFERENCE_START) {
             return Value::literal(line, text);
         }
-        self.joined(line, vec![Piece::Text(text.to_string())])
+        self.string_of_pieces(line, vec![Piece::Text(text.to_string())])
     }
 
     fn call(&mut self, line: usize, name: &str, argument: &'t Node, keys: Keys) -> Value {
@@ -315,7 +358,7 @@ impl<'t> Converter<'t> {
                     }
                     push(&mut pieces, item);
                 }
-                self.joined(line, pieces)
+                self.string_of_pieces(line, pieces)
             }
             "Fn::Select" => {
                 let [index, list] = items else {
@@ -389,7 +432,6 @@ impl<'t> Converter<'t> {
         }
     }
 
-    /// What `Ref` of `name` gives.
     fn reference(&mut self, line: usize, name: &str) -> Value {
         let data = |path: &str| Value::raw(line, format!("data.{path}"));
         match name {
@@ -398,6 +440,9 @@ impl<'t> Converter<'t> {
             "AWS::Region" => return data("aws_region.current.name"),
             "AWS::Partition" => return data("aws_partition.current.partition"),
             "AWS::URLSuffix" => return Value::literal(line, "amazonaws.com"),
+            "AWS::StackName" => {
+                return Value::raw(line, format!("var.{}", self.stack_variable));
+            }
             _ => {}
         }
         if let Some(parameter) = self.parameters.get(name) {
@@ -438,7 +483,10 @@ impl<'t> Converter<'t> {
         match self.resources.get(id) {
             Some(resource_type) => {
                 let attribute = types::get_attribute(attribute);
-                Value::raw(line, format!("{resource_type}.{}.{attribute}", label(id)))
+                if !is_identifier(&attribute) {
+                    return unknown(line, Vec::new());
+                }
+                Value::raw(line, traversal(resource_type, id, &attribute))
             }
             None => unknown(line, Vec::new()),
         }
@@ -481,14 +529,13 @@ impl<'t> Converter<'t> {
             push(&mut pieces, value);
         }
         pieces.push(Piece::Text(rest.to_string()));
-        self.joined(line, pieces)
+        self.string_of_pieces(line, pieces)
     }
 
-    /// The string of `pieces`, with its dynamic references to SSM parameters.
-    fn joined(&mut self, line: usize, pieces: Vec<Piece>) -> Value {
+    fn string_of_pieces(&mut self, line: usize, pieces: Vec<Piece>) -> Value {
         let mut written = Vec::new();
         let mut reference: Option<Vec<Piece>> = None;
-        for piece in merged_text(pieces) {
+        for piece in merge_adjacent_text(pieces) {
             let Piece::Text(text) = piece else {
                 reference.as_mut().unwrap_or(&mut written).push(piece);
                 continue;
@@ -526,10 +573,9 @@ impl<'t> Converter<'t> {
             written.push(Piece::Text(DYNAMIC_REFERENCE_START.to_string()));
             written.extend(path);
         }
-        Value::template(line, merged_text(written))
+        Value::template(line, merge_adjacent_text(written))
     }
 
-    /// The `locals` attribute of each mapping of the template.
     pub(super) fn mapping_values(&mut self, template: &'t Node) -> Vec<(String, Value)> {
         let mappings = template.get("Mappings").map(Node::entries);
         let mappings = mappings.unwrap_or_default().iter();
@@ -543,7 +589,6 @@ fn mapping_name(map: &str) -> String {
     format!("cfn_map_{}", label(map))
 }
 
-/// A value that is not known, and refers to what `arguments` refer to.
 fn unknown(line: usize, arguments: Vec<Value>) -> Value {
     Value::new(line, Expr::Call("cfn_unknown", arguments))
 }
@@ -557,8 +602,7 @@ fn push(pieces: &mut Vec<Piece>, value: Value) {
     }
 }
 
-/// `pieces` without empty texts, and with one text where texts are next to each other.
-fn merged_text(pieces: Vec<Piece>) -> Vec<Piece> {
+fn merge_adjacent_text(pieces: Vec<Piece>) -> Vec<Piece> {
     let mut merged: Vec<Piece> = Vec::with_capacity(pieces.len());
     for piece in pieces {
         match (merged.last_mut(), piece) {
@@ -588,11 +632,10 @@ fn dynamic_reference(line: usize, mut path: Vec<Piece>) -> Value {
     {
         last.truncate(name.len());
     }
-    let path = Value::template(line, merged_text(path));
+    let path = Value::template(line, merge_adjacent_text(path));
     Value::new(line, Expr::Call(PARAMETER_PATH, vec![path]))
 }
 
-/// The traversal to an attribute of a resource that is written.
 pub(super) fn traversal(resource_type: &str, id: &str, attribute: &str) -> String {
     format!("{resource_type}.{}.{attribute}", label(id))
 }

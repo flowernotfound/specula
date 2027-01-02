@@ -74,9 +74,9 @@ pub struct Selection {
     /// `None` shows the diagram with the most components. The diagram whose path names no
     /// environment is the empty string.
     pub environment: Option<String>,
-    /// The directory to show, relative to the folder and empty for the folder itself. It is where
-    /// Terraform runs, or the directory of a task definition that has no Terraform root. What is
-    /// directly connected to it in other directories is shown too. `None` shows every directory.
+    /// The directory to show, relative to the folder and empty for the folder itself: where
+    /// Terraform runs, that of a template, or that of a task definition without a Terraform root.
+    /// What is directly connected to it is shown too. `None` shows every directory.
     pub directory: Option<PathBuf>,
 }
 

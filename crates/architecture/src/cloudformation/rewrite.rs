@@ -3,13 +3,12 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
-use super::expression::{Converter, Keys, Property, label, merged_entries, traversal};
-use super::hcl::{Block, Expr, Value, Writer};
+use super::expression::{Converter, Keys, Property, label, traversal};
+use super::hcl::{Block, BlockWriter, Expr, Value};
 use super::{serverless, types};
-use crate::document::{self, Node};
+use crate::document::Node;
 use crate::model::Location;
 
-/// The properties that name code and other files.
 const DROPPED_PROPERTIES: [&str; 11] = [
     "BodyS3Location",
     "Code",
@@ -24,36 +23,35 @@ const DROPPED_PROPERTIES: [&str; 11] = [
     "TemplateURL",
 ];
 
-/// The name and the logical ID of each resource of a rewritten template.
 #[derive(Default)]
-pub(crate) struct Names {
-    /// By Terraform type and label.
-    written: HashMap<(&'static str, String), (String, String)>,
+pub(crate) struct ResourceNames {
+    /// By Terraform type, then by label.
+    written: HashMap<&'static str, HashMap<String, (String, String)>>,
 }
 
-impl Names {
-    /// The logical ID and the display name of the resource.
+impl ResourceNames {
+    /// The logical ID and the display name of the resource. Both are `label` for a resource that
+    /// has no name here.
     pub(crate) fn get<'n>(&'n self, resource_type: &str, label: &'n str) -> (&'n str, &'n str) {
         self.written
-            .iter()
-            .find(|((found, written), _)| *found == resource_type && written == label)
-            .map_or((label, label), |(_, (id, name))| (id, name))
+            .get(resource_type)
+            .and_then(|labels| labels.get(label))
+            .map_or((label, label), |(id, name)| (id, name))
     }
 }
 
 pub(super) struct Rewritten {
     pub(super) text: String,
     pub(super) origins: Vec<Location>,
-    pub(super) names: Names,
-    /// What is left of the limit after this template.
-    pub(super) left: usize,
+    pub(super) names: ResourceNames,
+    pub(super) writable_left: usize,
 }
 
 pub(super) struct Rewriter<'t> {
     pub(super) converter: Converter<'t>,
     template: &'t Node,
     pub(super) blocks: Vec<Block>,
-    pub(super) names: Names,
+    pub(super) names: ResourceNames,
     /// The attributes that events add to a resource of the template, by logical ID.
     pub(super) additions: BTreeMap<&'t str, Vec<(String, Value)>>,
     pub(super) implicit_apis: HashSet<&'static str>,
@@ -77,9 +75,14 @@ pub(super) fn rewrite(
     template: &Node,
     path: &Path,
     values: &BTreeMap<String, String>,
-    left: usize,
+    writable_left: usize,
 ) -> Rewritten {
-    let mut converter = Converter::new(template, values, left);
+    let path_name = path.to_string_lossy();
+    let stack_variable = format!(
+        "cfn_stack_{}",
+        path_name.replace(|c: char| !c.is_ascii_alphanumeric(), "_")
+    );
+    let mut converter = Converter::new(template, values, stack_variable, writable_left);
     for (id, resource_type, _) in resources(template) {
         if let Some(written) = types::terraform_type(resource_type) {
             converter.resources.insert(id.to_string(), written);
@@ -93,12 +96,13 @@ pub(super) fn rewrite(
         converter,
         template,
         blocks: Vec::new(),
-        names: Names::default(),
+        names: ResourceNames::default(),
         additions: BTreeMap::new(),
         implicit_apis: HashSet::new(),
     };
     for (id, resource_type, resource) in resources(template) {
         if let Some(written) = types::terraform_type(resource_type) {
+            rewriter.converter.charge(1 + id.len());
             rewriter.resource(id, resource_type, written, resource);
         }
     }
@@ -108,14 +112,18 @@ pub(super) fn rewrite(
 
 impl<'t> Rewriter<'t> {
     fn finish(mut self, path: &Path) -> Rewritten {
+        let mut positions: HashMap<String, usize> = HashMap::new();
+        for (position, block) in self.blocks.iter().enumerate() {
+            positions.entry(block.header.clone()).or_insert(position);
+        }
         for (id, additions) in std::mem::take(&mut self.additions) {
             let Some(resource_type) = self.converter.resources.get(id) else {
                 continue;
             };
             let header = Block::resource(1, resource_type, &label(id)).header;
-            if let Some(block) = self.blocks.iter_mut().find(|block| block.header == header) {
+            if let Some(&position) = positions.get(&header) {
                 for (name, value) in additions {
-                    block.set(&name, value);
+                    self.blocks[position].set(&name, value);
                 }
             }
         }
@@ -133,15 +141,15 @@ impl<'t> Rewriter<'t> {
                 block.blocks.clear();
             }
         }
-        let mut writer = Writer::new(path);
+        let mut writer = BlockWriter::new(path);
         for block in &self.blocks {
             writer.block(block);
         }
         Rewritten {
-            text: writer.text,
-            origins: writer.origins,
+            text: writer.lines.text,
+            origins: writer.lines.origins,
             names: self.names,
-            left: self.converter.left,
+            writable_left: self.converter.writable_left,
         }
     }
 
@@ -154,23 +162,20 @@ impl<'t> Rewriter<'t> {
         name: &str,
     ) -> Block {
         let label = label(id);
-        self.names.written.insert(
-            (resource_type, label.clone()),
-            (id.to_string(), name.to_string()),
-        );
+        let labels = self.names.written.entry(resource_type).or_default();
+        labels.insert(label.clone(), (id.to_string(), name.to_string()));
         Block::resource(line, resource_type, &label)
     }
 
-    /// The properties of `resource`, merged with what `Globals` says for `section`.
     pub(super) fn properties(
-        &self,
+        &mut self,
         resource: &'t Node,
         section: Option<&str>,
     ) -> Vec<(&'t str, Property<'t>)> {
         let own = resource.get("Properties");
         let global = section.and_then(|section| self.template.get("Globals")?.get(section));
         match (global, own) {
-            (Some(global), Some(own)) => merged_entries(global, own),
+            (Some(global), Some(own)) => self.converter.merged_entries(global, own),
             (global, own) => own
                 .or(global)
                 .map(Node::entries)
@@ -181,7 +186,6 @@ impl<'t> Rewriter<'t> {
         }
     }
 
-    /// Writes each property that is not in `except` as an attribute of `block`.
     pub(super) fn attributes(
         &mut self,
         block: &mut Block,
@@ -432,20 +436,22 @@ impl<'t> Rewriter<'t> {
                 let except = ["VpcConfig"];
                 self.attributes(&mut block, written, &properties, &except);
                 if let Some(network) = property("VpcConfig") {
-                    block.blocks.extend(self.vpc_config(network));
+                    block
+                        .blocks
+                        .extend(self.vpc_config(&Property::One(network)));
                 }
             }
         }
         self.blocks.push(block);
     }
 
-    pub(super) fn vpc_config(&mut self, network: &'t Node) -> Option<Block> {
-        if !matches!(network.value, document::Value::Mapping(_)) {
+    pub(super) fn vpc_config(&mut self, network: &Property<'t>) -> Option<Block> {
+        if !network.is_map() {
             return None;
         }
-        let mut inner = Block::new(network.line, "vpc_config");
-        for (key, value) in network.entries() {
-            let value = self.value(Some(value));
+        let mut inner = Block::new(network.line(), "vpc_config");
+        for (key, property) in network.entries() {
+            let value = self.converter.property(&property, Keys::Snake);
             inner.set(&types::snake_case(key), value);
         }
         Some(inner)
@@ -487,7 +493,6 @@ fn document_of(resource: &Node) -> &Node {
         .unwrap_or(resource)
 }
 
-/// An `inline_policy` block of a role.
 pub(super) fn inline_policy(document: Value) -> Block {
     let mut block = Block::new(document.line, "inline_policy");
     if !matches!(document.expr, Expr::Null) {
@@ -496,7 +501,6 @@ pub(super) fn inline_policy(document: Value) -> Block {
     block
 }
 
-/// The argument of Terraform that the property `key` is written as.
 fn attribute_name(resource_type: &str, key: &str) -> String {
     let name = match (resource_type, key) {
         ("aws_sqs_queue", "QueueName")

@@ -6,6 +6,7 @@ mod cloudformation;
 mod document;
 mod ecs;
 mod eval;
+mod generated;
 mod model;
 mod names;
 mod pattern;
@@ -32,16 +33,20 @@ pub use model::{
 };
 use tree::{Node, NodeSource, Tree};
 
+const GENERATED_DIRECTORIES: [&str; 3] = [".terraform", ".aws-sam", "cdk.out"];
+
 /// Returns whether `analyze` reads the file at `path`, a path relative to the repository root:
 /// Terraform files, JSON and YAML files named like ECS definitions or ecspresso configurations,
 /// JSON and YAML files in a directory named like task definitions, `samconfig` files, and files
 /// named like templates or in a directory named like templates.
-/// Files that Terraform, `sam build` and the CDK write are not sources.
+/// Files in the directories that Terraform, `sam build` and the CDK write are not sources.
 pub fn is_source(path: &Path) -> bool {
     (source::is_terraform(path) || ecs::is_source(path) || cloudformation::is_source(path))
-        && !path
-            .components()
-            .any(|part| part.as_os_str() == ".terraform")
+        && !path.components().any(|part| {
+            GENERATED_DIRECTORIES
+                .iter()
+                .any(|directory| part.as_os_str() == *directory)
+        })
 }
 
 /// Analyzes the files for which `is_source` returns true and ignores the others.
@@ -220,7 +225,6 @@ fn environments_by_dependencies<'a>(
         let Some(environment) = environment else {
             continue;
         };
-        // A template cannot depend on what is outside it when there is nothing there.
         if !rules::has_components(tree) {
             continue;
         }

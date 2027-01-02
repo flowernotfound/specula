@@ -6,6 +6,7 @@ use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
 use crate::document::{self, Node, Value};
+use crate::generated::{Lines, MAX_WRITTEN_DEPTH, is_identifier, quoted};
 use crate::model::{Component, ComponentId, Kind, Location, Problem, SourceFile};
 use crate::resolve::{PARAMETER_PATH, Segment};
 use crate::root;
@@ -15,9 +16,6 @@ use crate::tfstate;
 
 pub(crate) const KIND: Kind = Kind::Container;
 pub(crate) const SERVICE: &str = "Amazon ECS";
-/// Values nested deeper than this are written as one list of their references, because the HCL
-/// parser limits the nesting.
-const MAX_WRITTEN_DEPTH: usize = 32;
 /// The references of all definitions together. A definition whose references do not fit in what
 /// is left is returned without dependencies.
 const MAX_WRITTEN_REFERENCES: usize = 100_000;
@@ -264,9 +262,9 @@ fn write_service(
     service: Option<&Parsed<'_>>,
     with_references: bool,
 ) -> (String, Vec<Location>) {
-    let mut writer = Writer::default();
+    let mut writer = DefinitionWriter::default();
     let start = location(task.path, node.line);
-    writer.line(
+    writer.lines.push(
         "resource \"aws_ecs_service\" \"definition\" {",
         start.clone(),
     );
@@ -276,24 +274,16 @@ fn write_service(
             writer.service_definition(service);
         }
     }
-    writer.line("}", start);
-    (writer.text, writer.origins)
+    writer.lines.push("}", start);
+    (writer.lines.text, writer.lines.origins)
 }
 
 #[derive(Default)]
-struct Writer {
-    text: String,
-    /// Where each line of `text` comes from.
-    origins: Vec<Location>,
+struct DefinitionWriter {
+    lines: Lines,
 }
 
-impl Writer {
-    fn line(&mut self, line: &str, origin: Location) {
-        self.text.push_str(line);
-        self.text.push('\n');
-        self.origins.push(origin);
-    }
-
+impl DefinitionWriter {
     fn task_definition(&mut self, node: &Node, source: &Parsed<'_>) {
         for (key, attribute) in [
             ("taskRoleArn", "task_role_arn"),
@@ -346,11 +336,11 @@ impl Writer {
             return;
         }
         let start = location(source.path, node.line);
-        self.line(&format!("{name} {{"), start.clone());
+        self.lines.push(&format!("{name} {{"), start.clone());
         for (attribute, value) in attributes {
             self.attribute(attribute, value, source);
         }
-        self.line("}", start);
+        self.lines.push("}", start);
     }
 
     fn referencing_value(
@@ -365,7 +355,7 @@ impl Writer {
         let start = location(source.path, node.line);
         match &node.value {
             Value::Mapping(entries) if depth < MAX_WRITTEN_DEPTH => {
-                self.line(&format!("{lead}{{"), start.clone());
+                self.lines.push(&format!("{lead}{{"), start.clone());
                 // The HCL parser rejects a key that an object has twice.
                 let mut values: BTreeMap<&str, Vec<&Node>> = BTreeMap::new();
                 for (key, value) in entries {
@@ -381,7 +371,7 @@ impl Writer {
                     && let Some(name) = node.get("name").and_then(Node::text)
                 {
                     let line = format!("{} = {},", quoted("name"), quoted(name));
-                    self.line(&line, start.clone());
+                    self.lines.push(&line, start.clone());
                 }
                 for (key, values) in values {
                     let lead = format!("{} = ", quoted(key));
@@ -389,36 +379,38 @@ impl Writer {
                         self.referencing_value(&lead, key, value, ",", source, depth + 1);
                         continue;
                     }
-                    self.line(&format!("{lead}["), start.clone());
+                    self.lines.push(&format!("{lead}["), start.clone());
                     for value in values {
                         self.referencing_value("", key, value, ",", source, depth + 2);
                     }
-                    self.line("],", start.clone());
+                    self.lines.push("],", start.clone());
                 }
-                self.line(&format!("}}{tail}"), start);
+                self.lines.push(&format!("}}{tail}"), start);
             }
             Value::Sequence(items) if depth < MAX_WRITTEN_DEPTH => {
-                self.line(&format!("{lead}["), start.clone());
+                self.lines.push(&format!("{lead}["), start.clone());
                 for item in items {
                     if holds_reference(key, item, source) {
                         self.referencing_value("", key, item, ",", source, depth + 1);
                     }
                 }
-                self.line(&format!("]{tail}"), start);
+                self.lines.push(&format!("]{tail}"), start);
             }
             _ => {
                 let mut found = Vec::new();
                 collect_expressions(key, node, source, &mut found);
                 if let [(expression, line)] = found.as_slice() {
                     let origin = location(source.path, *line);
-                    self.line(&format!("{lead}{expression}{tail}"), origin);
+                    self.lines
+                        .push(&format!("{lead}{expression}{tail}"), origin);
                     return;
                 }
-                self.line(&format!("{lead}["), start.clone());
+                self.lines.push(&format!("{lead}["), start.clone());
                 for (expression, line) in found {
-                    self.line(&format!("{expression},"), location(source.path, line));
+                    self.lines
+                        .push(&format!("{expression},"), location(source.path, line));
                 }
-                self.line(&format!("]{tail}"), start);
+                self.lines.push(&format!("]{tail}"), start);
             }
         }
     }
@@ -499,36 +491,10 @@ fn traversal(address: &[Segment]) -> String {
     written
 }
 
-pub(crate) fn is_identifier(name: &str) -> bool {
-    name.starts_with(|first: char| first.is_ascii_alphabetic() || first == '_')
-        && name
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || "_-".contains(character))
-}
-
 /// Whether an HCL number of these digits names the same element as the string of them.
 fn is_number(key: &str) -> bool {
     !key.is_empty()
         && key.len() <= MAX_NUMBER_DIGITS
         && key.bytes().all(|byte| byte.is_ascii_digit())
         && (key == "0" || !key.starts_with('0'))
-}
-
-/// An HCL string literal without interpolations.
-pub(crate) fn quoted(text: &str) -> String {
-    let escaped: String = text
-        .chars()
-        .map(|character| {
-            if character.is_control() {
-                ' '
-            } else {
-                character
-            }
-        })
-        .collect::<String>()
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace("${", "$${")
-        .replace("%{", "%%{");
-    format!("\"{escaped}\"")
 }

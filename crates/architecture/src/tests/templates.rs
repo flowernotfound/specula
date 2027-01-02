@@ -634,7 +634,11 @@ fn templates_and_configurations_are_sources_by_name() {
         ("app/openapi.yaml", false),
         ("samconfig.json", false),
         (".aws-sam/build/template.yaml", false),
+        (".aws-sam/build/main.tf", false),
+        (".aws-sam/build/taskdef.json", false),
         ("cdk.out/app.template.json", false),
+        ("cdk.out/main.tf", false),
+        ("cdk.out/ecs/taskdef.json", false),
     ];
     for (path, expected) in cases {
         // Act: Ask about the path.
@@ -702,5 +706,306 @@ fn syntax_errors_of_templates_are_problems() {
             Path::new("app/samconfig.toml"),
             Path::new("app/template.yaml")
         ]
+    );
+}
+
+// Summary: Globals and the resource merge their network, queue and destinations.
+#[test]
+fn globals_merge_the_network_and_the_destinations() {
+    // Arrange: A function whose network, dead letter queue and destinations are in both places.
+    let text = "Globals:
+  Function:
+    VpcConfig:
+      SecurityGroupIds: [!Ref SharedGroup]
+    DeadLetterQueue:
+      Type: SQS
+    EventInvokeConfig:
+      DestinationConfig:
+        OnSuccess:
+          Type: SQS
+          Destination: !GetAtt Done.Arn
+Resources:
+  F:
+    Type: AWS::Serverless::Function
+    Properties:
+      VpcConfig:
+        SecurityGroupIds: [!Ref OwnGroup]
+      DeadLetterQueue:
+        TargetArn: !GetAtt Dead.Arn
+      EventInvokeConfig:
+        DestinationConfig:
+          OnFailure:
+            Type: SQS
+            Destination: !GetAtt Failed.Arn
+  Dead: {Type: AWS::SQS::Queue}
+  Done: {Type: AWS::SQS::Queue}
+  Failed: {Type: AWS::SQS::Queue}
+  SharedGroup: {Type: AWS::EC2::SecurityGroup}
+  OwnGroup: {Type: AWS::EC2::SecurityGroup}
+  SharedDb:
+    Type: AWS::RDS::DBCluster
+    Properties:
+      VpcSecurityGroupIds: [!Ref SharedDbGroup]
+  OwnDb:
+    Type: AWS::RDS::DBCluster
+    Properties:
+      VpcSecurityGroupIds: [!Ref OwnDbGroup]
+  SharedDbGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      SecurityGroupIngress:
+        - SourceSecurityGroupId: !Ref SharedGroup
+  OwnDbGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      SecurityGroupIngress:
+        - SourceSecurityGroupId: !Ref OwnGroup
+";
+
+    // Act: Analyze the template.
+    let found = template(text);
+
+    // Assert: The function has both groups, its own queue and both destinations.
+    assert_eq!(
+        found,
+        [
+            "F -> Dead | Reference 19",
+            "F -> Done | Trigger 11",
+            "F -> Failed | Trigger 24",
+            "F -> OwnDb | SecurityGroup 47",
+            "F -> SharedDb | SecurityGroup 42",
+        ]
+    );
+}
+
+// Summary: A dollar sign before an interpolation keeps the reference.
+#[test]
+fn dollar_signs_before_an_interpolation_keep_the_reference() {
+    for sign in ["$", "$$"] {
+        // Arrange: A variable with the sign before a name.
+        let text = format!(
+            "Resources:
+  F:
+    Type: AWS::Serverless::Function
+    Properties:
+      Environment:
+        Variables:
+          A: !Sub '{sign}${{Q}}'
+  Q: {{Type: AWS::SQS::Queue}}
+"
+        );
+
+        // Act: Analyze the template.
+        let found = template(&text);
+
+        // Assert: The function refers to the queue.
+        assert_eq!(found, ["F -> Q | Reference 7"], "{sign}");
+    }
+}
+
+// Summary: An attribute that is not a name leaves the rest of the template as it is.
+#[test]
+fn an_attribute_that_is_no_name_keeps_the_template() {
+    for attribute in ["", "1"] {
+        // Arrange: A function with such an attribute and a reference.
+        let text = format!(
+            "Resources:
+  F:
+    Type: AWS::Serverless::Function
+    Properties:
+      Environment:
+        Variables:
+          A: !GetAtt 'Q.{attribute}'
+          B: !Ref R
+  Q: {{Type: AWS::SQS::Queue}}
+  R: {{Type: AWS::SQS::Queue}}
+"
+        );
+
+        // Act: Analyze the template.
+        let result = analyze_files(&[("app/template.yaml", &text)]);
+
+        // Assert: The other reference is there without a problem.
+        assert_eq!(result.problems, [], "{attribute}");
+        assert_eq!(short(&result), ["F -> R | Reference 8"], "{attribute}");
+    }
+}
+
+// Summary: Conditions nested in conditions keep the template.
+#[test]
+fn nested_conditions_keep_the_template() {
+    for depth in 1..=56 {
+        // Arrange: Conditions with a reference on each side, in each other.
+        let text = format!(
+            "Resources:
+  F:
+    Type: AWS::Serverless::Function
+    Properties:
+      Environment:
+        Variables:
+          A: {}!Ref Q{}
+  Q: {{Type: AWS::SQS::Queue}}
+  R: {{Type: AWS::SQS::Queue}}
+",
+            "!If [c, !Ref R, ".repeat(depth),
+            "]".repeat(depth)
+        );
+
+        // Act: Analyze the template.
+        let result = analyze_files(&[("app/template.yaml", &text)]);
+
+        // Assert: Both references are there without a problem.
+        assert_eq!(result.problems, [], "{depth}");
+        assert_eq!(
+            short(&result),
+            ["F -> Q | Reference 7", "F -> R | Reference 7"],
+            "{depth}"
+        );
+    }
+}
+
+// Summary: The parameters of policy templates name the resources that they allow.
+#[test]
+fn policy_templates_name_what_they_allow() {
+    let cases = [
+        (
+            "the function of a rotation",
+            "AWSSecretsManagerRotationPolicy: {FunctionName: target}",
+            "AWS::Lambda::Function\n    Properties: {FunctionName: target}",
+            &[][..],
+        ),
+        (
+            "an identity of SES",
+            "SESCrudPolicy: {IdentityName: shop.example.com}",
+            "AWS::SES::EmailIdentity\n    Properties: {EmailIdentity: shop.example.com}",
+            &["F -> T | IamPolicy 6"],
+        ),
+        (
+            "a work group of Athena",
+            "AthenaQueryPolicy: {WorkGroupName: reports}",
+            "AWS::Athena::WorkGroup\n    Properties: {Name: reports}",
+            &["F -> T | IamPolicy 6"],
+        ),
+    ];
+    for (name, policy, target, expected) in cases {
+        // Arrange: A function with the policy template and the resource that it names.
+        let text = format!(
+            "Resources:
+  F:
+    Type: AWS::Serverless::Function
+    Properties:
+      Policies:
+        - {policy}
+  T:
+    Type: {target}
+"
+        );
+
+        // Act: Analyze the template.
+        let found = template(&text);
+
+        // Assert: The dependencies are those of the case.
+        assert_eq!(found, expected, "{name}");
+    }
+}
+
+// Summary: A closing bracket at the indentation of its key is read, on the lines as written.
+#[test]
+fn a_closing_bracket_at_the_indentation_of_its_key_is_read() {
+    // Arrange: A list and a map of several lines that close at the indentation of their keys.
+    let text = "Resources:
+  Q:
+    Type: AWS::SQS::Queue
+    Properties:
+      Tags: [
+        \"a\"
+      ]
+      RedrivePolicy: {
+        \"maxReceiveCount\": 1
+      }
+  F:
+    Type: AWS::Serverless::Function
+    Properties:
+      Environment:
+        Variables:
+          QUEUE: !Ref Q
+";
+
+    // Act: Analyze the template.
+    let result = analyze_files(&[("app/template.yaml", text)]);
+
+    // Assert: The reference is on its line, without a problem.
+    assert_eq!(result.problems, []);
+    assert_eq!(short(&result), ["F -> Q | Reference 16"]);
+}
+
+// Summary: A text that stays broken with deeper closing brackets is reported on its first line
+// with an error.
+#[test]
+fn a_broken_closing_bracket_is_reported_where_it_is() {
+    // Arrange: A list that closes at the indentation of its key, before a list that never closes.
+    let text = "Resources:
+  Q:
+    Type: AWS::SQS::Queue
+    Properties:
+      Tags: [
+      ]
+      Other: [
+";
+
+    // Act: Analyze the template.
+    let result = analyze_files(&[("app/template.yaml", text)]);
+
+    // Assert: The error is the one of the first closing bracket.
+    assert!(
+        matches!(
+            result.problems.as_slice(),
+            [Problem::Syntax { location, .. }] if location.line == 6
+        ),
+        "{:?}",
+        result.problems
+    );
+}
+
+// Summary: A function that starts from a consumer of a stream depends on the stream.
+#[test]
+fn a_consumer_of_a_stream_is_part_of_the_stream() {
+    // Arrange: A stream, its consumer and a function with an event of the consumer.
+    let text = "Resources:
+  F:
+    Type: AWS::Serverless::Function
+    Properties:
+      Events:
+        A:
+          Type: Kinesis
+          Properties:
+            Stream: !GetAtt C.ConsumerARN
+  K: {Type: AWS::Kinesis::Stream}
+  C:
+    Type: AWS::Kinesis::StreamConsumer
+    Properties:
+      StreamARN: !GetAtt K.Arn
+";
+    let terraform = r#"resource "aws_kinesis_stream" "events" {}
+resource "aws_kinesis_stream_consumer" "fan" {
+  stream_arn = aws_kinesis_stream.events.arn
+}
+resource "aws_lambda_function" "read" {}
+resource "aws_lambda_event_source_mapping" "read" {
+  event_source_arn = aws_kinesis_stream_consumer.fan.arn
+  function_name    = aws_lambda_function.read.arn
+}
+"#;
+
+    // Act: Analyze each.
+    let from_template = analyze_files(&[("app/template.yaml", text)]);
+    let from_terraform = analyze_files(&[("main.tf", terraform)]);
+
+    // Assert: The stream starts the function, without a problem.
+    assert_eq!(from_template.problems, []);
+    assert_eq!(short(&from_template), ["K -> F | Trigger 9"]);
+    assert_eq!(
+        dependencies(&from_terraform),
+        ["aws_kinesis_stream.events -> aws_lambda_function.read | Trigger main.tf:8"]
     );
 }

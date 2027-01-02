@@ -244,9 +244,85 @@ pub(crate) fn exact(query: &Pattern, name: &Pattern) -> Option<Fit> {
     least_cost(&tokens(query, false), &tokens(name, false), false).map(|_| Fit::Exact)
 }
 
-/// An unknown part takes one or more characters other than `/` and `:`.
-pub(crate) fn partial(query: &Pattern, name: &Pattern) -> Option<Fit> {
-    least_cost(&tokens(query, true), &tokens(name, true), true).map(Fit::Partial)
+/// An unknown part takes one or more characters other than `/` and `:`. Ends that both have and
+/// that stand for the same text are not compared. Unknown parts of one origin do so within one
+/// root, and those of a data source in any root.
+pub(crate) fn partial(query: &Pattern, name: &Pattern, is_one_root: bool) -> Option<Fit> {
+    let is_shared = |first: &Part, second: &Part| match (first, second) {
+        (Part::Unknown(first), Part::Unknown(second)) => {
+            first.is_same_value(second) && (is_one_root || matches!(first, Origin::Data(_)))
+        }
+        _ => false,
+    };
+    let (mut query, mut name) = (query.clone(), name.clone());
+    remove_shared_start(&mut query.parts, &mut name.parts, is_shared);
+    remove_shared_end(&mut query.parts, &mut name.parts, is_shared);
+    least_cost(&tokens(&query, true), &tokens(&name, true), true).map(Fit::Partial)
+}
+
+fn remove_shared_start(
+    first: &mut Vec<Part>,
+    second: &mut Vec<Part>,
+    is_shared: impl Fn(&Part, &Part) -> bool,
+) {
+    loop {
+        match (first.first_mut(), second.first_mut()) {
+            (Some(Part::Text(a)), Some(Part::Text(b))) => {
+                let same = a.chars().zip(b.chars()).take_while(|(a, b)| a == b);
+                let length: usize = same.map(|(character, _)| character.len_utf8()).sum();
+                if length == 0 {
+                    return;
+                }
+                a.drain(..length);
+                b.drain(..length);
+                let is_used = |part: &Part| matches!(part, Part::Text(text) if text.is_empty());
+                if first.first().is_some_and(is_used) {
+                    first.remove(0);
+                }
+                if second.first().is_some_and(is_used) {
+                    second.remove(0);
+                }
+            }
+            (Some(a), Some(b)) if is_shared(a, b) => {
+                first.remove(0);
+                second.remove(0);
+            }
+            _ => return,
+        }
+    }
+}
+
+fn remove_shared_end(
+    first: &mut Vec<Part>,
+    second: &mut Vec<Part>,
+    is_shared: impl Fn(&Part, &Part) -> bool,
+) {
+    loop {
+        match (first.last_mut(), second.last_mut()) {
+            (Some(Part::Text(a)), Some(Part::Text(b))) => {
+                let same = a.chars().rev().zip(b.chars().rev());
+                let same = same.take_while(|(a, b)| a == b);
+                let length: usize = same.map(|(character, _)| character.len_utf8()).sum();
+                if length == 0 {
+                    return;
+                }
+                a.truncate(a.len() - length);
+                b.truncate(b.len() - length);
+                let is_used = |part: &Part| matches!(part, Part::Text(text) if text.is_empty());
+                if first.last().is_some_and(is_used) {
+                    first.pop();
+                }
+                if second.last().is_some_and(is_used) {
+                    second.pop();
+                }
+            }
+            (Some(a), Some(b)) if is_shared(a, b) => {
+                first.pop();
+                second.pop();
+            }
+            _ => return,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]

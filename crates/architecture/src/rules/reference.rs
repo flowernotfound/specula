@@ -85,6 +85,8 @@ pub(super) fn find(graph: &mut Graph) {
         let terms = graph.attributes(&graph.bodies(component), |names| {
             !names.iter().any(|name| is_ignored(resource_type, name))
                 && !is_label(resource_type, names)
+                && !(resource_type == Some("aws_cloudwatch_event_rule")
+                    && names == ["event_pattern"])
         });
         graph.refer_from(component);
         for term in terms {

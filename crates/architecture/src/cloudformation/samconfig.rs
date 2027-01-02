@@ -23,7 +23,8 @@ pub(super) struct Error {
     pub(super) message: String,
 }
 
-/// The environments of the file named `name`, by their names.
+/// The environments that give parameters to `sam deploy`, by name. `name` is that of the file
+/// and selects TOML or YAML.
 pub(super) fn parse(name: &str, text: &str) -> Result<BTreeMap<String, Environment>, Error> {
     let root = if name.ends_with(".toml") {
         let document = toml_edit::Document::parse(text).map_err(|error| {
