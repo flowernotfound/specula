@@ -72,7 +72,7 @@ impl Workspace {
         match &tab.content {
             TabContent::Terminal(_) => Icon::Terminal,
             TabContent::File(file) => file_icon(file.read(cx).path()),
-            TabContent::Image(_) => Icon::Image,
+            TabContent::Image(image) => file_icon(image.read(cx).path()),
             TabContent::SidePreview(side) => {
                 let source = self.locate_tab(side.source_tab);
                 source

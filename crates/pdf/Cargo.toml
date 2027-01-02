@@ -1,0 +1,37 @@
+[package]
+name = "pdf"
+description = "Opening PDF files and drawing their pages with CoreGraphics (confines OS dependence)"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[features]
+test-support = [
+    "objc2-core-foundation/CFData",
+    "objc2-core-foundation/CFDictionary",
+    "objc2-core-foundation/CFString",
+    "objc2-core-graphics/CGDataConsumer",
+    "objc2-core-graphics/CGPDFContext",
+]
+
+[dependencies]
+objc2 = { version = "0.6", default-features = false, features = ["std"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFCGTypes", "CFData"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = [
+    "std",
+    "CGAffineTransform",
+    "CGBitmapContext",
+    "CGColorSpace",
+    "CGContext",
+    "CGDataProvider",
+    "CGGeometry",
+    "CGImage",
+    "CGPDFDocument",
+    "CGPDFPage",
+] }
+
+[dev-dependencies]
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["CFData", "CFDictionary", "CFString"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["CGDataConsumer", "CGPDFContext"] }
+tempfile = "3"

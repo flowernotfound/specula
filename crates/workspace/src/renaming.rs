@@ -61,13 +61,16 @@ impl Workspace {
                 continue;
             };
             let tab = &self.panes[pane].tabs[index];
-            let is_image = image_view::is_image(&path);
-            let keeps_text_view = !is_image || tab.dirty_file(cx).is_some();
+            let is_pdf = image_view::is_pdf(&path);
+            let opens_in_image_view = is_pdf || image_view::is_image(&path);
+            let keeps_text_view = !opens_in_image_view || tab.dirty_file(cx).is_some();
             match (tab.file().cloned(), tab.image().cloned()) {
                 (Some(file), _) if keeps_text_view => {
                     self.follow_file_rename(id, file, path, window, cx)
                 }
-                (_, Some(image)) if is_image => self.follow_image_rename(id, image, path, cx),
+                (_, Some(image)) if opens_in_image_view && image.read(cx).shows_pdf() == is_pdf => {
+                    self.follow_image_rename(id, image, path, cx)
+                }
                 _ => self.reopen_tab(id, path, window, cx),
             }
         }

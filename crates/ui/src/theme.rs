@@ -176,6 +176,8 @@ impl Selections {
 /// Padding taken on the left and right of a list row.
 pub const SELECTION_MARGIN_PX: f32 = 8.0;
 
+pub const PAGE_PAPER: Color = Color::rgb(0xffffff);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StatusColors {
     pub error: Color,
